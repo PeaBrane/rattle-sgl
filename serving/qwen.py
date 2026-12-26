@@ -1,0 +1,236 @@
+"""Single-GPU Qwen3-0.6B inference over scheduler-owned physical pages."""
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+import torch
+import torch.nn.functional as F
+from flashinfer.activation import silu_and_mul
+from flashinfer.norm import fused_add_rmsnorm, rmsnorm
+from flashinfer.prefill import BatchPrefillWithPagedKVCacheWrapper
+from flashinfer.rope import apply_rope_pos_ids_inplace
+from safetensors.torch import load_file
+
+
+class Row(Protocol):
+    rid: int
+    start: int
+    tokens: list[int]
+    pages: list[int]
+    ticket: int
+
+
+@dataclass
+class _Layer:
+    input_norm: torch.Tensor
+    qkv: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    out: torch.Tensor
+    post_norm: torch.Tensor
+    gate_up: torch.Tensor
+    down: torch.Tensor
+    cache: tuple[torch.Tensor, torch.Tensor]
+
+
+@dataclass
+class _Decode:
+    attention: BatchPrefillWithPagedKVCacheWrapper
+    inputs: torch.Tensor
+    graph: torch.cuda.CUDAGraph | None = None
+    logits: torch.Tensor | None = None
+
+
+def _layer(weights, index, cache_shape):
+    def w(name):
+        return weights.pop(f"model.layers.{index}.{name}.weight")
+
+    key, value = torch.empty((2, *cache_shape), device="cuda", dtype=torch.bfloat16)
+    return _Layer(
+        w("input_layernorm"),
+        torch.cat([w(f"self_attn.{name}_proj") for name in ("q", "k", "v")]),
+        w("self_attn.q_norm"),
+        w("self_attn.k_norm"),
+        w("self_attn.o_proj"),
+        w("post_attention_layernorm"),
+        torch.cat([w("mlp.gate_proj"), w("mlp.up_proj")]),
+        w("mlp.down_proj"),
+        (key, value),
+    )
+
+
+class Qwen:
+    """Serial executor. The caller supplies every live prefix and owns its lifetime."""
+
+    def __init__(self, model_dir: str, num_pages: int, page_size: int):
+        if num_pages <= 0 or page_size <= 0:
+            raise ValueError("invalid KV cache dimensions")
+        config = json.loads((Path(model_dir) / "config.json").read_text())
+        expected = {
+            "model_type": "qwen3",
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "hidden_size": 1024,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "tie_word_embeddings": True,
+            "rope_scaling": None,
+            "sliding_window": None,
+        }
+        for key, value in expected.items():
+            if config.get(key) != value:
+                raise ValueError(f"unsupported Qwen3-0.6B config field {key}")
+        self.eps = config["rms_norm_eps"]
+        self.theta = float(config["rope_theta"])
+        self.max_context = config["max_position_embeddings"]
+        self.num_pages = num_pages
+        self.page_size = page_size
+
+        weights = load_file(
+            str(Path(model_dir) / "model.safetensors"), device=f"cuda:{torch.cuda.current_device()}"
+        )
+        if any(t.dtype != torch.bfloat16 for t in weights.values()):
+            raise ValueError("expected BF16 Qwen3-0.6B weights")
+        self.embedding = weights.pop("model.embed_tokens.weight")
+        self.final_norm = weights.pop("model.norm.weight")
+        cache_shape = (num_pages, page_size, 8, 128)
+        self.layers = [_layer(weights, i, cache_shape) for i in range(28)]
+        self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
+        self.prefill = BatchPrefillWithPagedKVCacheWrapper(self.workspace, backend="fa2")
+        self.decode: dict[int, _Decode] = {}
+        self.stream = torch.cuda.Stream()
+        self.stream.wait_stream(torch.cuda.current_stream())
+        self.last_logits: torch.Tensor | None = None
+
+    def _decode(self, size: int) -> _Decode | None:
+        if size in self.decode:
+            return self.decode[size]
+        # Bound graph memory. Larger or uncommon batches still use paged attention.
+        if size > 128 or len(self.decode) >= 12:
+            return None
+
+        def buffer(n):
+            return torch.empty(n, dtype=torch.int32, device="cuda")
+
+        # Shared prefixes can put the same physical page in several page tables.
+        per_row = (self.max_context + self.page_size - 1) // self.page_size
+        attention = BatchPrefillWithPagedKVCacheWrapper(
+            self.workspace,
+            backend="fa2",
+            use_cuda_graph=True,
+            qo_indptr_buf=buffer(size + 1),
+            paged_kv_indptr_buf=buffer(size + 1),
+            paged_kv_indices_buf=buffer(size * min(per_row, self.num_pages)),
+            paged_kv_last_page_len_buf=buffer(size),
+        )
+        self.decode[size] = _Decode(attention, buffer((3, size)))
+        return self.decode[size]
+
+    def _pack(self, rows):
+        tokens, positions, slots = [], [], []
+        qo, kv, indices, last = [0], [0], [], []
+        used, written = set(), set()
+        page_size = self.page_size
+        for row in rows:
+            end = row.start + len(row.tokens)
+            if not row.tokens or row.start < 0 or end > self.max_context:
+                raise ValueError(f"invalid token span for request {row.rid}")
+            count = (end + page_size - 1) // page_size
+            pages = row.pages[:count]
+            if len(pages) != count or min(pages) < 0 or max(pages) >= self.num_pages:
+                raise ValueError(f"invalid page table for request {row.rid}")
+            writes = pages[row.start // page_size :]
+            if (
+                len(set(pages)) != count
+                or not written.isdisjoint(pages)
+                or not used.isdisjoint(writes)
+            ):
+                raise ValueError(f"aliased writable page for request {row.rid}")
+            used.update(pages)
+            written.update(writes)
+            indices.extend(pages)
+            kv.append(len(indices))
+            last.append((end - 1) % page_size + 1)
+            tokens.extend(row.tokens)
+            qo.append(len(tokens))
+            positions.extend(range(row.start, end))
+            slots.extend(
+                pages[p // page_size] * page_size + p % page_size
+                for p in range(row.start, end)
+            )
+        if min(tokens) < 0 or max(tokens) >= len(self.embedding):
+            raise ValueError("token outside Qwen vocabulary")
+
+        inputs = torch.tensor([tokens, positions, slots], dtype=torch.int32, device="cpu")
+        plan = [torch.tensor(x, dtype=torch.int32, device="cpu") for x in (qo, kv, indices, last)]
+        return inputs, plan
+
+    def _run(self, attention, inputs, tails=None):
+        tokens, positions, slots = inputs.unbind()
+        slots = slots.long()
+        residual = F.embedding(tokens, self.embedding)
+        hidden = rmsnorm(residual, self.layers[0].input_norm, self.eps)
+        for i, layer in enumerate(self.layers):
+            if i:
+                fused_add_rmsnorm(hidden, residual, layer.input_norm, self.eps)
+            qkv = F.linear(hidden, layer.qkv).view(-1, 32, 128)
+            q, k, v = qkv.split((16, 8, 8), dim=1)
+            q = rmsnorm(q, layer.q_norm, self.eps)
+            k = rmsnorm(k, layer.k_norm, self.eps)
+            apply_rope_pos_ids_inplace(q, k, positions, rope_theta=self.theta)
+            key, value = layer.cache
+            key.flatten(0, 1).index_copy_(0, slots, k)
+            value.flatten(0, 1).index_copy_(0, slots, v)
+            context = attention.run(q, layer.cache)
+            hidden = F.linear(context.flatten(1), layer.out)
+            fused_add_rmsnorm(hidden, residual, layer.post_norm, self.eps)
+            hidden = F.linear(silu_and_mul(F.linear(hidden, layer.gate_up)), layer.down)
+        fused_add_rmsnorm(hidden, residual, self.final_norm, self.eps)
+        if tails is not None:
+            hidden = hidden.index_select(0, tails)
+        return F.linear(hidden, self.embedding)
+
+    def _run_decode(self, decode, inputs):
+        decode.inputs.copy_(inputs, non_blocking=True)
+        # Warm up once on the capture stream. Only the plan and inputs
+        # change on replay, including when a request crosses a page.
+        if decode.logits is None:
+            decode.logits = self._run(decode.attention, decode.inputs)
+            return decode.logits
+        if decode.graph is None:
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin()
+            try:
+                decode.logits = self._run(decode.attention, decode.inputs)
+            finally:
+                graph.capture_end()
+            decode.graph = graph
+        decode.graph.replay()
+        return decode.logits
+
+    @torch.inference_mode()
+    def forward(self, rows: list[Row]) -> list[int]:
+        """Append all rows together and return the greedy next IDs in input order."""
+        if not rows:
+            self.last_logits = None
+            return []
+        inputs, plan = self._pack(rows)
+        with torch.cuda.stream(self.stream):
+            single = inputs.shape[1] == len(rows)
+            decode = self._decode(len(rows)) if single else None
+            attention = decode.attention if decode else self.prefill
+            attention.plan(
+                *plan, 16, 8, 128, self.page_size,
+                causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16,
+            )
+            if decode is None:
+                tails = None if single else (plan[0][1:] - 1).cuda(non_blocking=True)
+                logits = self._run(attention, inputs.cuda(non_blocking=True), tails)
+            else:
+                logits = self._run_decode(decode, inputs)
+            self.last_logits = logits
+            return logits.argmax(dim=-1).tolist()

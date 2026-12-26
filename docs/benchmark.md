@@ -1,0 +1,86 @@
+# L4 streaming completion comparison
+
+Run SGLang and Rattle against the same local Qwen3 weights and tokenizer on one
+L4, with distinct loopback ports. Keep both servers resident with enough GPU
+memory for both engines and their KV pools. The runner sends traffic to one
+server at a time. Start Rattle with `--ignore-eos` and use SGLang's
+`--stream-interval 1`. Set both servers' `--served-model-name` to the model
+directory name or a common alias. Both servers need the `POST /flush_cache`
+endpoint and the OpenAI completions SSE usage extension.
+
+Record the model snapshot, weight dtype, launch commands, server revisions and
+versions, attention backends, graph and stream settings, and KV pool limits next
+to the results. Capture Linux CPU placement and background load with the
+`linux-bench` host preflight. Record driver version, GPU memory, clocks, and
+GPU processes with `nvidia-smi`. Use the same CPU placement throughout. Keep
+other traffic and unrelated GPU work out of the run.
+
+Use the benchmark environment's Python, with `aiohttp` and `transformers`
+already available. Run from the repository root with both servers ready.
+
+```sh
+MODEL=/absolute/path/to/local/model
+python -m bench.compare \
+  --base http://127.0.0.1:30000 --candidate http://127.0.0.1:30001 \
+  --model "$MODEL" --out /tmp/rattle-l4-smoke
+```
+
+Supply `--model-name` if both servers use a shared alias different from the
+model directory name. Use a new
+output directory each time. The default smoke has one A/A pair and two A/B
+pairs, 16 measured requests at concurrency 8, roughly 256 prompt tokens, and
+16 output tokens per request. For a fresh confirmation, use `--mode confirm
+--seed 43` and a new output directory. Confirmation defaults to eight A/A and
+12 A/B pairs with 32 requests, concurrency 8, roughly 512 prompt tokens, and 32
+output tokens. Fix any overrides and the decision thresholds before the run.
+
+## Workload and controls
+
+Each pair replays the same ordered text prompts at a fixed closed-loop
+concurrency. Half the prompts alternate between two shared prefix families.
+The other half start with their own prefix. Each arm warms with a separate
+prompt set at the same concurrency and then flushes the prefix cache before
+timing. Requests within the measured arm can reuse prefixes. Prompt structure
+is authored. The usage data includes observed cache counts when the server
+provides them. Request dispatch order is matched, and the arrival and batch
+timing at the servers can differ.
+
+The A/A control uses the SGLang endpoint for both arms and runs before A/B.
+Confirmation balances forward and reverse arm orders within each phase with
+the declared seed. Each completion requests greedy sampling, EOS ignoring,
+and usage. The checks require SSE completion, a length finish, the exact local
+prompt token count, the requested number of completion tokens, visible
+streaming, and the target peak client concurrency. A failed warmup, cache
+reset, or request stops the run and is recorded with its pair and arm. A/A text
+divergence stops the comparison. A/B text divergence is recorded alongside the
+timings and makes the command exit with a failure status. Text equality covers
+the rendered stream. The API's usage counts supply token volumes and the trial
+does not verify token IDs or floating-point logits.
+
+## Measurement and interpretation
+
+The primary metric is generated output tokens per second across the timed
+request batch. The client uses a monotonic wall clock from batch launch to
+drain. Request and stream parsing costs, queueing, and tail drain are included.
+Warmup, cache reset, fixture creation, and result I/O are outside that window.
+TTFT is the time from client dispatch to the first nonempty text delta. TPOT
+divides the time from that delta to the terminal choice by the number of
+reported output tokens after the first. Both are client-observed estimates and
+include stream buffering. Their p50 and nearest-rank p95 are computed per arm.
+
+Inspect completion counts, exact text equality, A/A spread and order effects,
+and both servers' observed stream cadence before interpreting A/B. Review the
+paired candidate/baseline throughput ratio and the p95 TTFT and TPOT ratios as
+latency guardrails. Ratios are formed within pairs then summarized with their
+median and exact sign-test interval when the sample size supports 95% coverage
+under independent paired effects. Incomplete runs, uncontrolled drift, and
+text mismatches leave timing evidence for diagnosis. Smoke is descriptive.
+Trial order and each arm's absolute measurements are saved for checking drift
+and carryover. Keep claims specific to the tested model, settings, workload,
+and co-resident L4 setup.
+
+The output directory holds `manifest.json` with the schedule, payload and local
+model JSON digests, `workload.jsonl` with the full prompts and family labels,
+`requests.jsonl` with warmup and timed SSE results, `trials.jsonl` with ordered
+arms, cache reset responses and metrics, and `summary.json` with pair results
+and planned versus completed counts.

@@ -1,0 +1,48 @@
+#![dialect(Rattle)]
+
+/// Returns (accept, emit, retire, new_remaining). Ticket zero denotes an idle slot.
+#[total]
+pub fn resolve(
+    current: u64,
+    ticket: u64,
+    cancelled: bool,
+    remaining: usize,
+    stop: bool,
+) -> (bool, bool, bool, usize)
+    ensures idle { current ≡ 0 → result ≡ (false, false, false, remaining) }
+    ensures stale { current ≢ ticket → result ≡ (false, false, false, remaining) }
+    ensures cancellation {
+        0 < current → current ≡ ticket → cancelled ≡ true →
+        result ≡ (true, false, true, remaining)
+    }
+    ensures stopped {
+        0 < current → current ≡ ticket → stop ≡ true →
+        result ≡ (true, false, true, remaining)
+    }
+    ensures exhausted {
+        0 < current → current ≡ ticket → remaining ≡ 0 →
+        result ≡ (true, false, true, 0)
+    }
+    ensures emission {
+        0 < current → current ≡ ticket → cancelled ≡ false → stop ≡ false → 0 < remaining →
+        result ≡ (true, true, eqb remaining 1, remaining - 1)
+    }
+{
+    if current == 0 || current != ticket {
+        return (false, false, false, remaining);
+    }
+    if cancelled || stop || remaining == 0 {
+        return (true, false, true, remaining);
+    }
+    let next = remaining - 1;
+    (true, true, next == 0, next)
+}
+
+#[total]
+pub fn chunk(left: usize, budget: usize) -> usize
+    ensures exact { result ≡ min left budget }
+    ensures bounds { (result ≤ left) × (result ≤ budget) }
+    ensures progress { 0 < left → 0 < budget → left - result < left }
+{
+    if left < budget { left } else { budget }
+}

@@ -1,0 +1,28 @@
+#![dialect(Rattle)]
+
+// Each edge identifies a full token page under a particular parent.
+#[total]
+pub fn matches(
+    parent: usize,
+    wanted: usize,
+    key: &[u32],
+    prompt: &[u32],
+    offset: usize,
+    width: usize,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((parent ≡ wanted) × (0 < width) × (length key.now ≡ width) ×
+            (offset + width < length prompt.now) × (key.now ≡ take width (drop offset prompt.now)))
+    }
+{
+    if parent != wanted || width == 0 || key.len() != width {
+        return false;
+    }
+    // Keep the last token for logits. Subtraction avoids an overflowing end index.
+    if offset >= prompt.len() || prompt.len() - offset <= width {
+        return false;
+    }
+    let (_, tail) = prompt.split_at(offset);
+    let (page, _) = tail.split_at(width);
+    key == page
+}

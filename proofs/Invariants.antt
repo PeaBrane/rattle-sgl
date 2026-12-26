@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sgl.crate.given use pages-victim-given, drain-count-given
+from RattleGenerated.Prelude use Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌/◌
+from native.List use get_elem?
+
+abbrev pub pages-victim {𝓁} : pages-victim-given {𝓁, _}
+pages-victim = record {
+  loop-i = λ now.
+    (now.i ≤ length now.refs.now) ×
+    (now.found ≡ true → (now.best < now.i) ×
+      (get_elem? now.refs.now now.best ≡ Some 0) ×
+      (get_elem? now.children.now now.best ≡ Some 0) ×
+      (get_elem? now.stamp.now now.best ≡ Some now.oldest)) ×
+    ((j : ℕ) → j < now.i → get_elem? now.refs.now j ≡ Some 0 →
+      get_elem? now.children.now j ≡ Some 0 → (now.found ≡ true) ×
+      ((t : ℕ) → get_elem? now.stamp.now j ≡ Some t →
+        (now.oldest ≤ t) × (now.oldest ≡ t → now.best ≤ j)));
+  loop-i-measure = λ now. length now.refs - now.i;
+}
+
+abbrev pub drain-count {𝓁} : drain-count-given {𝓁, _}
+drain-count = record {
+  loop-p = λ now.
+    (0 < now.p → 0 < now.l) × (now.p ≡ 0 → now.l ≡ 0) ×
+    (now.emitted + now.l ≡ now.args.left) ×
+    (now.partial + now.p ≤ now.args.pending) ×
+    (now.partial < now.args.pending) ×
+    (now.partial + (now.p - 1) / now.budget ≡ (now.args.pending - 1) / now.budget);
+  loop-p-measure = λ now. now.p + now.l;
+}

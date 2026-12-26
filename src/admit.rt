@@ -1,0 +1,68 @@
+#![dialect(Rattle)]
+
+//! Admission arithmetic in pages. Callers must keep shared pages pinned.
+
+/// Reserve only demand that isn't already counted in committed.
+#[total]
+pub fn reserve(capacity: usize, committed: usize, demand: usize, shared: usize) -> Option<usize>
+    ensures sound {
+        (n : ℕ) → result ≡ Some n →
+        (shared ≤ demand) × (shared ≤ committed) ×
+        (committed ≤ capacity) × (demand - shared ≤ capacity - committed)
+    }
+    ensures complete {
+        shared ≤ demand → shared ≤ committed →
+        committed ≤ capacity → demand - shared ≤ capacity - committed →
+        result ≡ Some (committed + demand - shared)
+    }
+    ensures accounting {
+        (n : ℕ) → result ≡ Some n →
+        (n + shared ≡ committed + demand) × (committed ≤ n) × (demand ≤ n) × (n ≤ capacity)
+    }
+    ensures monotone {
+        (n credit cap : ℕ) → result ≡ Some n →
+        shared ≤ credit → credit ≤ committed → credit ≤ demand → capacity ≤ cap →
+        (committed + demand - credit ≤ n) × (demand - credit ≤ cap - committed)
+    }
+{
+    if shared > demand || shared > committed || committed > capacity {
+        return None;
+    }
+    let extra = demand - shared;
+    if extra > capacity - committed {
+        return None;
+    }
+    Some(committed + extra)
+}
+
+pub const MAX_TOKENS: usize = usize::MAX;
+
+/// The last generated token needs no subsequent forward pass.
+#[total]
+pub fn needed(prompt: usize, limit: usize, width: usize) -> Option<usize>
+    ensures sound {
+        (n : ℕ) → result ≡ Some n →
+        (0 < prompt) × (0 < limit) × (0 < width) ×
+        (prompt + (limit - 1) ≤ types.admit-MAX_TOKENS)
+    }
+    ensures complete {
+        0 < prompt → 0 < limit → 0 < width →
+        prompt + (limit - 1) ≤ types.admit-MAX_TOKENS →
+        result ≡ Some (1 + (prompt + (limit - 1) - 1) / width)
+    }
+    ensures minimal {
+        (n : ℕ) → result ≡ Some n →
+        (0 < n) × (n ≤ prompt + (limit - 1)) ×
+        ((n - 1) * width < prompt + (limit - 1)) × (prompt + (limit - 1) ≤ n * width)
+    }
+{
+    if prompt == 0 || limit == 0 || width == 0 {
+        return None;
+    }
+    let decode = limit - 1;
+    if decode > MAX_TOKENS - prompt {
+        return None;
+    }
+    let tokens = prompt + decode;
+    Some(1 + (tokens - 1) / width)
+}

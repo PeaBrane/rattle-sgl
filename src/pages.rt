@@ -1,0 +1,96 @@
+#![dialect(Rattle)]
+
+//! Pin counts and least-recently-used leaf selection for KV cache pages.
+
+ghost { from native.List use get_elem?, set };
+
+pub const MAX_REFS: usize = usize::MAX;
+
+#[total]
+pub fn pin(refs: &mut [usize], page: usize) -> bool
+    ensures accepted {
+        result ≡ true →
+        (page < length refs.old) × ((n : ℕ) → get_elem? refs.old page ≡ Some n →
+        (n < types.pages-MAX_REFS) × (refs.new ≡ set refs.old page (n + 1)))
+    }
+    ensures complete {
+        (n : ℕ) → page < length refs.old → get_elem? refs.old page ≡ Some n →
+        n < types.pages-MAX_REFS → result ≡ true
+    }
+    ensures unchanged { result ≡ false → refs.new ≡ refs.old }
+{
+    if page >= refs.len() {
+        return false;
+    }
+    let count = refs[page];
+    if count == MAX_REFS {
+        return false;
+    }
+    refs[page] = count + 1;
+    true
+}
+
+#[total]
+pub fn release(refs: &mut [usize], page: usize) -> bool
+    ensures accepted {
+        result ≡ true →
+        (page < length refs.old) × ((n : ℕ) → get_elem? refs.old page ≡ Some n →
+        (0 < n) × (refs.new ≡ set refs.old page (n - 1)))
+    }
+    ensures complete {
+        (n : ℕ) → page < length refs.old → get_elem? refs.old page ≡ Some n →
+        0 < n → result ≡ true
+    }
+    ensures unchanged { result ≡ false → refs.new ≡ refs.old }
+{
+    if page >= refs.len() {
+        return false;
+    }
+    let count = refs[page];
+    if count == 0 {
+        return false;
+    }
+    refs[page] = count - 1;
+    true
+}
+
+/// Among eligible pages, prefer the lowest index on a timestamp tie.
+#[total]
+pub fn victim(refs: &[usize], children: &[usize], stamp: &[u64]) -> Option<usize>
+    ensures safe {
+        (p : ℕ) → result ≡ Some p →
+        (length children.now ≡ length refs.now) × (length stamp.now ≡ length refs.now) ×
+        (p < length refs.now) × (get_elem? refs.now p ≡ Some 0) × (get_elem? children.now p ≡ Some 0)
+    }
+    ensures complete {
+        result ≡ None → length children.now ≡ length refs.now →
+        length stamp.now ≡ length refs.now → (j : ℕ) → j < length refs.now →
+        get_elem? refs.now j ≡ Some 0 → get_elem? children.now j ≢ Some 0
+    }
+    ensures oldest {
+        (p j : ℕ) → result ≡ Some p → j < length refs.now →
+        get_elem? refs.now j ≡ Some 0 → get_elem? children.now j ≡ Some 0 →
+        (a b : ℕ) → get_elem? stamp.now p ≡ Some a → get_elem? stamp.now j ≡ Some b →
+        (a ≤ b) × (a ≡ b → p ≤ j)
+    }
+{
+    if children.len() != refs.len() || stamp.len() != refs.len() {
+        return None;
+    }
+    let mut i = 0;
+    let mut found = false;
+    let mut best = 0;
+    let mut oldest = 0;
+    while i < refs.len() {
+        if refs[i] == 0 && children[i] == 0 {
+            let time = stamp[i];
+            if !found || time < oldest {
+                found = true;
+                best = i;
+                oldest = time;
+            }
+        }
+        i += 1;
+    }
+    if found { Some(best) } else { None }
+}

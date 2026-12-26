@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+use crate::{pages, prefix};
+
+/// A page can outlive its writer as an immutable radix edge. The sentinel
+/// parent (capacity) has no storage, just a list of root edges.
+pub struct Pool {
+    pub width: usize,
+    pub refs: Vec<usize>,
+    pub pinned: usize,
+    pub cached: usize,
+    pub hits: usize,
+    pub free: Vec<usize>,
+    keys: Vec<Vec<u32>>,
+    parent: Vec<usize>,
+    next: Vec<Vec<usize>>,
+    children: Vec<usize>,
+    ages: Vec<u64>,
+    tick: u64,
+}
+
+impl Pool {
+    pub fn new(n: usize, width: usize) -> Self {
+        Self {
+            width, refs: vec![0; n], pinned: 0, cached: 0, hits: 0,
+            free: (0..n).rev().collect(), keys: vec![Vec::new(); n],
+            parent: vec![n; n], next: vec![Vec::new(); n + 1],
+            children: vec![0; n], ages: vec![0; n], tick: 0,
+        }
+    }
+
+    pub fn acquire(&mut self, p: usize) {
+        if self.refs[p] == 0 {
+            self.pinned += 1;
+        }
+        assert!(pages::pin(&mut self.refs, p));
+        self.tick += 1;
+        self.ages[p] = self.tick;
+    }
+
+    pub fn release(&mut self, table: &[usize]) {
+        for &p in table {
+            assert!(pages::release(&mut self.refs, p));
+            if self.refs[p] == 0 {
+                self.pinned -= 1;
+                if self.keys[p].is_empty() {
+                    self.free.push(p);
+                }
+            }
+        }
+    }
+
+    pub fn allocate(&mut self) -> usize {
+        let p = match self.free.pop() {
+            Some(p) => p,
+            None => {
+                let p = pages::victim(&self.refs, &self.children, &self.ages)
+                    .expect("admission invariant: missing evictable leaf");
+                let parent = self.parent[p];
+                let i = self.next[parent].iter().position(|&v| v == p).unwrap();
+                self.next[parent].swap_remove(i);
+                if parent < self.refs.len() {
+                    self.children[parent] -= 1;
+                }
+                self.keys[p].clear();
+                self.cached -= 1;
+                p
+            }
+        };
+        self.acquire(p);
+        p
+    }
+
+    /// A hit on a dormant page still needs a capacity reservation.
+    pub fn lookup(&self, prompt: &[u32]) -> (Vec<usize>, usize) {
+        let mut table = Vec::new();
+        let mut shared = 0;
+        let mut parent = self.refs.len();
+        loop {
+            let mut hit = None;
+            for &p in &self.next[parent] {
+                if prefix::matches(self.parent[p], parent, &self.keys[p], prompt,
+                                   table.len() * self.width, self.width) {
+                    hit = Some(p);
+                    break;
+                }
+            }
+            let Some(p) = hit else { break; };
+            table.push(p);
+            if self.refs[p] > 0 {
+                shared += 1;
+            }
+            parent = p;
+        }
+        (table, shared)
+    }
+
+    /// Publish only complete, acknowledged pages. If two cold writers race
+    /// for an edge, the second keeps a private suffix until retirement.
+    pub fn publish(&mut self, table: &[usize], tokens: &[u32], start: usize, end: usize) {
+        for j in start / self.width..end / self.width {
+            let parent = if j == 0 { self.refs.len() } else { table[j - 1] };
+            if j > 0 && self.keys[parent].is_empty() {
+                break;
+            }
+            let key = &tokens[j * self.width..(j + 1) * self.width];
+            for &other in &self.next[parent] {
+                if self.keys[other].as_slice() == key {
+                    return;
+                }
+            }
+            let p = table[j];
+            assert!(self.keys[p].is_empty() && self.refs[p] == 1);
+            self.keys[p].extend_from_slice(key);
+            self.parent[p] = parent;
+            self.next[parent].push(p);
+            if j > 0 {
+                self.children[parent] += 1;
+            }
+            self.cached += 1;
+        }
+    }
+}

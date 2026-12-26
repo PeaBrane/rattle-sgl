@@ -1,0 +1,31 @@
+#![dialect(Rattle)]
+
+/// Repeatedly issue and complete a chunk. Count non-emitting and emitting
+/// forwards separately so no machine addition can overflow even at usize::MAX.
+#[total]
+pub fn count(pending: usize, left: usize, budget: usize) -> (usize, usize)
+    requires work { 0 < pending }
+    requires output { 0 < left }
+    requires capacity { 0 < budget }
+    ensures prefill { result.0 ≡ (pending - 1) / budget }
+    ensures emitted { result.1 ≡ left }
+    ensures bounded { result.0 + result.1 < pending + left }
+{
+    let mut p = pending;
+    let mut l = left;
+    let mut partial = 0usize;
+    let mut emitted = 0usize;
+    while p > 0 {
+        let issued = crate::lifecycle::chunk(p, budget);
+        let (next, more, emit) = crate::progress::advance(p, l, issued);
+        if emit {
+            emitted += 1;
+        } else {
+            partial += 1;
+        }
+        p = next;
+        l = more;
+    }
+    prove! { l ≡ 0 };
+    (partial, emitted)
+}

@@ -1,0 +1,95 @@
+"""Send just project sources and the checked executable to a short-lived Modal app."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+import modal
+
+app = modal.App("rattle-sgl-validate", include_source=False)
+cpu_image = modal.Image.debian_slim(python_version="3.13").pip_install("aiohttp==3.12.15")
+gpu_image = modal.Image.from_registry(
+    "lmsysorg/sglang:v0.5.6.post2"
+).entrypoint([]).env({"HF_HUB_DISABLE_XET": "1", "MAX_JOBS": "4", "OMP_NUM_THREADS": "1"})
+MODEL = "c1899de289a04d12100db370d81485cdf75e47ca"
+
+
+@app.function(image=cpu_image, cpu=(1, 3), memory=(2048, 4096), timeout=420, retries=0,
+              max_containers=1, serialized=True)
+def cpu(files, seeds):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for name, data in files.items():
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+        (root / "sgl").chmod(0o700)
+        for name, args in [("adversarial", ["--seeds", str(seeds)]), ("http_smoke", [])]:
+            result = subprocess.run([sys.executable, "-m", "tests." + name, "--binary", "./sgl", *args],
+                                    cwd=d, timeout=180)
+            if result.returncode:
+                return result.returncode
+        return 0
+
+
+@app.function(image=gpu_image.add_local_file(__file__, "/root/validate.py"), gpu="L4", cpu=(2, 8), memory=(8192, 32768), timeout=1200,
+              retries=0, max_containers=1)
+def gpu(files, mode):
+    from huggingface_hub import snapshot_download
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for name, data in files.items():
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+        (root / "sgl").chmod(0o700)
+        subprocess.run(["nvidia-smi"], check=True)
+        results = root / "results"
+        results.mkdir()
+        if (root / "measure_guard.sh").exists():
+            subprocess.run(["bash", "measure_guard.sh"], cwd=d, check=True)
+            with (results / "host.txt").open("w") as log:
+                subprocess.run(["bash", "host_preflight.sh"], cwd=d, stdout=log, check=True)
+        model = "-"
+        if not mode.startswith("radix"):
+            model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
+                                      allow_patterns=["*.json", "model.safetensors", "merges.txt"],
+                                      local_dir=str(root / "Qwen3-0.6B"))
+        cmd = ["tests.gpu_correctness", model] if mode == "gpu" else ["bench.run", model, mode]
+        code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, timeout=1000).returncode
+        return code, {str(f.relative_to(results)): f.read_bytes()
+                      for f in results.rglob("*") if f.is_file()}
+
+
+@app.local_entrypoint()
+def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: str = ""):
+    root = Path(__file__).resolve().parents[1]
+    files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
+             for f in (root/pkg).glob("*.py")}
+    files["sgl"] = Path(binary).read_bytes()
+    if guards:
+        for name in ["host_preflight.sh", "measure_guard.sh"]:
+            files[name] = (Path(guards) / name).read_bytes()
+    folder = Path(out)
+    folder.mkdir(exist_ok=False, parents=True)
+    manifest = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    manifest["tools/validate.py"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    (folder/"inputs.json").write_text(json.dumps(manifest, indent=2))
+    start = time.monotonic()
+    if mode == "cpu":
+        code = cpu.remote(files, seeds)
+    else:
+        code, evidence = gpu.remote(files, mode)
+        for name, blob in evidence.items():
+            (folder/name).parent.mkdir(parents=True, exist_ok=True)
+            (folder/name).write_bytes(blob)
+    receipt = dict(mode=mode, seeds=seeds, exit_code=code, seconds=time.monotonic()-start)
+    print(receipt)
+    (folder/"receipt.json").write_text(json.dumps(receipt))
+    if code:
+        raise SystemExit(code)

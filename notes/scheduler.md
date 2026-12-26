@@ -1,0 +1,63 @@
+# What the scheduler guarantees
+
+The Rattle binary uses two dialects. The total functions have contracts
+checked by Rattle and AnTT. The Rust-dialect event loop and cache implement
+the calling protocol. Their composition needs tests and review.
+
+| Checked function | Guarantee | Obligation of its caller |
+| --- | --- | --- |
+| `admit::needed`, `reserve` | Minimal page count, exact capacity test with credit and no overbooking in the arithmetic | Count only distinct pinned pages already covered by the pool |
+| `pages::pin`, `release` | Exact update and frame, including rejection paths | Select the right page and stop using it before dropping its last pin |
+| `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
+| `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
+| `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
+| `lifecycle::chunk`, `progress::advance` | Positive bounded work and strict decrease of pending inputs plus remaining outputs | Feed the accepted span and implement the returned transition |
+| `drain::count` | Termination and exact number of successful service steps in the model below | Keep a positive budget fixed and continue service |
+
+## Progress and capacity
+
+For p positive pending inputs after reuse, b positive tokens per chunk
+and g positive requested outputs, the checked loop takes
+⌊(p − 1) / b⌋ + g forwards. The last prefill samples the first output.
+A sampled final token never needs a slot. Early stopping or cancellation
+can shorten service. The loop models one request with the same chunk and
+advance functions used by the server. It does not model the whole queue.
+
+The following is a design argument for the integration. The pool counts
+distinct pinned pages plus each active request's still-unallocated demand.
+An admission adds its full demand less overlap with **already pinned**
+prefix pages. A dormant hit saves computation but uses capacity. Growing
+an active table trades one reserved page for a pin. A table's locked
+prefix includes its ancestors, so a pinned descendant cannot trap an
+unpinned ancestor. In a finite acyclic cache, if a reserved allocation
+needs eviction, an unpinned leaf is available. Two cold writers can run
+independently. Only the first acknowledged identical edge is published.
+
+FIFO prevents new arrivals overtaking a blocked head. Every active request
+gets a row each round. Once earlier work drains, any accepted request fits
+alone. Identical prompts need no traffic exclusion. This reasoning assumes
+a consistent page forest and counters, no integer exhaustion, finite
+requests, a running event loop, and eventual completion of issued batches.
+An in-flight cancellation retains pins through the matching acknowledgement.
+A hung GPU can therefore block progress. The service has no worker recovery
+protocol. There is no whole-server liveness or numerical correctness proof.
+
+## Validation record
+
+The initial checked executable SHA-256 was
+`13549379109a425bbdf684854af687531f0bb112ccb3765b53f90015196acc1c`.
+Its verdict matched byte for byte on x86-64 Linux. The CPU suite passed
+24 fixed histories, seeds 0–255 and the loopback HTTP smoke. One four-page
+fixture served two concurrent three-page demands sharing two pinned pages.
+Broken isolated contracts or implementations for capacity, ticket, prefix,
+pin, eviction and progress checks were rejected. See the
+[replayable subset](../docs/build.md).
+
+The L4 worker matched all 30 greedy choices against BF16 Transformers
+eager attention. Worst centered relative L2 logit error was 0.03577
+(rounded up). This small suite exercises forks, page reuse, graph replay
+and changing row order. It does not establish arbitrary output equivalence.
+
+Evidence under the campaign artifact root is in `integration/four`,
+`cpu256.log`, `gpu1.log` and the per-module trial directories.
+The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.

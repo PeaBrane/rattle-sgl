@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod admit;
+mod cache;
+mod drain;
+mod lifecycle;
+mod pages;
+mod prefix;
+mod progress;
+
+use std::fmt::Write as FmtWrite;
+use std::io::{stdin, stdout, Write};
+
+struct Request {
+    id: u64,
+    tokens: Vec<u32>,
+    left: usize,
+    demand: usize,
+    table: Vec<usize>,
+    ready: usize,
+    issued: usize,
+    ticket: u64,
+    cancelled: bool,
+}
+
+struct Scheduler {
+    pool: cache::Pool,
+    waiting: Vec<Request>,
+    active: Vec<Request>,
+    limit: usize,
+    chunk: usize,
+    serial: u64,
+}
+
+impl Scheduler {
+    fn submit(&mut self, id: u64, left: usize, tokens: Vec<u32>) -> bool {
+        if id == 0 || self.waiting.len() + self.active.len() >= 128 {
+            return false;
+        }
+        for r in self.waiting.iter().chain(self.active.iter()) {
+            if id == r.id {
+                return false;
+            }
+        }
+        let Some(demand) = admit::needed(tokens.len(), left, self.pool.width) else {
+            return false;
+        };
+        if demand > self.pool.refs.len() {
+            return false;
+        }
+        self.waiting.push(Request {
+            id, tokens, left, demand, table: Vec::new(), ready: 0, issued: 0,
+            ticket: 0, cancelled: false,
+        });
+        true
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        if let Some(i) = self.waiting.iter().position(|r| r.id == id) {
+            self.waiting.remove(i);
+            return true;
+        }
+        let Some(i) = self.active.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        if self.active[i].cancelled {
+            return false;
+        }
+        if self.active[i].ticket == 0 {
+            self.pool.release(&self.active.remove(i).table);
+        } else {
+            // Cancellation is logical. The issued write still owns its pages.
+            self.active[i].cancelled = true;
+        }
+        true
+    }
+
+    fn committed(&self) -> usize {
+        let mut n = self.pool.pinned;
+        for r in &self.active {
+            n += r.demand - r.table.len();
+        }
+        n
+    }
+
+    fn admit_fifo(&mut self) {
+        let mut used = self.committed();
+        while self.active.len() < self.limit && !self.waiting.is_empty() {
+            let (table, credit) = self.pool.lookup(&self.waiting[0].tokens);
+            let Some(next) = admit::reserve(self.pool.refs.len(), used,
+                                            self.waiting[0].demand, credit) else {
+                break;
+            };
+            let mut r = self.waiting.remove(0);
+            for &p in &table {
+                self.pool.acquire(p);
+            }
+            r.ready = table.len() * self.pool.width;
+            self.pool.hits += r.ready;
+            r.table = table;
+            self.active.push(r);
+            used = next;
+        }
+        assert_eq!(used, self.committed());
+        assert!(self.waiting.is_empty() || !self.active.is_empty());
+    }
+
+    fn plan(&mut self, out: &mut String) {
+        assert!(self.active.iter().all(|r| r.ticket == 0));
+        self.admit_fifo();
+        write!(out, "{}", self.active.len()).unwrap();
+        for r in &mut self.active {
+            let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
+            assert!(n > 0);
+            self.serial += 1;
+            r.ticket = self.serial;
+            r.issued = r.ready + n;
+            while r.table.len() * self.pool.width < r.issued {
+                r.table.push(self.pool.allocate());
+            }
+            assert!(r.table.len() <= r.demand);
+            write!(out, " {} {} {} {} {}", r.id, r.ticket, r.ready, r.table.len(), n).unwrap();
+            for &p in &r.table {
+                write!(out, " {}", p).unwrap();
+            }
+            for &t in &r.tokens[r.ready..r.issued] {
+                write!(out, " {}", t).unwrap();
+            }
+        }
+    }
+
+    // 0: intermediate chunk, 1: token, 2: last token, 3: cancelled, 4: EOS, 5: stale.
+    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool) -> u8 {
+        let Some(i) = self.active.iter().position(|r| r.id == id) else {
+            return 5;
+        };
+        let r = &mut self.active[i];
+        let (pending, left, final_chunk) =
+            progress::advance(r.tokens.len() - r.ready, r.left, r.issued - r.ready);
+        let (accept, emit, retire, remaining) =
+            lifecycle::resolve(r.ticket, ticket, r.cancelled, r.left, final_chunk && eos);
+        if !accept {
+            return 5;
+        }
+        r.ticket = 0;
+        if r.cancelled {
+            self.pool.release(&self.active.remove(i).table);
+            return 3;
+        }
+        self.pool.publish(&r.table, &r.tokens, r.ready, r.issued);
+        r.ready = r.issued;
+        if !final_chunk {
+            assert_eq!(r.tokens.len() - r.ready, pending);
+            return 0;
+        }
+        if retire {
+            self.pool.release(&self.active.remove(i).table);
+            return if emit { 2 } else { 4 };
+        }
+        assert_eq!(remaining, left);
+        r.left = left;
+        r.tokens.push(token);
+        assert_eq!(r.tokens.len() - r.ready, pending);
+        1
+    }
+}
+
+// Trusted, private line protocol. Read one command per round trip.
+fn main() {
+    let mut lines = stdin().lines();
+    let Some(first) = lines.next() else { return; };
+    let args: Vec<usize> = first.unwrap().split_whitespace()
+        .map(|s| s.parse::<usize>().unwrap()).collect();
+    assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
+    let mut scheduler = Scheduler {
+        pool: cache::Pool::new(args[0], args[1]),
+        waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
+    };
+    let mut out = String::new();
+    for line in lines {
+        let input = line.unwrap();
+        let mut words = input.split_whitespace();
+        let op = words.next().unwrap();
+        out.clear();
+        match op {
+            "S" => {
+                let id = words.next().unwrap().parse().unwrap();
+                let limit = words.next().unwrap().parse().unwrap();
+                let tokens = words.map(|s| s.parse::<u32>().unwrap()).collect();
+                out.push(if scheduler.submit(id, limit, tokens) { '1' } else { '0' });
+            }
+            "C" => {
+                let id = words.next().unwrap().parse().unwrap();
+                out.push(if scheduler.cancel(id) { '1' } else { '0' });
+            }
+            "P" => scheduler.plan(&mut out),
+            "D" => {
+                while let Some(s) = words.next() {
+                    let id = s.parse().unwrap();
+                    let ticket = words.next().unwrap().parse().unwrap();
+                    let token = words.next().unwrap().parse().unwrap();
+                    let stop = words.next().unwrap() == "1";
+                    let code = scheduler.complete(id, ticket, token, stop);
+                    write!(&mut out, "{} ", code).unwrap();
+                }
+            }
+            "L" => {
+                let prompt: Vec<u32> = words.map(|s| s.parse::<u32>().unwrap()).collect();
+                let count = scheduler.pool.lookup(&prompt).0.len() * scheduler.pool.width;
+                write!(&mut out, "{}", count).unwrap();
+            }
+            "M" => {
+                let p = &scheduler.pool;
+                write!(&mut out, "{} {} {} {} {} {} {}", scheduler.active.len(),
+                       scheduler.waiting.len(), p.pinned, p.cached, p.hits,
+                       p.free.len(), scheduler.committed()).unwrap();
+            }
+            "F" => {
+                if scheduler.active.is_empty() && scheduler.waiting.is_empty() {
+                    scheduler.pool = cache::Pool::new(args[0], args[1]);
+                    out.push('1');
+                } else {
+                    out.push('0');
+                }
+            }
+            _ => panic!("unknown command"),
+        }
+        writeln!(stdout(), "{}", out).unwrap();
+        stdout().flush().unwrap();
+    }
+}

@@ -1,2 +1,39 @@
 # rattle-sgl
-A verified scheduling core for single-device LLM serving in Rattle
+
+An experimental single-GPU completion server for Qwen3-0.6B. A Rattle
+process owns the request queue, page tables, admission, cancellation and
+step planning. An asyncio HTTP front end dispatches a batch at a time to
+a BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
+
+Start with [the checked Linux build](docs/build.md), then run the
+[CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
+The same scheduler drives the checksum mock and real GPU executor.
+
+## What is checked
+
+[Proof boundaries and validation](notes/scheduler.md) distinguish the
+machine-checked transitions from assumptions about their callers.
+In particular, progress depends on servicing runnable requests and
+eventually acknowledging each issued batch.
+
+## Reproduce a run on Modal
+
+Use a configured Modal CLI with the checked Linux executable. Use a new output
+directory for each trial. GPU runs download the model inside the remote job.
+
+```sh
+modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu
+modal run tools/validate.py --binary "$BINARY" --mode gpu --out results/logits
+modal run tools/validate.py --binary "$BINARY" --mode http --out results/http
+```
+
+The GPU environment is SGLang 0.5.6.post2 with Torch 2.9.1+cu129,
+FlashInfer 0.5.3 and Transformers 4.57.1. The model revision is
+`c1899de289a04d12100db370d81485cdf75e47ca`. The service has no
+authentication and listens on loopback. It only supports greedy completion.
+There is no tensor parallelism, speculative decoding or host offload.
+
+Use `--mode smoke` or `--mode confirm` for the [streaming comparison](docs/benchmark.md),
+and `--mode radix` or `--mode radix-confirm` for the [CPU lookup comparison](docs/radix.md).
+Pass `--guards /path/to/linux-bench/scripts` to record host preflight and check
+for concurrent measurements. Capture stdout and keep it with the output directory.

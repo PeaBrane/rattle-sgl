@@ -1,0 +1,86 @@
+# Build and check the scheduler
+
+Run these commands from this repository with a prepared Rattle checkout. Both
+scripts take the checkout path and a **new** output directory. The parent of
+that directory must already exist. Neither script edits the upstream checkout.
+
+```bash
+RATTLE=/path/to/rattle-checkout
+run=$(mktemp -d)
+tools/build.sh "$RATTLE" "$run/checked"
+BINARY=$run/checked/sgl
+(cd "$run/checked" && sha256sum -c outputs.sha256)
+```
+
+Use `$BINARY` for the [scheduler regressions](regressions.md) or the
+[HTTP service](http.md). The checked build and its smoke test need no GPU,
+weights, Python environment, or cloud account.
+
+## Prepare the toolchain
+
+Use x86-64 Linux with AVX2, Bash 4 or newer, Git, GNU tar, GNU coreutils,
+awk, diffutils and the upstream build dependencies. The reference environment
+uses Rust 1.90.0 with the `x86_64-unknown-linux-musl` target, binutils,
+`file`, musl-tools and zstd. Allow an executable temporary filesystem and
+Bazel dependency downloads. Set `TMPDIR` to choose the scratch filesystem.
+
+1. Check out [Rattle at 3237c149](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
+   The repository root should contain both `rattle/` and `antt/`.
+2. Put the [native Bazel 9.3.1 Linux executable](https://releases.bazel.build/9.3.1/release/bazel-9.3.1-linux-x86_64)
+   on `PATH` as `bazel`. A Bazelisk launcher has a different digest.
+3. Place the pinned compiler at `$RATTLE/rattle/build/rattle`. The reference
+   build used this [unofficial compiler archive](https://github.com/CS21B043/rattle-bench/releases/download/rattle-3237c1496/rattle-3237c1496-x86_64-linux.tar.zst).
+   If using it, check its SHA-256 before extracting and use the `rattle`
+   executable one directory below the archive root.
+
+| Input | Revision or SHA-256 |
+| --- | --- |
+| Rattle Git commit | `3237c1496bb7566637d2bacf51c67d8c984d4e56` |
+| Bazel | `7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c` |
+| Compiler archive | `05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d` |
+| Extracted compiler | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
+
+## What a successful build checks
+
+[The build script](../tools/build.sh) archives the pinned upstream commit
+into a fresh directory, copies this project's source, proofs and build rule
+into `pilot/serving`, and verifies both executables and the exact
+[`BUILD.bazel`](../BUILD.bazel) by digest. Review any rule change before
+updating the digest. This check excludes unchecked targets, added axioms in
+the rule and module exemptions. The script accepts no extra Bazel options.
+
+Bazel builds `//pilot/serving:sgl` with a private output tree and requests
+the intermediate verdict. Only after the executable matches `sgl.verdict`
+byte for byte does the script run it. The smoke test submits a prompt in
+two chunks, cancels an in-flight request and checks every reply, including
+the final pool counters. The scheduler's total helpers have explicit
+contracts. Rust-dialect orchestration and its IO still need behavioral tests.
+
+Keep `inputs.sha256`, `outputs.sha256`, `sgl.verdict`, the build log and the
+exit files with the executable. A failed run leaves its diagnostics in the
+output directory. Choose another directory to retry.
+
+## Replay negative controls
+
+```bash
+tools/mutations.sh "$RATTLE" "$run/controls"
+```
+
+[The mutation script](../tools/mutations.sh) builds and runs a clean baseline,
+then applies each change separately in the temporary package. A mutation
+passes only when Bazel exits 1 during theorem checking and the named
+function and goal appear together in the diagnostic. A missing edit,
+syntax error, wrong goal or unexpected success fails the run.
+
+| Change | Expected function | Expected goal |
+| --- | --- | --- |
+| Ignore committed pages when testing capacity | `admit-reserve` | `returns-clause-sound` |
+| Round the token count down to whole pages | `admit-needed` | `returns-clause-minimal` |
+| Accept older completion tickets | `lifecycle-resolve` | `returns-clause-stale` |
+| Leave a pin count unchanged on success | `pages-pin` | `returns-clause-accepted` |
+| Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
+
+The script restores the original inputs, verifies their hashes, rebuilds,
+repeats the smoke test and compares the resulting binary with the baseline
+verdict. Only then does it publish `sgl` in the controls directory. Each
+attempt has a separate log and Bazel exit file.
