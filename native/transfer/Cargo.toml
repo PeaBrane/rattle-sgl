@@ -1,0 +1,11 @@
+[package]
+name = "sgl-transfer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+nixl = ["dep:nixl-sys"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nixl-sys = { version = "=1.3.2", optional = true }

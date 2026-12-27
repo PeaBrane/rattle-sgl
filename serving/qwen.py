@@ -212,25 +212,53 @@ class Qwen:
         decode.graph.replay()
         return decode.logits
 
+    def _logits(self, inputs, plan, tails=None):
+        size = plan[3].numel()
+        single = inputs.shape[1] == size
+        decode = self._decode(size) if single else None
+        attention = decode.attention if decode else self.prefill
+        attention.plan(
+            *plan, 16, 8, 128, self.page_size,
+            causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16,
+        )
+        if decode is not None:
+            return self._run_decode(decode, inputs)
+        if not single and tails is None:
+            tails = plan[0][1:] - 1
+        selected = None if single else tails.cuda(non_blocking=True)
+        return self._run(attention, inputs.cuda(non_blocking=True), selected)
+
     @torch.inference_mode()
     def forward(self, rows: list[Row]) -> list[int]:
-        """Append all rows together and return the greedy next IDs in input order."""
+        """Reference path for model tests and comparisons."""
         if not rows:
             self.last_logits = None
             return []
         inputs, plan = self._pack(rows)
         with torch.cuda.stream(self.stream):
-            single = inputs.shape[1] == len(rows)
-            decode = self._decode(len(rows)) if single else None
-            attention = decode.attention if decode else self.prefill
-            attention.plan(
-                *plan, 16, 8, 128, self.page_size,
-                causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16,
-            )
-            if decode is None:
-                tails = None if single else (plan[0][1:] - 1).cuda(non_blocking=True)
-                logits = self._run(attention, inputs.cuda(non_blocking=True), tails)
-            else:
-                logits = self._run_decode(decode, inputs)
-            self.last_logits = logits
-            return logits.argmax(dim=-1).tolist()
+            self.last_logits = self._logits(inputs, plan)
+            return self.last_logits.argmax(dim=-1).tolist()
+
+    @torch.inference_mode()
+    def launch(self, packed: bytearray, sizes: list[int]) -> torch.Tensor:
+        """Submit an already validated batch. Rust fences this stream before reading."""
+        data = torch.frombuffer(packed, dtype=torch.int32)
+        inputs, qo, kv, indices, last, tails = data.split(sizes)
+        with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
+            logits = self._logits(inputs.view(3, -1), (qo, kv, indices, last), tails)
+            result = torch.empty(tails.numel(), dtype=torch.int64, pin_memory=True)
+            return result.copy_(logits.argmax(dim=-1), non_blocking=True)
+
+
+def open_device(path: str, device: int, pages: int, width: int):
+    """The worker retains this model and its fixed allocations for its lifetime."""
+    with torch.cuda.device(device), torch.inference_mode():
+        model = Qwen(path, pages, width)
+        planes = []
+        for layer in model.layers:
+            for tensor in layer.cache:
+                if (tensor.device != model.stream.device or tensor.shape[:2] != (pages, width)
+                        or not tensor.is_contiguous() or tensor.dtype != torch.bfloat16):
+                    raise ValueError("incompatible Qwen KV plane")
+                planes.append((tensor.data_ptr(), tensor.nbytes))
+        return model, model.stream.cuda_stream, model.max_context, len(model.embedding), planes

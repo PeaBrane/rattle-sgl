@@ -3,5 +3,4 @@ __pycache__/
 *.pyc
 /results/
 /build/
-/native/frontend/target/
-/native/worker/target/
+/native/*/target/
