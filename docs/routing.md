@@ -109,6 +109,9 @@ the same frontend that accepted the request. Each dispatch gets a fresh
 private worker ID so concurrent frontends may use the same external ID.
 Closing the downstream connection closes the upstream request. Explicit
 DELETE can return 404 before worker admission or after retirement.
+The worker ID protects cancellation after translation. Use the
+[attempt header](http.md) or unique external IDs to fence late cancellation
+before it reaches the frontend.
 There is one POST per dispatch, with redirects disabled. Transport failure
 before headers returns a gateway error. An interrupted SSE response emits
 an error and terminates without replay. A disconnected consumer may see

@@ -231,7 +231,10 @@ async def cancellation(client, service, fixture, disconnect):
                 assert await read_event(response) is None
             assert not service.request_ids and service.forward_in_progress
             # Reuse the external ID while the cancelled forward still owns its pages.
-            replacement = await client.post(CHAT, json=payload("short", request_id="held", **STREAM))
+            replacement = await client.post(CHAT, json=payload("short", request_id="held", **STREAM),
+                                            headers={"X-Rattle-Attempt": "second"})
+            await get_json(client, "DELETE", CHAT + "/held", 404)
+            await get_json(client, "DELETE", CHAT + "/held", 404, headers={"X-Rattle-Attempt": "first"})
         finally:
             fixture.resume.set()
         async with replacement:

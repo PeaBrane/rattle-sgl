@@ -150,7 +150,7 @@ class RattleEngine(LLMEngine):
                 llm=LlmRegistration(
                     context_length=info["context_length"], kv_cache_block_size=info["page_size"],
                     total_kv_blocks=info["num_pages"], max_num_seqs=info["batch_size"],
-                    max_num_batched_tokens=info["batch_size"] * info["chunk_size"],
+                    max_num_batched_tokens=info["max_num_batched_tokens"],
                 ),
             )
         except BaseException:

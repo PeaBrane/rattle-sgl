@@ -8,7 +8,7 @@ import uuid
 from aiohttp import web
 
 from .http_server import (
-    REQUEST_ID, SERVICE, Completion, Serving, cancel, error, error_payload, usage, write_sse,
+    REQUEST_ID, SERVICE, Completion, Serving, cancel, error, error_payload, request_attempt, usage, write_sse,
 )
 from .tool_calls import ToolError, ToolPolicy, parse_object, parse_reply, prepare_chat, visible_prefix
 
@@ -186,6 +186,7 @@ async def complete(request: web.Request) -> web.StreamResponse:
     except (LookupError, RecursionError, ValueError):
         return error(400, "request body must be a valid JSON object")
     try:
+        attempt = request_attempt(request)
         request_id, stream, include_usage = options(payload, service)
         tokens, policy = prepare_chat(service.tokenizer, payload)
         if policy.required and not policy.parallel:
@@ -207,6 +208,7 @@ async def complete(request: web.Request) -> web.StreamResponse:
         return error(503, "serving worker failed")
     if completion is None:
         return error(429, "request queue is full")
+    completion.attempt = attempt
     try:
         return await respond(request, service, completion, policy, stream, include_usage)
     finally:

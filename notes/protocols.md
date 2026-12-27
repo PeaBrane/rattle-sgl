@@ -120,6 +120,29 @@ while a probe result is pending.
 
 ## Evidence record
 
+### Scope audit, December 26, 2026 PT
+
+At `97f77c0`, separate static reviews of the demo, protocols and
+measurements were cross-checked against the code and saved logs. The
+verdicts below apply to those runs. The worklog records the follow-up
+changes and the new executable separately.
+
+| Claim | Verdict and evidence |
+| --- | --- |
+| Custom Dynamo backend | Supported for the four recorded modes in `dy3{pd,hicache,spec,batch}`. The newer registration limit has fixture coverage. A stock SGLang gRPC sidecar remains unverified. |
+| Tool integration | The SDK made a **required named call** and consumed its result in four runs. It had no choice among tools. Those runs establish neither general tool selection nor a rejected draft inside the call. See [agents](../docs/agents.md). |
+| Hybrid ranks | `hybrid1` and `ranks3` exercise the [five-block synthetic fixture](../docs/hybrid-lab.md). The full public checkpoint uses native Transformers on a separate single device. |
+| Cache and cancellation | Ticket fencing assumes truthful completion and distinct request attempts. The [HTTP attempt header](../docs/http.md) fences delayed deletes for callers reusing IDs. A Dynamo context ID must stay unique through its callbacks. |
+| Performance | [Earlier HTTP controls failed](measurements.md#evidence-audit-2026-12-26-pt). No speed claim transfers to the new loop or the public chat. |
+
+The earlier demo could accept Stop during final export and still report
+success. The [lifecycle tests](../demo/test_lifecycle.py) now cover the
+race, scheduler timeout and cold hybrid start. The [release tests](../demo/test_publish.py)
+require a reviewed head before secret installation. Hosted CLI success
+still leaves embedded browser quota attribution open.
+
+### Prior receipts
+
 Controller sources are in `40269e5` and execution adapters in `c59ea8e`.
 The following private paths are relative to the campaign artifact root.
 The vault worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.

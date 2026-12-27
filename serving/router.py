@@ -180,6 +180,7 @@ class Router:
             payload = await request.json()
             if not isinstance(payload, dict):
                 return http.error(400, "request must be a JSON object")
+            attempt = http.request_attempt(request)
             tokens = http.prompt_tokens(payload, self.tokenizer)
         except web.HTTPRequestEntityTooLarge:
             return http.error(413, "request body exceeds 1 MiB")
@@ -201,9 +202,9 @@ class Router:
         keys = page_keys(tokens[:-1], self.args.page_size)
         choice = self.index.choose(keys[0] if keys else tokens[0], keys, exclude=unavailable)
         url = self.replicas[choice.worker].url + COMPLETIONS
-        # External IDs are frontend-local. Never let a delayed DELETE hit a successor.
+        # A fresh worker ID fences a DELETE already forwarded by this frontend.
         payload["request_id"] = internal = uuid.uuid4().hex
-        self.active[rid] = (url, internal)
+        self.active[rid] = (url, internal, attempt)
         headers = {
             "X-Request-ID": rid, "X-Replica": str(choice.worker),
             "X-Hint-GPU-Pages": str(choice.gpu), "X-Hint-CPU-Pages": str(choice.cpu),
@@ -226,7 +227,12 @@ class Router:
         rid = request.match_info["request_id"]
         if rid not in self.active:
             return http.error(404, "request is no longer active")
-        url, internal = self.active[rid]
+        url, internal, attempt = self.active[rid]
+        try:
+            if http.request_attempt(request) != attempt:
+                return http.error(404, "request is no longer active")
+        except ValueError as exc:
+            return http.error(400, str(exc))
         try:
             async with self.control.delete(f"{url}/{internal}", timeout=3, allow_redirects=False) as r:
                 body = await r.json()

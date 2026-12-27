@@ -59,6 +59,16 @@ class Completion:
     rid: int
     prompt_tokens: int
     events: asyncio.Queue[Event | None] = field(default_factory=asyncio.Queue)
+    attempt: str | None = None
+
+
+def request_attempt(request):
+    values = request.headers.getall("X-Rattle-Attempt", [])
+    if not values:
+        return None
+    if len(values) != 1 or not REQUEST_ID.fullmatch(values[0]):
+        raise ValueError("invalid X-Rattle-Attempt")
+    return values[0]
 
 
 class Serving:
@@ -335,6 +345,7 @@ async def complete(request: web.Request) -> web.StreamResponse:
     if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
         return error(400, "request_id must be 1 to 64 letters, digits, underscores, or hyphens")
     try:
+        attempt = request_attempt(request)
         tokens = prompt_tokens(payload, service.tokenizer)
     except ValueError as exc:
         return error(400, str(exc))
@@ -351,6 +362,7 @@ async def complete(request: web.Request) -> web.StreamResponse:
         return error(503, "serving worker failed")
     if completion is None:
         return error(429, "request queue is full")
+    completion.attempt = attempt
     base = {
         "id": request_id, "object": "text_completion", "created": int(time.time()),
         "model": service.model,
@@ -367,7 +379,11 @@ async def cancel(request: web.Request) -> web.Response:
     service = request.app[SERVICE]
     request_id = request.match_info["request_id"]
     rid = service.request_ids.get(request_id)
-    if rid is not None and service.cancel(service.active[rid]):
+    try:
+        attempt = request_attempt(request)
+    except ValueError as exc:
+        return error(400, str(exc))
+    if rid is not None and service.active[rid].attempt == attempt and service.cancel(service.active[rid]):
         return web.json_response({"id": request_id, "cancelled": True})
     if service.failed:
         return error(503, "serving worker failed")

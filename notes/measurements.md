@@ -45,9 +45,10 @@ The [streaming harness](../docs/benchmark.md) ran two resident servers on
 one NVIDIA L4, with requests sent to one at a time. Both used BF16, greedy
 generation, FlashInfer, decode graphs, 16-token pages, 8,192 KV slots and
 eight concurrent clients. Rattle chunks each request at 512 tokens.
-SGLang reported a 2,048-token batch prefill budget. Rattle reserves output
-growth and credits shared pinned pages. These policy differences are
-part of the comparison.
+SGLang reported `chunked_prefill_size=2048` and the separate
+`max_prefill_tokens=16384` limit. Rattle reserves output growth and
+credits shared pinned pages. These policy differences are part of the
+comparison.
 
 Each schedule used 8 control pairs and 12 comparison pairs with 32 timed
 requests per arm. Half the prompts belonged to two shared-prefix families.
@@ -70,9 +71,10 @@ streamed responses, not hidden token identities.
 pause on a cached prefill. We added the second warmup wave symmetrically
 before confirmation. Median control throughput was within 1% of unity,
 but the primary control pair 00 had ratio 0.796 and the short control
-pair 01 had ratio 1.819. Each breached the predeclared 0.80–1.20 range.
-We kept both samples. Short generation also missed the 10% tail latency
-guardrail for subsequent tokens. The source of the stalls is unresolved.
+pair 01 had ratio 1.819. Both fell outside the report's 0.80–1.20 control
+range, and we kept both samples. Both workloads also missed the 10%
+p95 latency guardrail for subsequent tokens. The source of the stalls is
+unresolved.
 The timings include HTTP, client parsing, queueing, model execution and
 drain. They cannot isolate a CPU contribution to the observed latencies.
 
@@ -94,3 +96,21 @@ short-generation seed is 44. The campaign artifact directories are
 `packedText`, `radixConfirm/radix`, `streamConfirm/stream` and
 `streamConfirm/streamShort`. Keep raw traces outside the repository.
 The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.
+
+## Evidence audit (2026-12-26 PT)
+
+The SGLang prefill settings come from `streamConfirm/baseline.log` and the
+paired ratios come from each workload's `summary.json`. Neither measured
+`manifest.json` records the A/A control range. The private decision ledger
+entry A1 and worklog entry at 23:43:54 UTC on December 26 record it before
+confirmation. The median must be within 5% and each pair within 20%.
+
+The SHA-256 hashes in `streamConfirm/inputs.json` identify the measured
+Python sources. The four `bench/` and four `serving/` files match `a4d9fc7`
+byte for byte. That revision matches 12 of the 14 recorded Python inputs.
+The bundled `tests/adversarial.py` and the Modal launcher `tools/validate.py`
+have no matching versions in the audited Git history. The host preflight
+and measurement guard scripts were separate launcher inputs. At the audited
+tip `97f77c0`, the benchmark client still matches the receipt, while the
+HTTP server and launcher have changed since the measured run. The figures
+above describe the recorded run against the earlier HTTP server.

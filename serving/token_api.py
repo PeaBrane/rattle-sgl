@@ -71,13 +71,24 @@ async def generate(request: web.Request) -> web.StreamResponse:
 
 
 def install(app, args):
+    mode = getattr(args, "execution", "batch")
+    batch_size = args.batch_size if mode == "batch" else 1
+
     async def info(request):
         service = request.app[SERVICE]
         if service.failed or service.stopping:
             return error(503, "worker unavailable")
+        if mode == "spec":
+            # Verification sees the whole pending suffix. Drafts spend the same
+            # output budget used to enforce the request's context limit.
+            step_tokens = service.context_limit
+        else:
+            chunk_size = args.page_size if mode == "hicache" else args.chunk_size
+            step_tokens = min(chunk_size, service.context_limit)
         return web.json_response(dict(
             model=service.model, context_length=service.context_limit,
-            batch_size=args.batch_size, chunk_size=args.chunk_size,
+            batch_size=batch_size, chunk_size=args.chunk_size,
+            max_num_batched_tokens=min(batch_size * step_tokens, args.num_pages * args.page_size),
             page_size=args.page_size, num_pages=args.num_pages,
             ignore_eos=service.ignore_eos, vocab_size=len(service.tokenizer),
         ))

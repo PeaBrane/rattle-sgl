@@ -13,6 +13,8 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from multidict import CIMultiDict
+
 from protocols.route.index import Choice, page_keys
 from serving.http_server import MockTokenizer
 from serving.router import MAX_REPORT_BYTES, Router
@@ -46,7 +48,7 @@ async def check_router_limits():
         return web.json_response({"cancelled": True})
 
     def completion(rid):
-        return SimpleNamespace(json=AsyncMock(return_value={"prompt": "x", "request_id": rid}))
+        return SimpleNamespace(headers=CIMultiDict(), json=AsyncMock(return_value={"prompt": "x", "request_id": rid}))
 
     worker = web.Application()
     worker.router.add_get("/routing", report)
@@ -80,7 +82,8 @@ async def check_router_limits():
             first = tasks.create_task(router.complete(completion("first")))
             await started.wait()
             assert (await router.complete(completion("busy"))).status == 429
-            assert (await router.cancel(SimpleNamespace(match_info={"request_id": "first"}))).status == 200
+            cancel = SimpleNamespace(headers=CIMultiDict(), match_info={"request_id": "first"})
+            assert (await router.cancel(cancel)).status == 200
         assert first.result().status == 200 and not router.active
         assert (await router.complete(completion("busy"))).status == 200
         assert len(received) == 2 and received[0] != received[1]
@@ -168,7 +171,8 @@ async def check_hints(workers, a, b):
 
 async def check_stream(workers, a, b):
     payload = {"prompt": "B", "max_tokens": 64, "request_id": "shared", **STREAM}
-    async with a.post(COMPLETIONS, json=payload) as stream:
+    attempt = {"X-Rattle-Attempt": "current"}
+    async with a.post(COMPLETIONS, json=payload, headers=attempt) as stream:
         assert stream.headers["X-Replica"] == "0"
         first = await read_event(stream)
         assert first["id"] == "shared" and first["choices"][0]["text"]
@@ -180,7 +184,10 @@ async def check_stream(workers, a, b):
             assert peer.headers["X-Replica"] == "0"
             await sync(a)
             await routed(a, "B", 1, 0)
-            assert await get_json(a, "DELETE", COMPLETIONS + "/shared") == {
+            await get_json(a, "DELETE", COMPLETIONS + "/shared", status=404)
+            await get_json(a, "DELETE", COMPLETIONS + "/shared", status=404,
+                           headers={"X-Rattle-Attempt": "obsolete"})
+            assert await get_json(a, "DELETE", COMPLETIONS + "/shared", headers=attempt) == {
                 "id": "shared", "cancelled": True,
             }
             tail = await read_remaining(stream)

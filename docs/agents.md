@@ -46,7 +46,9 @@ The [GPU runner](../tools/agent_test.py) passed both transports on the
 default batch worker and on the speculative worker. See the
 [reproduction commands](../notes/protocols.md#reproduction).
 For the required single call, the prompt supplies the opening JSON syntax.
-The model selects the name and generates the arguments and closing syntax.
+The client requires the sole tool by name. The model generates that name,
+the arguments and the closing syntax. The run does not measure spontaneous
+tool selection or establish that a draft token inside a call was rolled back.
 The smoke test covers one fixture call and its follow-up on the named model.
 Tool prompting and parsing in the HTTP adapter and tool execution in the Python
 SDK are runtime boundaries around the checked Rattle scheduler. Parallel calls,

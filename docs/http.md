@@ -60,6 +60,13 @@ curl -sS -N http://127.0.0.1:8000/v1/completions \
 
 `DELETE /v1/completions/{id}` cancels an active request. Set `request_id` to cancel before the first output event, or read the generated ID from the `X-Request-ID` stream header. IDs can contain 1 to 64 ASCII letters, digits, underscores, or hyphens. Closing the client connection also cancels an active request. Cancellation of an in-flight forward retains its pages until the scheduler receives the worker completion.
 
+Use fresh IDs for every attempt. If a caller reuses an external ID, send
+a fresh `X-Rattle-Attempt` header with the same character and length rules
+on each POST. Repeat that attempt value on its DELETE. A missing or mismatched
+value for a protected request returns 404. The rule also covers the Chat
+Completions route and the mini-router. Unversioned requests with a reused
+ID cannot distinguish a delayed DELETE intended for an earlier owner.
+
 The API returns `400` for invalid or unsupported fields, `409` for an already active request ID, `413` when the body exceeds 1 MiB, and `429` when the queue is full. Cancellation of a request that has already finished returns `404`.
 
 ## Health and cache control

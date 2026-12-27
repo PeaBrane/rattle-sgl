@@ -32,9 +32,12 @@ corresponding hardware coverage unverified.
 
 ## What runs
 
-The contiguous `M*EME` slice at zero-based layers 4–8 retains all four
-adjacent layer transitions in the 52-layer pattern. Every block has RMS
-pre-normalization and a residual connection. The kernels run on these shapes.
+The test manually encodes the five-block `M*EME` slice corresponding to
+zero-based layers 4–8. It exercises Mamba → attention, attention → MoE,
+MoE → Mamba and Mamba → MoE. Those four boundaries cover part of the
+52-layer pattern. The fixture instantiates each block directly with the
+dimensions below. Every block has RMS pre-normalization and a residual
+connection.
 
 | Component | Whole block | Each TP2 rank |
 | --- | --- | --- |
@@ -141,3 +144,15 @@ five reductions and one gather. Removing one reduction, gather, expert
 launch or recurrent launch from the second rank failed validation. The
 original generic launcher receipt carried the CPU seed count. Both rank
 reports identify the actual fixed seed. The updated launcher separates them.
+
+## Evidence audit (2026-12-26 PT)
+
+The launch table and seven-plan results above come from
+`hybrid1/hybrid-{0,1}.json`. The `hybrid1/inputs.json` hashes for
+`tests/hybrid_lab.py` and `tests/hybrid_kernels.py` match `97f77c0`.
+
+The separate `ranks3/ranks-{0,1}.json` receipts use the same fixture sources
+with the checked ranks controller. They record five committed plans, two
+cancelled plans, fencing on rank disagreement and rejection of a missing
+gather output. This run extends the protocol coverage on the same five-block
+layout. See the [two-rank controller report](ranks.md#evidence).

@@ -119,9 +119,21 @@ multimodal payloads and Dynamo-managed disaggregated handoffs. The server owns m
 handling. Keep the default EOS settings for Qwen. The mock generates to its
 limit. A canary performs one real token request and contributes to worker counters.
 
-The sidecar reads context length, page size, page count, batch size and chunk
-size from `GET /internal/info`. It sends token IDs, a fresh attempt ID and the
-limit to `POST /internal/generate`. The server streams newline-delimited JSON
+The sidecar reads context length, page size, page count, batch size and
+`max_num_batched_tokens` from `GET /internal/info`. The token count bounds the
+input to a single forward. Batch mode multiplies the per-row chunk limit by
+the batch size and caps the result at the KV pool capacity. `pd` uses one row
+with the configured chunk size and `hicache` uses one row with a page-sized
+chunk. In these modes the context limit also caps each row. `spec` verifies the
+whole pending suffix and any draft in one forward. Both fit within the request
+context limit because the draft uses the remaining output budget. Run the
+sidecar and worker from a revision that supports this field.
+
+The frontend must keep a Dynamo context ID unique until all abort
+callbacks for that attempt are retired. An abort callback identifies
+its target by that ID. The worker cannot fence reuse before translation.
+The sidecar sends token IDs, a fresh attempt ID and the limit to
+`POST /internal/generate`. The server streams newline-delimited JSON
 containing incremental token IDs. The final frame includes a finish reason
 and usage. A missing terminal or inconsistent usage fails the stream. A client
 disconnect triggers worker cancellation by the private attempt ID. In-flight
