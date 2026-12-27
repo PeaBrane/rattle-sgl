@@ -12,6 +12,33 @@ On a CUDA machine with the Qwen backend dependencies, give `--model` the local Q
 
 The server binds to `127.0.0.1`. It is intended for trusted local clients and has no authentication.
 
+## Optional workers
+
+The default `--execution batch` path owns the scheduler on the event loop.
+To run an alternative, build its [checked controller](build.md). Use one
+mode at a time on a CUDA host with local Qwen3-0.6B weights.
+
+```sh
+mode=hicache
+.venv/bin/python -m serving.http_server --binary "$BINARY" --model "$MODEL_DIR" \
+  --execution "$mode" --controller "$CONTROLLERS/$mode" --batch-size 1
+```
+
+| Mode | Resources | Operation |
+| --- | --- | --- |
+| [pd](disagg.md) | Two GPUs on one host | GPU 0 owns prefill and GPU 1 runs decode after handoff |
+| [hicache](hicache.md) | One GPU and pinned host RAM | One-page chunks with `--cpu-pages` host slots |
+| [spec](speculative.md) | One GPU and one extra private page | Greedy n-gram drafts with verified commit and rollback |
+
+These modes keep the scheduler and GPU work on one executor thread.
+Admission during an active turn or drain returns 429. Cancellation stops
+publication while the worker retains its slot through retirement. Driver
+and execution statistics describe the last idle state. Enable `--chat`
+for [Chat Completions](chat.md) or `--token-api` for the private
+[token stream](dynamo.md). In HiCache mode the latter also exposes
+`POST /internal/drop_gpu`, which leaves the host tier intact.
+Use the batch worker for [Dynamo KV events](kv-events.md).
+
 ## Completions
 
 `POST /v1/completions` accepts one nonempty text prompt or a flat array of token IDs. Text is tokenized without inserting special tokens. `max_tokens` defaults to 16 and must be a positive integer. Generation is greedy and `temperature`, when supplied, must be zero. The prompt plus `max_tokens - 1` must fit both the KV pool and the model context. An optional `model` or `ignore_eos` must match the server settings.
@@ -40,7 +67,7 @@ The API returns `400` for invalid or unsupported fields, `409` for an already ac
 - `GET /metrics` returns JSON counters and scheduler statistics, including page occupancy and prefix hits. Health and metrics remain available while the worker runs a forward.
 - `POST /flush_cache` clears cached prefixes while idle. It returns `409` if work is active.
 
-The worker runs one forward at a time. The event loop owns the scheduler and can accept requests or cancellations during a forward. For Qwen, streaming decodes the generated prefix at each token so incomplete UTF-8 bytes can carry over to the next event.
+The batch worker runs one forward at a time. The event loop can accept requests or cancellations during a forward. For Qwen, streaming decodes the generated prefix at each token so incomplete UTF-8 bytes can carry over to the next event.
 
 ## Smoke test
 

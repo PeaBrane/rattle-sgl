@@ -11,8 +11,23 @@ Rattle currently owns the queue, continuous scheduling, admission, cache
 metadata, page tables, cancellation and completion decisions. Python
 owns asyncio, HTTP, tokenization, the pipe driver, GPU dispatch, sampling
 and test orchestration. Torch and FlashInfer own the GPU kernels and
-device buffers. The [proof boundary](scheduler.md) stops at selected
-scheduler functions. The following are proposed milestones.
+device buffers. The [scheduler contracts](scheduler.md) and
+[five protocol controllers](protocols.md) cover specific transitions.
+The [upstream review](upstream.md) records design choices and potential
+native transport libraries.
+
+## Current checkpoint
+
+Real Qwen supports separate prefill/decode, asynchronous host copies and
+greedy n-gram speculation as independent single-request configurations.
+The batched worker serves real Dynamo through a custom backend. A separate
+mini-router uses a local index at each frontend. An unmodified Agents SDK
+executes fixture tools against the private chat endpoint. The two-rank
+controller has run with synthetic Mamba, attention and expert layers.
+These configurations have separate evidence. Combining them safely and
+moving more of the service into checked Rattle remain open.
+
+The following are longer-term targets.
 
 ## 1. Single-device serving and hybrid state
 

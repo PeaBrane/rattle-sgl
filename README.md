@@ -4,16 +4,27 @@
 [Deployment and validation](demo/README.md) ·
 [Synthetic TP2 hybrid test](docs/hybrid-lab.md)
 
-An experimental single-GPU completion server for Qwen3-0.6B. A Rattle
+An experimental online inference server for Qwen3-0.6B. A Rattle
 process owns the request queue, page tables, admission, cancellation and
 step planning. An asyncio HTTP front end dispatches a batch at a time to
 a BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
+The default mode continuously batches requests on one GPU.
+
+| Serving path | What it exercises |
+| --- | --- |
+| [Dynamo](docs/dynamo.md) | Stock Dynamo frontend, a custom token adapter and [ZeroMQ KV events](docs/kv-events.md) |
+| [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
+| [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
+| [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
+| [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, separate from chat serving |
 
 Start with [the checked Linux build](docs/build.md), then run the
 [CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
 The same scheduler drives the checksum mock and real GPU executor.
 See the [measurement notes](notes/measurements.md) for the matched SGLang runs.
-The [roadmap](notes/roadmap.md) lists future targets and current runtime boundaries.
+See the [protocol results](notes/protocols.md) for checked properties,
+hardware evidence and remaining limits, and the [roadmap](notes/roadmap.md)
+for future targets. The public Space serves chat only.
 
 This is an independent experiment. [rattle-vllm](https://github.com/ShuoRaa/rattle-vllm)
 is another Rattle inference engine. [Triton Guard](https://github.com/tgghzyh/triton-guard)

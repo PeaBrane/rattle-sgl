@@ -7,6 +7,21 @@ Optionally set `RATTLE_CACHE_DIR` to an absolute, trusted Bazel cache directory
 to reuse dependency downloads and build actions between trials. Leave it
 unset for a cold build.
 
+Build the optional protocol executables separately with the same pinned
+toolchain. Select any subset by name. Preserve the matching `.verdict`
+files beside the executables for validation.
+
+```bash
+RATTLE=/path/to/rattle-checkout
+run=$(mktemp -d)
+CONTROLLERS="$run/controllers"
+tools/build_protocols.sh "$RATTLE" "$CONTROLLERS" pd hicache spec route ranks
+(cd "$CONTROLLERS" && sha256sum -c protocols.sha256)
+```
+
+The following scheduler build also produces the `sgl` executable used by
+all five [protocol checks](../notes/protocols.md).
+
 ```bash
 RATTLE=/path/to/rattle-checkout
 run=$(mktemp -d)
