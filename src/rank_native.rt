@@ -9,7 +9,7 @@ use crate::{device::Device, protocol, rank_gate, Scheduler};
 pub const LEADER: u8 = 20;
 pub const FOLLOWER: u8 = 21;
 // This wire version describes the Nemotron-H TP2 worker.
-pub const VOCAB: u32 = 131072;
+pub const VOCAB: u32 = rank_gate::VOCAB;
 
 const READY: u32 = 1;
 const PERMIT: u32 = 2;
@@ -137,17 +137,11 @@ impl Group {
         assert_eq!(s.active.len(), self.rows.len());
         let mut replies = Vec::with_capacity(self.rows.len());
         for (mut saved, live) in self.rows.drain(..).zip(&s.active) {
-            assert_eq!(saved.id, live.id);
-            assert_eq!(saved.predictions[0], saved.predictions[1], "rank output disagreement");
-            let ticket = rank_gate::retire(
+            let (ticket, token, eos) = rank_gate::resolve(
                 &mut saved.ticket, live.ticket, live.cancelled, self.plan.3, self.cursor,
+                saved.id, live.id, saved.predictions[0], saved.predictions[1],
             );
-            assert_ne!(ticket, 0, "unreleased TP ticket");
-            let (token, eos) = if self.cursor.4 == COMMIT {
-                saved.predictions[0].expect("missing leader prediction")
-            } else {
-                (0, false)
-            };
+            assert_ne!(ticket, 0, "rank output disagreement or unreleased TP ticket");
             replies.push((live.id, ticket, token, eos));
         }
         replies

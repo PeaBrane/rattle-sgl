@@ -1,6 +1,22 @@
 #![dialect(Rattle)]
 
-//! Admission arithmetic in pages. Callers must keep shared pages pinned.
+//! FIFO admission in pages. Callers must keep shared pages pinned.
+
+/// Select a single candidate. The caller retries the same head after a
+/// failed reservation and removes it only on admission or cancellation.
+#[total]
+pub fn head(waiting: usize, active: usize, limit: usize) -> Option<usize>
+    ensures fifo {
+        (i : ℕ) → result ≡ Some i → (i ≡ 0) × (i < waiting) × (active + 1 ≤ limit)
+    }
+    ensures available { 0 < waiting → active < limit → result ≡ Some 0 }
+    ensures blocked { result ≡ None → 0 < waiting → 0 < limit → 0 < active }
+{
+    if waiting == 0 || active >= limit {
+        return None;
+    }
+    Some(0)
+}
 
 /// Reserve only demand that isn't already counted in committed.
 #[total]
@@ -93,6 +109,11 @@ pub fn reserve_prefix(
         committed ≡ 0 → pinned ≡ 0 → shared ≡ 0 → hits ≤ demand → demand ≤ capacity →
         result ≡ Some demand
     }
+    ensures blocked {
+        result ≡ None → shared ≤ hits → hits ≤ demand → shared ≤ pinned →
+        pinned ≤ committed → demand ≤ capacity →
+        (capacity < committed + (demand - shared)) × (0 < committed)
+    }
 {
     if shared > hits || hits > demand || shared > pinned || pinned > committed {
         return None;
@@ -119,4 +140,70 @@ pub fn consume(capacity: usize, committed: usize, pinned: usize) -> Option<usize
         return None;
     }
     Some(pinned + 1)
+}
+
+/// Proof trace on scratch state. Retire one active row on a matching
+/// terminal receipt (or an idle Stop), then retry the waiting head.
+/// Return (admitted, active count). Only the retiring row spends debt.
+/// A shared page can survive retirement, so count peers, not freed pages.
+#[total]
+pub fn retry_trace(
+    waiting: usize, active: usize, limit: usize,
+    refs: &mut [usize], ranks: &mut [usize], pinned: &mut usize, committed: &mut usize,
+    table: &[usize], demand: usize, closed: &mut bool, ticket: &mut u64,
+    prefix: &[usize], need: usize,
+) -> (bool, usize)
+    requires queue { (0 < waiting) × (0 < active) × (active ≤ limit) }
+    requires fitting { (length prefix.now ≤ need) × (need ≤ length refs.old) }
+    requires live { ticket.old ≡ 0 → closed.old ≡ false }
+    requires ledger {
+        (length ranks.old ≡ length refs.old) × (specs.occupied refs.old ≡ pinned.old) ×
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand ×
+        specs.releasable refs.old table.now
+    }
+    ensures retired {
+        (closed.new ≡ true) × (ticket.new ≡ 0) × (specs.occupied refs.new ≡ pinned.new) ×
+        (pinned.new ≤ committed.new) × (committed.new ≤ length refs.new)
+    }
+    ensures admitted {
+        result.0 ≡ true → (result.1 ≡ active) ×
+        specs.funded (length refs.new) pinned.new committed.new (length prefix.now) need ×
+        specs.releasable refs.new prefix.now ×
+        (committed.new - pinned.new + (demand - length table.now) ≡
+            committed.old - pinned.old + (need - length prefix.now))
+    }
+    ensures waiting_head {
+        result.0 ≡ false → (result.1 + 1 ≡ active) × (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+    ensures obstruction {
+        result.0 ≡ false → specs.eligible refs.new prefix.now types.pages-MAX_REFS →
+        specs.overlap refs.new prefix.now ≤ pinned.new →
+        (length refs.new < committed.new + (need - specs.overlap refs.new prefix.now)) ×
+        ((0 < specs.occupied refs.new) ⊎ (demand - length table.now < committed.old - pinned.old))
+    }
+    ensures progress {
+        result.0 ≡ false → specs.eligible refs.new prefix.now types.pages-MAX_REFS →
+        specs.overlap refs.new prefix.now ≤ pinned.new →
+        (active ≡ 1 → specs.occupied refs.new ≡ 0) →
+        (active ≡ 1 → committed.old - pinned.old ≡ demand - length table.now) →
+        (0 < result.1) × (result.1 < active)
+    }
+{
+    let receipt = *ticket;
+    let retired = crate::ledger::close(
+        refs, table, ranks, pinned, committed, demand, closed, ticket, receipt == 0, receipt,
+    );
+    prove! { retired.2 ≡ true };
+    let peers = active - 1;
+    match head(waiting, peers, limit) {
+        None => (false, peers),
+        Some(_) => {
+            if !crate::ledger::reserve(refs, prefix, ranks, pinned, committed, need) {
+                return (false, peers);
+            }
+            (true, active)
+        }
+    }
 }

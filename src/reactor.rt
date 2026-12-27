@@ -231,34 +231,26 @@ impl Registry {
             }
             return;
         }
-        let next = handoff::ack(r.lane, lane, r.ticket, ticket, r.cancelled,
-                                r.issued % s.pool.width == 0);
+        let next = handoff::receive(
+            r.lane, lane, &mut r.ticket, ticket, r.cancelled,
+            r.issued % s.pool.width == 0, &mut r.pending, &mut r.prediction, token, eos,
+        );
         if next == 0 {
             self.stale += 1;
             return;
         }
         if next != 5 {
-            // The producer is quiescent. The pending copy has no device
-            // user yet, so cancellation can still retire it immediately.
-            r.prediction = (token, eos);
-            r.pending = next;
-            r.ticket = 0;
             return;
         }
-        let prediction = if lane >= 3 {
-            assert!(token == 0 && !eos);
-            r.prediction
-        } else {
-            (token, eos)
-        };
+        let prediction = r.prediction;
         self.complete(s, (id, ticket, prediction.0, prediction.1));
     }
 
     fn complete(&mut self, s: &mut Scheduler, row: (u64, u64, u32, bool)) {
         let (id, ticket, token, eos) = row;
         let slot = self.clients.iter_mut().find(|c| c.id == Some(id) && !c.closing);
-        let room = slot.as_ref().is_some_and(|c| c.frames.len() < FRAMES);
-        let (code, publish, terminal) = s.complete(id, ticket, token, eos, room);
+        let queued = slot.as_ref().map_or(FRAMES, |c| c.frames.len());
+        let (code, publish, terminal) = s.complete(id, ticket, token, eos, queued, FRAMES);
         if code == 5 {
             self.stale += 1;
             return;
@@ -431,7 +423,7 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
         for device in &mut devices {
             // Forward a packed set of ready replies together. Bound even stale
             // traffic so clients and the other lanes get a turn.
-            let budget = if device.lane == 0 { 1 } else { scheduler.limit };
+            let budget = device.reply_budget(scheduler.limit);
             for _ in 0..budget {
                 if !device.busy(&scheduler) {
                     break;

@@ -4,6 +4,17 @@
 //! all old completions are fenced. Only a synchronized worker completion may
 //! reach Scheduler::complete, whose return code is passed here unchanged.
 
+/// Copy acknowledgements have no prediction. The transport must first
+/// assemble a complete frame on the socket for the declared lane.
+#[total]
+pub fn valid_reply(copy: bool, token: u32, eos: u32) -> bool
+    ensures shape {
+        (result ≡ true) ↔ ((eos ≤ 1) × (copy ≡ true → (token ≡ 0) × (eos ≡ 0)))
+    }
+{
+    eos <= 1 && (!copy || (token == 0 && eos == 0))
+}
+
 /// Return (accept completion, publish token, decide terminal, cancel scheduler).
 /// A stopped slot stays live for retirement with cancelled set. Consume a
 /// ticket exactly once on acceptance. Reserve terminal delivery separately
@@ -120,4 +131,118 @@ pub fn settle(
     };
     let (_, publish, terminal, cancel) = transition(true, cancelled, current, received, code, room);
     (code, publish, terminal, cancel)
+}
+
+/// Stop and ordinary completions commit through the same gate. Return
+/// (code, publish, decide terminal, recycle). A closed row has spent its
+/// terminal. It spends retirement only when its last ticket clears.
+///
+/// The caller serializes decisions with enqueue, preserves row identity
+/// and supplies frame occupancy. Stop only needs the reserved slot.
+#[total]
+pub fn stream_step(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+    closed: &mut bool, ticket: &mut u64, completed: u64, left: &mut usize,
+    ready: &mut usize, issued: usize, tokens: &mut Vec<u32>, token: u32, eos: bool,
+    stopping: bool, queued: usize, limit: usize,
+) -> (u8, bool, bool, bool)
+    ensures history {
+        specs.effect
+            (specs.life closed.old ticket.old (length tokens.old) ready.old left.old)
+            (specs.life closed.new ticket.new (length tokens.new) ready.new left.new)
+            (cond (not stopping && ltb result.0 5) 1 0)
+            (cond result.1 1 0) (cond result.2 1 0) (cond result.3 1 0)
+    }
+    ensures terminals {
+        cond closed.old 1 0 + cond result.2 1 0 ≡ cond closed.new 1 0
+    }
+    ensures retirements {
+        cond (closed.old && eqb ticket.old 0) 1 0 + cond result.3 1 0 ≡
+        cond (closed.new && eqb ticket.new 0) 1 0
+    }
+    ensures frames {
+        queued ≤ limit + cond closed.old 1 0 →
+        queued + cond result.1 1 0 + cond result.2 1 0 ≤ limit + cond closed.new 1 0
+    }
+    ensures publication {
+        (result.1 ≡ true) ↔ ((stopping ≡ false) × (closed.old ≡ false) ×
+        (0 < ticket.old) × (ticket.old ≡ completed) × (ticket.new ≡ 0) ×
+        (issued ≡ length tokens.old) × (eos ≡ false) × (queued < limit))
+    }
+    ensures outstanding {
+        0 < ticket.old → (stopping ≡ true) ⊎ (ticket.old ≢ completed) →
+        (ticket.new ≡ ticket.old) × (result.1 ≡ false) ×
+        (result.2 ≡ stopping && not closed.old) × (result.3 ≡ false)
+    }
+    ensures saturated {
+        stopping ≡ false → closed.old ≡ false → 0 < ticket.old → ticket.new ≡ 0 →
+        issued ≡ length tokens.old → limit ≤ queued →
+        (result.1 ≡ false) × (result.2 ≡ true) × (result.3 ≡ true)
+    }
+    ensures held {
+        result.3 ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures refund {
+        result.3 ≡ true →
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+    ensures append {
+        (result.1 ≡ true → result.3 ≡ false → tokens.new ≡ tokens.old ++ [ token ]) ×
+        ((result.1 ≡ false) ⊎ (result.3 ≡ true) → tokens.new ≡ tokens.old)
+    }
+    ensures stopped {
+        stopping ≡ true → (ready.new ≡ ready.old) × (left.new ≡ left.old) ×
+        (result.1 ≡ false) × (result.0 ≤ 4 → closed.new ≡ true)
+    }
+    ensures accepted {
+        stopping ≡ false → 0 < ticket.old → ticket.old ≡ completed → 0 < left.old → ready.old < issued →
+        issued ≤ length tokens.old → length ranks.old ≡ length refs.old →
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand →
+        specs.releasable refs.old table.now → result.0 ≤ 4
+    }
+    ensures rejected {
+        stopping ≡ false → 4 < result.0 → (result.3 ≡ false) × (tokens.new ≡ tokens.old) ×
+        (ticket.new ≡ ticket.old) × (ready.new ≡ ready.old) × (left.new ≡ left.old)
+    }
+    ensures consumed {
+        stopping ≡ false → result.0 ≤ 4 → (0 < ticket.old) × (ticket.old ≡ completed) ×
+        (ticket.new ≡ 0) × (closed.new ≡ result.3) ×
+        (ready.old < issued) × (issued ≤ length tokens.old) × (0 < left.old)
+    }
+    ensures continuing {
+        stopping ≡ false → result.0 ≤ 4 → result.3 ≡ false →
+        (ready.new ≡ issued) × (ready.new < length tokens.new) × (0 < left.new) ×
+        (length tokens.new + (left.new - 1) ≡ length tokens.old + (left.old - 1))
+    }
+    ensures work {
+        stopping ≡ false → result.0 ≤ 4 → result.3 ≡ false →
+        (length tokens.new - ready.new) + (left.new - 1) + (issued - ready.old) ≡
+        (length tokens.old - ready.old) + (left.old - 1)
+    }
+    ensures tickets {
+        stopping ≡ false → (done bound : ℕ) → result.0 ≤ 4 →
+        done + (length tokens.old - ready.old) + (left.old - 1) ≤ bound →
+        (done + 1 ≤ bound) × (result.3 ≡ false →
+        done + 1 + (length tokens.new - ready.new) + (left.new - 1) ≤ bound)
+    }
+{
+    if stopping {
+        let (accepted, decide, recycle) = crate::ledger::close(
+            refs, table, ranks, pinned, committed, demand, closed, ticket, true, 0,
+        );
+        let code = if accepted { 3 } else if *closed { 5 } else { 6 };
+        return (code, false, decide, recycle);
+    }
+    let (code, publish, decide, recycle) = crate::row::complete(
+        refs, table, ranks, pinned, committed, demand, closed, ticket, completed,
+        left, ready, issued, tokens.len(), eos, queued < limit,
+    );
+    if publish && !recycle {
+        tokens.push(token);
+    }
+    (code, publish, decide, recycle)
 }

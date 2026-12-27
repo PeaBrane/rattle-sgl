@@ -45,6 +45,30 @@ An initially correct count therefore stays correct across these calls.
 Rejection leaves both counters and all reference counts unchanged.
 The reverse lookup used for duplicate detection is scratch space.
 
+### A request across scheduler turns
+
+[Dispatch](../src/row.rt) and the live [Stop and completion
+gate](../src/stream_gate.rt) establish the same [step relation](../specs/History.antt).
+For an ordinary row, let **W = stored − ready + (outputs left − 1)**,
+or zero after retirement. A continuing receipt pays for exactly the
+input positions it processed, even when the server appends a token.
+A stale receipt pays nothing. Dispatch and unrelated turns can leave
+the projection unchanged.
+
+[History.compose](../proofs/History.antt) uses induction on any finite
+sequence satisfying that relation. Terminal and retirement counts telescope
+to the changes in their respective flags. Neither can exceed one. In a
+suffix starting closed, no step publishes. Accepted completions plus final
+W cannot exceed initial W. Starting open with positive W, reaching that
+many accepted completions implies exactly one terminal and one retirement.
+Early Stop or EOS can retire the row sooner. The bound excludes time
+spent waiting for the next valid receipt.
+
+The caller must project the same row throughout, keep peer turns from
+changing it, report the true queue occupancy and authenticate receipts.
+The proof covers commit decisions. A previously committed frame can still
+arrive after Stop. Speculative settlement uses a separate contract.
+
 ### From admission to the last pin
 
 The [funding predicate](../specs/Lib.antt) relates a row's page count
@@ -80,6 +104,16 @@ an old, a matching and a duplicate receipt. The latter trace restores the
 original difference between commitments and pins. These traces exclude
 intervening peer changes and assume the matching receipt arrives.
 
+A [two-row trace](../src/peer_trace.rt) allows a specific peer edit.
+With one-token pages, a funded writer holds an immutable prefix page and
+one private page. After Stop, a second row reserves the same prefix, grows
+a fresh page and issues work. The late acknowledgement releases the
+writer's private page and leaves one reader of the prefix. Replaying it
+against the peer preserves its ticket, cursor, pins and remaining budget.
+This trace assumes space for the peer, two fresh serials and the specified
+starting references. Arbitrary peer interleavings still require a proof
+that the pool and all row projections stay coherent.
+
 The Rust-dialect caller selects the row and keeps its page table coherent.
 In the same exclusive turn it installs authorized edges after logical
 release and before returning pages to the free list. No observer or
@@ -93,7 +127,12 @@ unpinned ancestor. In a finite acyclic cache, if a reserved allocation
 needs eviction, an unpinned leaf is available. Two cold writers can run
 independently. Only the first acknowledged identical edge is published.
 
-FIFO prevents new arrivals overtaking a blocked head. Every active request
+[FIFO selection](../src/admit.rt) checks that only the head can enter.
+The retry proof counts active rows because a shared page can remain
+pinned when one reader retires. Given valid prefix membership, a fitting
+head and coherent accounting when the last row retires, a failed retry
+after retirement leaves a strictly smaller, positive active count. The
+caller must retry that head and prevent bypass. Every active request
 gets a row each round in aggregate mode. Asynchronous modes additionally
 need fair lane dispatch and responses for their outstanding work.
 Once earlier work drains, any accepted request fits

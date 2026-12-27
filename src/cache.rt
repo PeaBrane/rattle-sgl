@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{ledger, pages, prefix, row};
+use crate::{ledger, pages, prefix, stream_gate};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -58,18 +58,14 @@ impl Pool {
         true
     }
 
-    pub fn close(&mut self, r: &mut crate::Request, stop: bool, completed: u64) -> (bool, bool) {
-        let repeated = stop && r.cancelled;
+    pub fn close(&mut self, r: &mut crate::Request, completed: u64) -> (bool, bool) {
         let (accepted, decide, recycle) = ledger::close(
             &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
-            r.demand, &mut r.cancelled, &mut r.ticket, stop, completed,
+            r.demand, &mut r.cancelled, &mut r.ticket, false, completed,
         );
         // The caller has already matched terminal receipts. Any other rejection
         // indicates a broken ownership invariant, never permission to recycle.
-        assert!(accepted || repeated);
-        if !recycle {
-            return (decide, false);
-        }
+        assert!(accepted && recycle);
         self.recycle(&r.table);
         (decide, true)
     }
@@ -82,14 +78,15 @@ impl Pool {
         }
     }
 
-    pub fn complete(
-        &mut self, r: &mut crate::Request, completed: u64, eos: bool, room: bool,
+    pub fn step(
+        &mut self, r: &mut crate::Request, completed: u64, token: u32, eos: bool,
+        stopping: bool, queued: usize, limit: usize,
     ) -> (u8, bool, bool, bool) {
         let start = r.ready;
-        let decision = row::complete(
+        let decision = stream_gate::stream_step(
             &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
             r.demand, &mut r.cancelled, &mut r.ticket, completed, &mut r.left, &mut r.ready,
-            r.issued, r.tokens.len(), eos, room,
+            r.issued, &mut r.tokens, token, eos, stopping, queued, limit,
         );
         assert!(decision.0 <= 5, "invalid row or ledger on matching receipt");
         // No allocation or other observer between logical release and edge

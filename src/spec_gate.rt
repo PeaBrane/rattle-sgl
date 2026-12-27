@@ -4,12 +4,17 @@
 //! 0 ignores the reply, 1 verifies logits, 2 settles, 3 widens the scrub.
 //! The worker must truthfully attest to quiescence and the cleared interval.
 
+use crate::spec_batch;
+
+ghost { from native.List use get_elem? };
+
 #[total]
 pub fn phase(
     owner: u64, id: u64, current: u64, launch: u64, grant: u64, received: u64,
     quiet: bool, cancelled: bool, base: usize, keep: usize, end: usize,
     cleared: usize, until: usize,
 ) -> u8
+    ensures bounded { result ≤ 3 }
     ensures identity {
         result ≢ 0 → (owner ≡ id) × (0 < current) × (current ≡ launch) ×
         (grant ≡ received) × (quiet ≡ true)
@@ -45,4 +50,137 @@ pub fn phase(
         return 0;
     }
     if cancelled && base < keep { 3 } else { 2 }
+}
+
+#[total]
+pub fn eos(token: u32) -> bool
+    ensures exact { (result ≡ true) ↔ ((token ≡ 151643) ⊎ (token ≡ 151645)) }
+{
+    token == 151643 || token == 151645
+}
+
+/// The target buffer retained across cleanup ends at the correction or
+/// bonus. Check that very buffer before authorizing a prefix of it.
+#[total]
+fn retained(draft: &[u32], target: &[u32], accepted: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((accepted ≤ length draft.now) ×
+        (length target.now ≡ accepted + 1) × (take accepted draft.now ≡ take accepted target.now) ×
+        (accepted < length draft.now → get_elem? draft.now accepted ≢ get_elem? target.now accepted))
+    }
+{
+    if accepted > draft.len() || accepted >= target.len() || accepted + 1 != target.len() {
+        return false;
+    }
+    if !spec_batch::same_prefix(draft, target, accepted) {
+        return false;
+    }
+    accepted == draft.len() || draft[accepted] != target[accepted]
+}
+
+/// Return (phase, settlement, publish count, remaining budget). Only a
+/// settled receipt consumes its grant. The adapter must supply the original
+/// draft, its retained target IDs and the live row's current extents.
+#[total]
+pub fn resolve(
+    owner: u64, id: u64, current: u64, launch: u64, grant: &mut u64, received: u64,
+    quiet: bool, cancelled: bool, base: usize, keep: usize, end: usize,
+    cleared: usize, until: usize, issued: usize, stored: usize, left: usize,
+    accepted: usize, draft: &[u32], target: &[u32],
+) -> (u8, u8, usize, usize)
+    ensures identity {
+        result.0 ≢ 0 → (owner ≡ id) × (0 < current) × (current ≡ launch) ×
+        (grant.old ≡ received) × (quiet ≡ true)
+    }
+    ensures pending {
+        result.0 ≢ 2 → (result.1 ≡ 5) × (result.2 ≡ 0) × (result.3 ≡ left) ×
+        (grant.new ≡ grant.old)
+    }
+    ensures verify {
+        (result.0 ≡ 1) ↔ ((owner ≡ id) × (0 < current) × (current ≡ launch) ×
+        (grant.old ≡ 0) × (received ≡ 0) × (quiet ≡ true))
+    }
+    ensures receipt {
+        2 ≤ result.0 → (launch < grant.old) × (cleared ≡ keep) × (until ≡ end)
+    }
+    ensures retry {
+        result.0 ≡ 3 → (cancelled ≡ true) × (base < keep)
+    }
+    ensures widen {
+        owner ≡ id → 0 < current → current ≡ launch → launch < grant.old →
+        grant.old ≡ received → quiet ≡ true → cleared ≡ keep → until ≡ end →
+        cancelled ≡ true → base < keep → result.0 ≡ 3
+    }
+    ensures settled {
+        result.0 ≡ 2 → (grant.new ≡ 0) × (base < issued) × (issued ≡ stored) ×
+        (end ≡ issued + length draft.now) × (keep ≤ end) × (end ≤ stored + (left - 1)) ×
+        (accepted ≤ length draft.now) × (length draft.now < left)
+    }
+    ensures rollback {
+        result.0 ≡ 2 → cancelled ≡ true →
+        (result ≡ (2, 3, 0, 0)) × (cleared ≡ base) × (accepted ≡ 0)
+    }
+    ensures commit {
+        result.0 ≡ 2 → cancelled ≡ false →
+        (keep ≡ stored + accepted) × (end - keep ≡ length draft.now - accepted) ×
+        (length target.now ≡ accepted + 1) × (take accepted draft.now ≡ take accepted target.now) ×
+        (accepted < length draft.now → get_elem? draft.now accepted ≢ get_elem? target.now accepted) ×
+        (result.2 ≤ length target.now) × (result.2 ≤ left)
+    }
+    ensures stop {
+        result.0 ≡ 2 → cancelled ≡ false →
+        ((result.1 ≡ 4) ↔ ((get_elem? target.now accepted ≡ Some 151643) ⊎
+                          (get_elem? target.now accepted ≡ Some 151645)))
+    }
+    ensures send {
+        result.0 ≡ 2 → cancelled ≡ false →
+        (result.1 ≡ 4 → (result.2 ≡ accepted) × (result.3 ≡ 0)) ×
+        (result.1 ≢ 4 → (result.2 ≡ accepted + 1) × (result.2 + result.3 ≡ left) ×
+          (result.1 ≡ cond (eqb result.2 left) 2 1))
+    }
+    ensures drain {
+        owner ≡ id → 0 < current → current ≡ launch → launch < grant.old →
+        grant.old ≡ received → quiet ≡ true → cleared ≡ base → keep ≡ base → until ≡ end →
+        cancelled ≡ true → accepted ≡ 0 → base < issued → issued ≡ stored →
+        length draft.now ≤ types.spec_batch-MAX_DRAFT → length draft.now < left →
+        end ≡ issued + length draft.now → end ≤ types.spec_batch-MAX_EXTENT → result.0 ≡ 2
+    }
+    ensures publish {
+        owner ≡ id → 0 < current → current ≡ launch → launch < grant.old →
+        grant.old ≡ received → quiet ≡ true → cleared ≡ keep → until ≡ end →
+        cancelled ≡ false → base < issued → issued ≡ stored → keep ≡ stored + accepted →
+        length draft.now ≤ types.spec_batch-MAX_DRAFT → length draft.now < left →
+        end ≡ issued + length draft.now → end ≤ types.spec_batch-MAX_EXTENT →
+        accepted ≤ length draft.now → length target.now ≡ accepted + 1 →
+        take accepted draft.now ≡ take accepted target.now →
+        (accepted < length draft.now → get_elem? draft.now accepted ≢ get_elem? target.now accepted) →
+        result.0 ≡ 2
+    }
+{
+    let action = phase(owner, id, current, launch, *grant, received, quiet, cancelled,
+                       base, keep, end, cleared, until);
+    if action != 2 {
+        return (action, 5, 0, left);
+    }
+    match spec_batch::window(base, issued, stored, left, draft.len(), accepted, keep, cancelled) {
+        None => return (0, 5, 0, left),
+        Some(extent) => {
+            if end != extent {
+                return (0, 5, 0, left);
+            }
+        }
+    }
+    let stop = if cancelled {
+        false
+    } else {
+        if !retained(draft, target, accepted) {
+            return (0, 5, 0, left);
+        }
+        eos(target[accepted])
+    };
+    let (code, send, remaining) = spec_batch::settle(
+        grant, received, current, launch, quiet, cancelled, stop,
+        left, accepted, base, keep, end, cleared, until,
+    );
+    (2, code, send, remaining)
 }

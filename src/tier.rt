@@ -138,42 +138,41 @@ impl HiCache {
         &mut self, r: &mut Request, width: usize, lane: u8, ticket: u64,
         prediction: (u32, bool),
     ) -> Option<bool> {
-        let full = r.issued % width == 0;
-        let cached = full && lane == COMPUTE && self.index.contains_key(&r.tokens[..r.issued]);
-        let (accept, spill, publish) =
-            tier_gate::ack(r.lane, lane, r.ticket, ticket, r.cancelled, full, cached);
-        if !accept {
-            return None;
-        }
-        if spill {
-            r.prediction = prediction;
-            r.pending = SPILL;
-            r.ticket = 0;
-            return Some(false);
-        }
         if lane == COMPUTE {
+            let full = r.issued % width == 0;
+            let cached = full && self.index.contains_key(&r.tokens[..r.issued]);
+            let (accept, spill, _) =
+                tier_gate::ack(r.lane, lane, r.ticket, ticket, r.cancelled, full, cached);
+            if !accept {
+                return None;
+            }
             r.prediction = prediction;
+            if spill {
+                r.pending = SPILL;
+                r.ticket = 0;
+                return Some(false);
+            }
             return Some(true);
         }
 
+        // Discard stale traffic before looking up a possibly retired flight.
+        // A malformed reply for the live ticket is a worker invariant failure.
+        if ticket == 0 || r.ticket != ticket || r.lane != lane {
+            return None;
+        }
         assert_eq!(prediction, (0, false));
         let f = self.flights.get(&ticket).unwrap();
-        assert_eq!(f.restore, lane == RESTORE);
         assert_eq!(f.gpu, *r.table.last().unwrap());
-        let (src, dst) = if f.restore {
-            (&mut self.cpu[f.cpu], &mut self.gpu[f.gpu])
-        } else {
-            (&mut self.gpu[f.gpu], &mut self.cpu[f.cpu])
-        };
         let prefix = &r.tokens[..r.issued];
         // Two cold computations can finish together. Keep the first live
         // CPU image, which may already be pinned by a concurrent restore.
-        let keep = publish && (f.restore || !self.index.contains_key(prefix));
-        assert!(page::finish(src, dst, f.key, ticket,
-                             f.source_generation, f.dest_generation, keep));
-        if !f.restore || keep {
-            assert!(page::evict(&mut self.gpu[f.gpu], f.key));
-        }
+        let cached = !f.restore && !r.cancelled && self.index.contains_key(prefix);
+        let (accept, keep) = tier_gate::settle(
+            &mut self.gpu[f.gpu], &mut self.cpu[f.cpu], f.key,
+            f.source_generation, f.dest_generation, f.restore,
+            r.lane, lane, r.ticket, ticket, r.cancelled, cached,
+        );
+        assert!(accept, "inconsistent DMA flight on matching receipt");
         if keep {
             self.ages[f.cpu] = ticket;
             if f.restore {

@@ -13,7 +13,7 @@ from serving.compute_worker import COUNT, REPLY, _read_batch
 from serving.driver import Mock
 from tests.reactor import (
     HOST, IDLE, TIMEOUT, expected_tokens, finish, generate, listen_port, read_event,
-    request_json, wait_metrics,
+    malformed_receipt, request_json, wait_metrics,
 )
 
 
@@ -198,6 +198,9 @@ def check_cancellation(port, dev, prefix, first, second):
         cancel(port, 5, loading)
         cancel(port, 6, saving)
         wait_metrics(port, active=2, inflight=2, dma=2, pinned=2, committed=4, cancelled=3)
+        malformed_receipt(port, dev.restore.link, restore, token=0, eos=1)
+        malformed_receipt(port, dev.spill.link, spill, token=1, eos=0)
+        cache(port, [])
         with generate(port, 8, [6000], 1) as peer:
             row = dev.forward(8, 0, [6000])
             assert row.pages[0] not in (spill.gpu, restore.gpu)
@@ -234,7 +237,7 @@ def check_cancellation(port, dev, prefix, first, second):
         dev.forward(10, WIDTH, [43])
         last(stream, 10, cold + [43])
     cache(port, cold)
-    return wait_metrics(port, **IDLE, dma=0, cpu_cached=5, terminals=10, cancelled=3, stale=6)
+    return wait_metrics(port, **IDLE, dma=0, cpu_cached=5, terminals=10, cancelled=3, stale=8)
 
 
 def check_drain(port, dev):

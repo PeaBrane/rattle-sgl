@@ -16,10 +16,6 @@ pub enum Event {
     Settled(u64, u8, usize, Vec<u32>),
 }
 
-fn eos(token: u32) -> bool {
-    token == 151643 || token == 151645
-}
-
 // Continue the longest recently repeated suffix. Keep the last output
 // slot for the first mismatch or bonus token. Never propose an EOS.
 fn propose(r: &Request) -> Vec<u32> {
@@ -33,7 +29,7 @@ fn propose(r: &Request) -> Vec<u32> {
         for end in (size.max(n.saturating_sub(512))..n).rev() {
             if &r.tokens[end - size..end] == suffix {
                 return r.tokens[end..n.min(end + width)].iter()
-                    .copied().take_while(|&t| !eos(t)).collect();
+                    .copied().take_while(|&t| !spec_gate::eos(t)).collect();
             }
         }
     }
@@ -48,7 +44,6 @@ struct Round {
     end: usize,
     keep: usize,
     accepted: usize,
-    stop: bool,
     predictions: Vec<u32>,
 }
 
@@ -106,7 +101,7 @@ impl Lane {
             out.extend_from_slice(&(draft.len() as u32).to_le_bytes());
             self.rounds.push(Round {
                 id: r.id, launch: r.ticket, draft, grant: 0, end, keep: r.ready,
-                accepted: 0, stop: false, predictions: Vec::new(),
+                accepted: 0, predictions: Vec::new(),
             });
         }
         assert_eq!(committed, s.committed());
@@ -139,9 +134,10 @@ impl Lane {
         };
         let cleared = words[1] as usize;
         let until = words[2] as usize;
-        let phase = spec_gate::phase(
-            r.id, id, r.ticket, launch, p.grant, grant, quiet, r.cancelled,
-            r.ready, p.keep, p.end, cleared, until,
+        let (phase, code, send, left) = spec_gate::resolve(
+            r.id, id, r.ticket, launch, &mut p.grant, grant, quiet, r.cancelled,
+            r.ready, p.keep, p.end, cleared, until, r.issued, r.tokens.len(), r.left,
+            p.accepted, &p.draft, &p.predictions,
         );
         if phase == 0 {
             return Event::Stale;
@@ -149,7 +145,7 @@ impl Lane {
         if phase == 1 {
             if p.draft.is_empty() {
                 self.rounds.swap_remove(j);
-                return Event::Ordinary((id, launch, words[1], eos(words[1])));
+                return Event::Ordinary((id, launch, words[1], spec_gate::eos(words[1])));
             }
             let target = &words[1..=p.draft.len() + 1];
             let accepted = p.draft.iter().zip(target).take_while(|(a, b)| a == b).count();
@@ -157,7 +153,6 @@ impl Lane {
                 return Event::Stale;
             }
             p.accepted = accepted;
-            p.stop = eos(target[accepted]);
             p.predictions.extend_from_slice(&target[..=accepted]);
             return p.grant(s, i, out, false);
         }
@@ -167,10 +162,6 @@ impl Lane {
             return p.grant(s, i, out, true);
         }
         assert_eq!(phase, 2);
-        let (code, send, left) = spec_batch::settle(
-            &mut p.grant, grant, r.ticket, launch, quiet, r.cancelled, p.stop,
-            r.left, p.accepted, r.ready, p.keep, p.end, cleared, until,
-        );
         if code == 5 {
             return Event::Stale;
         }

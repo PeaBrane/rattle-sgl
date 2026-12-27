@@ -2,6 +2,9 @@
 
 //! Host lanes 5, 6 and 7 run compute, spill and restore respectively. A
 //! CPU hit names a full page at the current, page-aligned prefix position.
+
+use crate::page;
+
 #[total]
 pub fn select(ticket: u64, pending: u8, remaining: usize, width: usize, hit: bool) -> u8
     ensures busy { 0 < ticket → result ≡ 0 }
@@ -44,6 +47,10 @@ pub fn ack(
         0 < ticket → ticket ≡ received → lane ≡ received_lane → 5 ≤ lane → lane ≤ 7 →
         result.0 ≡ true
     }
+    ensures matched {
+        result.0 ≡ true → (0 < ticket) × (ticket ≡ received) ×
+        (lane ≡ received_lane) × (5 ≤ lane) × (lane ≤ 7)
+    }
     ensures stopped {
         stopped ≡ true → (result.1 ≡ false) × (result.2 ≡ false)
     }
@@ -69,4 +76,73 @@ pub fn ack(
         return (true, full && !cached, false);
     }
     (true, false, true)
+}
+
+/// Return (consume flight, install destination). The host supplies the
+/// flight's endpoints, exact prefix lookup and a quiescent device reply.
+/// GPU here is the DMA lease only. Pool retains its independent row pin
+/// until the caller passes an accepted receipt on to row completion.
+#[total]
+pub fn settle(
+    gpu: &mut page::Page, cpu: &mut page::Page, key: u64,
+    source_generation: u64, dest_generation: u64, restore: bool,
+    lane: u8, received_lane: u8, ticket: u64, received: u64,
+    stopped: bool, cached: bool,
+) -> (bool, bool)
+    ensures rejected {
+        result.0 ≡ false → (result.1 ≡ false) × (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old)
+    }
+    ensures fenced {
+        result.0 ≡ true → (0 < ticket) × (ticket ≡ received) ×
+        (lane ≡ received_lane) × (lane ≡ cond restore 7 6) × (0 < key) ×
+        (gpu.old.ticket ≡ ticket) × (cpu.old.ticket ≡ ticket) × (gpu.old.readers ≡ 0)
+    }
+    ensures drained {
+        result.0 ≡ true → (gpu.new.ticket ≡ 0) × (cpu.new.ticket ≡ 0) ×
+        (gpu.new.generation ≡ gpu.old.generation) × (cpu.new.generation ≡ cpu.old.generation) ×
+        (gpu.new.key ≡ 0) × (gpu.new.readers ≡ 0) × (cpu.new.readers ≡ cpu.old.readers)
+    }
+    ensures cancelled { stopped ≡ true → result.1 ≡ false }
+    ensures restore {
+        result.0 ≡ true → restore ≡ true →
+        (cpu.old.generation ≡ source_generation) × (gpu.old.generation ≡ dest_generation) ×
+        (cpu.old.key ≡ key) × (gpu.old.key ≡ 0) × (cpu.new.key ≡ key) ×
+        (result.1 ≡ not stopped)
+    }
+    ensures spill {
+        result.0 ≡ true → restore ≡ false →
+        (gpu.old.generation ≡ source_generation) × (cpu.old.generation ≡ dest_generation) ×
+        (gpu.old.key ≡ key) × (cpu.old.key ≡ 0) × (cpu.old.readers ≡ 0) ×
+        (result.1 ≡ (not stopped && not cached)) × (cpu.new.key ≡ cond result.1 key 0)
+    }
+    ensures complete {
+        0 < ticket → ticket ≡ received → lane ≡ received_lane → lane ≡ cond restore 7 6 →
+        0 < key → gpu.old.ticket ≡ ticket → cpu.old.ticket ≡ ticket → gpu.old.readers ≡ 0 →
+        (restore ≡ true → (cpu.old.generation ≡ source_generation) ×
+            (gpu.old.generation ≡ dest_generation) × (cpu.old.key ≡ key) × (gpu.old.key ≡ 0)) →
+        (restore ≡ false → (gpu.old.generation ≡ source_generation) ×
+            (cpu.old.generation ≡ dest_generation) × (gpu.old.key ≡ key) ×
+            (cpu.old.key ≡ 0) × (cpu.old.readers ≡ 0)) → result.0 ≡ true
+    }
+{
+    let (accept, _, publish) = ack(lane, received_lane, ticket, received, stopped, true, cached);
+    let expected = if restore { 7u8 } else { 6u8 };
+    if !accept || lane != expected || gpu.readers != 0 {
+        return (false, false);
+    }
+    let keep = publish && (restore || !cached);
+    if restore {
+        if !page::finish(cpu, gpu, key, received, source_generation, dest_generation, keep) {
+            return (false, false);
+        }
+    } else {
+        if !page::finish(gpu, cpu, key, received, source_generation, dest_generation, keep) {
+            return (false, false);
+        }
+    }
+    if !restore || keep {
+        let cleared = page::evict(gpu, key);
+        prove! { cleared ≡ true };
+    }
+    (true, keep)
 }

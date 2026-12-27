@@ -19,14 +19,18 @@ ownership invariant. A stale completion must leave a successor untouched.
 Once all users of the allocation finish, the matching completion should
 retire the request exactly once, assuming fair service and eventual delivery.
 
-The running server uses [checked dispatch and completion](src/row.rt)
-with the [reservation ledger](src/ledger.rt). A proof harness connects
-those same functions for a prefix reservation, one new page, dispatch,
-Stop, a stale receipt, a matching receipt and a duplicate. Only the first
-matching receipt retires the stopped row. It cannot publish a token or
-advance the cached prefix. The trace excludes intervening peer edits.
-The caller still binds the row to its real page table, authenticates
-physical completion and applies the publication and free-list decisions.
+The running server uses [checked dispatch](src/row.rt) and a
+[shared Stop and completion path](src/stream_gate.rt). An
+[AnTT proof](proofs/History.antt) composes those decisions over a single
+request's history. Once stopped, it cannot commit new output. A
+[second proof](src/peer_trace.rt) covers a peer that pins the same prefix
+and writes its own page while cancellation is in flight. A duplicate
+receipt cannot spend that peer's ticket.
+
+The [caller obligations](notes/scheduler.md) still matter. The event loop
+must select the right row, supply truthful completion fences, apply each
+decision once and maintain the cache. The full concurrent server remains
+an open proof target.
 
 That distinction shapes our work on admission and scheduling, asynchronous
 request lifetimes, KV ownership, distributed handoffs, speculative commit

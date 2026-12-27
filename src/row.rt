@@ -36,6 +36,10 @@ pub fn issue(
         (0 < width) × (used ≡ 1 + (issued - 1) / width) ×
         specs.funded capacity pinned committed used demand)
     }
+    ensures history {
+        specs.effect (specs.life closed ticket.old stored ready left)
+                     (specs.life closed ticket.new stored ready left) 0 0 0 0
+    }
     ensures coverage { result ≡ true → (issued ≤ used * width) × ((used - 1) * width < issued) }
     ensures fresh {
         result ≡ true → (ticket.new ≡ serial.old + 1) × (serial.new ≡ ticket.new) ×

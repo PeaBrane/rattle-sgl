@@ -1,0 +1,140 @@
+#![dialect(Rattle)]
+
+//! Proof harness on scratch state. One token per page. Both rows resume
+//! from the same immutable edge and write different private pages.
+
+use crate::{ledger, row};
+
+ghost { from native.List use get_elem? };
+
+/// The peer has three output tokens left, so its two-token prompt needs
+/// four slots in total. Only the shared prefix is already charged.
+#[total]
+fn admit_peer(
+    refs: &mut [usize], peer: &mut Vec<usize>, ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, prefix: usize, writer: usize, fresh: usize,
+)
+    requires space {
+        (length ranks.old ≡ length refs.old) × (2 ≤ pinned.old) ×
+        (pinned.old < committed.old) × (committed.old + 3 ≤ length refs.old)
+    }
+    requires pages {
+        (prefix < length refs.old) × (writer < length refs.old) × (fresh < length refs.old) ×
+        (prefix ≢ fresh) × (writer ≢ fresh) × (get_elem? refs.old prefix ≡ Some 1) ×
+        (get_elem? refs.old writer ≡ Some 1) × (get_elem? refs.old fresh ≡ Some 0)
+    }
+    requires hit {
+        (length peer.old ≡ 1) × (get_elem? peer.old 0 ≡ Some prefix) ×
+        specs.eligible refs.old peer.old types.pages-MAX_REFS ×
+        (specs.overlap refs.old peer.old ≡ 1) ×
+        ((i : ℕ) → i < length peer.old → get_elem? peer.old i ≢ Some writer) ×
+        ((i : ℕ) → i < length peer.old → get_elem? peer.old i ≢ Some fresh)
+    }
+    ensures ownership {
+        (peer.new ≡ peer.old ++ [ fresh ]) × (length peer.new ≡ 2) ×
+        (get_elem? refs.new prefix ≡ Some 2) × (get_elem? refs.new writer ≡ Some 1) ×
+        (get_elem? refs.new fresh ≡ Some 1)
+    }
+    ensures charge {
+        (pinned.new ≡ pinned.old + 1) × (committed.new ≡ committed.old + 3) ×
+        (specs.occupied refs.new ≡ specs.occupied refs.old + 1)
+    }
+{
+    let reserved = ledger::reserve(refs, peer, ranks, pinned, committed, 4);
+    prove! { reserved ≡ true };
+    let readers = refs[prefix];
+    let retained = refs[writer];
+    let free = refs[fresh];
+    prove! { (readers ≡ 2) × (retained ≡ 1) × (free ≡ 0) };
+    let grown = ledger::grow(refs, peer, pinned, *committed, 4, fresh);
+    prove! { grown ≡ true };
+}
+
+/// Start with a funded writer holding a published prefix and a private
+/// suffix. Stop it in flight, admit and issue the peer, then deliver the
+/// writer's quiescent receipt first to its owner and again to the peer.
+/// The returned tuple is the peer's ticket, closed flag, budget and cursor.
+#[total]
+pub fn shared_cancel(
+    refs: &mut [usize], first: &[usize], peer: &mut Vec<usize>, ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, prefix: usize, writer: usize, fresh: usize,
+    frontier: u64, eos: bool, room: bool,
+) -> (u64, bool, usize, usize)
+    requires space {
+        (frontier + 2 ≤ types.page-MAX) × (length ranks.old ≡ length refs.old) ×
+        (specs.occupied refs.old ≡ pinned.old) × (2 ≤ pinned.old) ×
+        (pinned.old < committed.old) × (committed.old + 3 ≤ length refs.old)
+    }
+    requires pages {
+        (prefix < length refs.old) × (writer < length refs.old) × (fresh < length refs.old) ×
+        (prefix ≢ writer) × (prefix ≢ fresh) × (writer ≢ fresh) ×
+        (get_elem? refs.old prefix ≡ Some 1) × (get_elem? refs.old writer ≡ Some 1) ×
+        (get_elem? refs.old fresh ≡ Some 0)
+    }
+    requires layout {
+        (length first.now ≡ 2) × (get_elem? first.now 0 ≡ Some prefix) ×
+        (get_elem? first.now 1 ≡ Some writer) × specs.releasable refs.old first.now ×
+        ((i p : ℕ) → i < length first.now → get_elem? first.now i ≡ Some p →
+            (p ≡ prefix) ⊎ (p ≡ writer)) ×
+        ((i : ℕ) → i < length first.now → get_elem? first.now i ≢ Some fresh)
+    }
+    requires hit {
+        (length peer.old ≡ 1) × (get_elem? peer.old 0 ≡ Some prefix) ×
+        specs.eligible refs.old peer.old types.pages-MAX_REFS ×
+        (specs.overlap refs.old peer.old ≡ 1) ×
+        ((i : ℕ) → i < length peer.old → get_elem? peer.old i ≢ Some writer) ×
+        ((i : ℕ) → i < length peer.old → get_elem? peer.old i ≢ Some fresh)
+    }
+    ensures peer_live { result ≡ (frontier + 2, false, 3, 1) }
+    ensures ownership {
+        (peer.new ≡ peer.old ++ [ fresh ]) × (get_elem? refs.new prefix ≡ Some 1) ×
+        (get_elem? refs.new writer ≡ Some 0) × (get_elem? refs.new fresh ≡ Some 1)
+    }
+    ensures balance {
+        (specs.occupied refs.new ≡ pinned.new) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ length refs.new) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old + 1)
+    }
+{
+    let mut serial = frontier;
+    let mut ticket = 0u64;
+    let mut closed = false;
+    let mut left = 2usize;
+    let mut ready = 1usize;
+    let issued = row::issue(closed, &mut ticket, &mut serial, left, ready, 2, 2, 1,
+                            first.len(), 3, *pinned, *committed, refs.len());
+    prove! { issued ≡ true };
+    let sent = ticket;
+    let stopped = ledger::close(
+        refs, first, ranks, pinned, committed, 3, &mut closed, &mut ticket, true, 0,
+    );
+    prove! { stopped ≡ (true, true, false) };
+    prove! { (closed ≡ true) × (ticket ≡ sent) };
+
+    admit_peer(refs, peer, ranks, pinned, committed, prefix, writer, fresh);
+    let mut next = 0u64;
+    let mut done = false;
+    let mut budget = 3usize;
+    let mut cursor = 1usize;
+    let launched = row::issue(done, &mut next, &mut serial, budget, cursor, 2, 2, 1,
+                              peer.len(), 4, *pinned, *committed, refs.len());
+    prove! { (launched ≡ true) × (sent < next) };
+
+    let late = row::complete(
+        refs, first, ranks, pinned, committed, 3, &mut closed, &mut ticket,
+        sent, &mut left, &mut ready, 2, 2, eos, room,
+    );
+    prove! { late ≡ (3, false, false, true) };
+    prove! { (closed ≡ true) × (ticket ≡ 0) × (left ≡ 2) × (ready ≡ 1) };
+    let readers = refs[prefix];
+    let released = refs[writer];
+    let retained = refs[fresh];
+    prove! { (readers ≡ 1) × (released ≡ 0) × (retained ≡ 1) };
+
+    let replay = row::complete(
+        refs, peer, ranks, pinned, committed, 4, &mut done, &mut next,
+        sent, &mut budget, &mut cursor, 2, 2, eos, room,
+    );
+    prove! { replay ≡ (5, false, false, false) };
+    (next, done, budget, cursor)
+}

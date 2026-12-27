@@ -10,6 +10,7 @@ mod ledger;
 mod lifecycle;
 mod page;
 mod pages;
+mod peer_trace;
 mod prefix;
 mod progress;
 mod protocol;
@@ -106,7 +107,7 @@ impl Scheduler {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
             return false;
         };
-        let (decide, recycle) = self.pool.close(&mut self.active[i], true, 0);
+        let (_, _, decide, recycle) = self.pool.step(&mut self.active[i], 0, 0, false, true, 0, 0);
         if recycle {
             self.active.remove(i);
         }
@@ -114,7 +115,7 @@ impl Scheduler {
     }
 
     fn retire(&mut self, i: usize, completed: u64) -> bool {
-        let (decide, recycle) = self.pool.close(&mut self.active[i], false, completed);
+        let (decide, recycle) = self.pool.close(&mut self.active[i], completed);
         assert!(recycle);
         self.active.remove(i);
         decide
@@ -125,12 +126,12 @@ impl Scheduler {
     }
 
     fn admit_fifo(&mut self) {
-        while self.active.len() < self.limit && !self.waiting.is_empty() {
-            let table = self.pool.lookup(&self.waiting[0].tokens);
-            if !self.pool.reserve(&table, self.waiting[0].demand) {
+        while let Some(i) = admit::head(self.waiting.len(), self.active.len(), self.limit) {
+            let table = self.pool.lookup(&self.waiting[i].tokens);
+            if !self.pool.reserve(&table, self.waiting[i].demand) {
                 break;
             }
-            let mut r = self.waiting.remove(0);
+            let mut r = self.waiting.remove(i);
             r.ready = table.len() * self.pool.width;
             self.pool.hits += r.ready;
             r.table = table;
@@ -185,18 +186,17 @@ impl Scheduler {
     }
 
     // 0: intermediate chunk, 1: token, 2: last token, 3: cancelled, 4: EOS, 5: stale.
-    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool, room: bool)
+    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool, queued: usize, limit: usize)
         -> (u8, bool, bool)
     {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
             return (5, false, false);
         };
         let r = &mut self.active[i];
-        let (code, publish, terminal, recycle) = self.pool.complete(r, ticket, eos, room);
+        let (code, publish, terminal, recycle) =
+            self.pool.step(r, ticket, token, eos, false, queued, limit);
         if recycle {
             self.active.remove(i);
-        } else if publish {
-            r.tokens.push(token);
         }
         (code, publish, terminal)
     }
@@ -317,7 +317,7 @@ fn main() {
                     let code = if speculative.is_some() {
                         5
                     } else {
-                        scheduler.complete(id, ticket, token, stop, true).0
+                        scheduler.complete(id, ticket, token, stop, 0, 1).0
                     };
                     write!(&mut out, "{} ", code).unwrap();
                 }

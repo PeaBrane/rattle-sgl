@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod History ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sgl.specs.History use Life, effect
+from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+
+-- Finite projections can include arbitrary peer delays and stale receipts.
+-- Each step must establish the same relation as row.issue and stream_step.
+abbrev pub Step : Type 0
+Step = Life × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub valid : Life → List Step → Type 0
+valid a [] = (a.1 ≤ a.0) × (a.0 ≤ 1)
+valid a (e ∷ es) = effect a e.0 e.1 e.2 e.3 e.4 × valid e.0 es
+
+abbrev pub finish : Life → List Step → Life
+finish a [] = a
+finish a (e ∷ es) = finish e.0 es
+
+abbrev pub total : (Step → ℕ) → List Step → ℕ
+total f [] = 0
+total f (e ∷ es) = f e + total f es
+
+pub compose : (a : Life) (es : List Step) → valid a es →
+    effect a (finish a es) (total (λ e. e.1) es) (total (λ e. e.2) es)
+        (total (λ e. e.3) es) (total (λ e. e.4) es)
+compose a [] ok = grind
+compose a (e ∷ es) ok =
+    let first = ok.0 in
+    let rest = compose e.0 es ok.1 in
+    grind
+
+-- At most W matching completions. Once W have occurred the terminal and
+-- retirement must each have happened once, regardless of intervening stops.
+pub bounded : (a : Life) (es : List Step) → valid a es →
+    a.0 ≡ 0 → a.1 ≡ 0 → 0 < a.2 → a.2 ≤ total (λ e. e.1) es →
+    (total (λ e. e.3) es ≡ 1) × (total (λ e. e.4) es ≡ 1)
+bounded a es ok open_row live positive served =
+    let all = compose a es ok in
+    grind

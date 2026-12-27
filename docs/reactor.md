@@ -59,6 +59,10 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
   every ticket of the prior batch on that lane. The [split host](disagg.md)
   can issue other lanes independently. Other sockets continue to make progress
   during device work. A stalled device can still block all generation.
+- An ordinary compute lane can drain up to the scheduler's row limit
+  of ready replies per turn. The speculative lane still handles one.
+  A malformed EOS field or a prediction on a copy acknowledgement
+  cannot consume a ticket or extend its deadline.
 - A connection holds at most eight ordinary output frames and one reserved
   terminal frame. A full queue stops that request. Partial writes and
   incomplete input have deadlines. Bytes committed before Stop may still
@@ -91,9 +95,16 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
 ```sh
 .venv/bin/python -m unittest tests.test_compute_worker
 .venv/bin/python -m tests.reactor --binary "$BINARY"
+.venv/bin/python -m tests.peer_interleave --binary "$BINARY"
+.venv/bin/python -m tests.lane_overlap --binary "$BINARY"
 .venv/bin/python -m tests.reactor_worker --binary "$BINARY"
 modal run tools/validate.py --mode reactor --binary "$BINARY" --out results/reactor
 ```
+
+The [peer histories](../tests/peer_interleave.py) cross cancellation,
+receipt order and prefix sharing. The [lane barriers](../tests/lane_overlap.py)
+hold a copy while an independent request finishes. They establish
+scheduler progress under those schedules. GPU overlap requires a hardware trace.
 
 The first loopback test controls actual ticket delivery and observes pool
 counters before acknowledging an in-flight cancellation. It injects stale

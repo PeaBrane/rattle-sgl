@@ -118,6 +118,17 @@ def wait_metrics(port, **expected):
         sleep(0.01)
 
 
+def malformed_receipt(port, link, row, *, token, eos):
+    before = request_json(port, "GET", "/metrics")
+    frame = struct.pack("<QQII", row.rid, row.ticket, token, eos)
+    link.sendall(frame[:-1])
+    assert request_json(port, "GET", "/metrics") == before
+    link.sendall(frame[-1:])
+    after = wait_metrics(port, stale=before["stale"] + 1)
+    assert after == {**before, "stale": before["stale"] + 1}, (before, after)
+    return after
+
+
 def expected_tokens(prompt, limit):
     # Recompute the causal checksum from the full history, independent of page tables.
     history = list(prompt)
@@ -246,6 +257,7 @@ def check_shared_cancellation(port, worker, baseline):
         held = dict(both, stale=both["stale"] + 2, cancelled=baseline["cancelled"] + 1,
                     terminals=baseline["terminals"] + 1)
         wait_metrics(port, **held)
+        held = malformed_receipt(port, worker.link, a, token=99, eos=2)
         # Retire only the private page and the unallocated decode reservation.
         replay = worker.complete(a)
         wait_metrics(port, **dict(held, active=1, inflight=1, pinned=18, committed=18))
@@ -261,8 +273,10 @@ def check_shared_cancellation(port, worker, baseline):
         before = wait_metrics(port, active=1, inflight=1, pinned=19, committed=19)
         worker.link.sendall(replay + struct.pack("<QQII", row.rid, a.ticket, 99, 0))
         wait_metrics(port, **dict(before, stale=before["stale"] + 2))
+        malformed_receipt(port, worker.link, a, token=99, eos=2)
         complete_stream(worker, successor, row, expected_tokens(continuation, 2), len(continuation))
     return wait_metrics(port, **IDLE, hits=baseline["hits"] + 144 + 272 + 272,
+                        stale=baseline["stale"] + 6,
                         cancelled=baseline["cancelled"] + 1, terminals=baseline["terminals"] + 3)
 
 

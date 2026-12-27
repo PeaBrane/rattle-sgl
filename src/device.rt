@@ -76,6 +76,10 @@ impl Device {
         }
     }
 
+    pub fn reply_budget(&self, limit: usize) -> usize {
+        if self.spec.is_some() { 1 } else { limit }
+    }
+
     pub fn busy(&self, s: &Scheduler) -> bool {
         s.active.iter().any(|r| r.lane == self.lane && r.ticket != 0)
     }
@@ -159,7 +163,12 @@ impl Device {
         let ticket = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let token = u32::from_le_bytes(b[16..20].try_into().unwrap());
         let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
-        assert!(eos <= 1);
+        // Reject a bad fixed-width frame before it can consume a ticket.
+        // Neither the original timeout nor the outstanding pins change.
+        let copy = matches!(self.lane, 3 | 4 | tier::SPILL | tier::RESTORE);
+        if !crate::stream_gate::valid_reply(copy, token, eos) {
+            return Some(spec_native::Event::Stale);
+        }
         Some(spec_native::Event::Ordinary((id, ticket, token, eos == 1)))
     }
 

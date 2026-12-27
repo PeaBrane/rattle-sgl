@@ -158,6 +158,34 @@ check_rejection wrong_table_pin pages \
     '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×' \
     '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k + 1) ×' \
     pages-release_table returns-clause-effect ledger-retire returns-clause-charge
+check_rejection skip_fifo admit \
+    '    Some(0)' \
+    '    Some(1)' \
+    admit-head returns-clause-fifo
+check_rejection charge_stale stream_gate \
+    '            (cond (not stopping && ltb result.0 5) 1 0)' \
+    '            (cond (not stopping && ltb result.0 6) 1 0)' \
+    stream_gate-stream_step returns-clause-history
+check_rejection queue_overflow stream_gate \
+    '        left, ready, issued, tokens.len(), eos, queued < limit,' \
+    '        left, ready, issued, tokens.len(), eos, queued <= limit,' \
+    stream_gate-stream_step returns-clause-frames
+check_rejection clobber_prediction handoff \
+    '    if next != 0 && lane <= 2 {' \
+    '    if next != 0 {' \
+    handoff-receive returns-clause-preserved
+check_rejection stopped_publish tier_gate \
+    '    let keep = publish && (restore || !cached);' \
+    '    let keep = restore || !cached;' \
+    tier_gate-settle returns-clause-cancelled
+check_rejection rank_eos rank_gate \
+    '                if cursor.4 != 1 || a.0 >= VOCAB || a.0 != b.0 || a.1 != b.1 {' \
+    '                if cursor.4 != 1 || a.0 >= VOCAB || a.0 != b.0 {' \
+    rank_gate-resolve returns-clause-prediction
+check_rejection wrong_eos spec_gate \
+    '        eos(target[accepted])' \
+    '        false' \
+    spec_gate-resolve returns-clause-stop
 check_positive restored
 cmp -- "$scratch/baseline.verdict" "$binary"
 publish_checked

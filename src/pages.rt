@@ -19,7 +19,11 @@ pub fn pin(refs: &mut [usize], page: usize, pinned: usize) -> Option<usize>
         (page < length refs.old) × (pinned ≤ k) × (k ≤ length refs.old) ×
         ((n : ℕ) → get_elem? refs.old page ≡ Some n →
         (n < types.pages-MAX_REFS) × (refs.new ≡ set refs.old page (n + 1)) ×
+        (get_elem? refs.new page ≡ Some (n + 1)) ×
         (n ≡ 0 → k ≡ pinned + 1) × (0 < n → (0 < pinned) × (k ≡ pinned)))
+    }
+    ensures frame {
+        (p : ℕ) → p ≢ page → get_elem? refs.new p ≡ get_elem? refs.old p
     }
     ensures first {
         page < length refs.old → get_elem? refs.old page ≡ Some 0 →
@@ -61,7 +65,11 @@ pub fn release(refs: &mut [usize], page: usize, pinned: usize,
         (0 < pinned) × (k ≤ pinned) × (pinned ≤ length refs.old) ×
         ((n : ℕ) → get_elem? refs.old page ≡ Some n →
         (0 < n) × (refs.new ≡ set refs.old page (n - 1)) ×
+        (get_elem? refs.new page ≡ Some (n - 1)) ×
         (n ≡ 1 → k + 1 ≡ pinned) × (1 < n → k ≡ pinned))
+    }
+    ensures frame {
+        (p : ℕ) → p ≢ page → get_elem? refs.new p ≡ get_elem? refs.old p
     }
     ensures last {
         issued ≡ completed → page < length refs.old → get_elem? refs.old page ≡ Some 1 →
@@ -91,6 +99,9 @@ pub fn release(refs: &mut [usize], page: usize, pinned: usize,
 pub fn index_table(refs: &[usize], table: &[usize], ranks: &mut [usize], blocked: usize) -> bool
     requires workspace { length ranks.old ≡ length refs.now }
     ensures exact { (result ≡ true) ↔ specs.eligible refs.now table.now blocked }
+    ensures indexed {
+        result ≡ true → specs.indexed refs.now table.now ranks.new (length table.now) blocked
+    }
 {
     let mut i = 0;
     while i < table.len() {
@@ -125,6 +136,12 @@ pub fn release_table(
         (k : ℕ) → result ≡ Some k → (k ≤ pinned) ×
         (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×
         specs.released refs.old refs.new table.now (length table.now)
+    }
+    ensures budget { (k : ℕ) → result ≡ Some k → pinned ≤ k + length table.now }
+    ensures shared {
+        (k i p n : ℕ) → result ≡ Some k → i < length table.now →
+        get_elem? table.now i ≡ Some p → get_elem? refs.old p ≡ Some n →
+        1 < n → get_elem? refs.new p ≢ Some 0
     }
 {
     if issued != completed || table.len() > pinned || pinned > refs.len() || ranks.len() != refs.len() {

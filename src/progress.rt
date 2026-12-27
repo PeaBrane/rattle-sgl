@@ -2,6 +2,8 @@
 
 /// Complete an issued span, returning (pending inputs, outputs left, sample due).
 /// The final sampled token never needs a forward pass.
+/// Remaining device inputs are pending + (left − 1) with natural subtraction.
+/// This quantity counts tokens, even when each ticket uses a different budget.
 #[total]
 pub fn advance(pending: usize, left: usize, issued: usize) -> (usize, usize, bool)
     ensures invalid {
@@ -23,6 +25,14 @@ pub fn advance(pending: usize, left: usize, issued: usize) -> (usize, usize, boo
     ensures rank {
         0 < left → 0 < issued → issued ≤ pending →
         result.0 + result.1 < pending + left
+    }
+    ensures work {
+        0 < left → 0 < issued → issued ≤ pending →
+        result.0 + (result.1 - 1) + issued ≡ pending + (left - 1)
+    }
+    ensures residual {
+        0 < left → 0 < issued → issued ≤ pending →
+        ((0 < result.0) × (0 < result.1)) ⊎ (result ≡ (0, 0, true))
     }
     ensures service {
         (budget : ℕ) → 0 < budget → 0 < pending → 0 < left → issued ≡ min pending budget →

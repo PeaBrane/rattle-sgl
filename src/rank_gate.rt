@@ -3,6 +3,9 @@
 //! A physical rank reports through its own socket. Sequence numbers are
 //! consecutive within a single, unrecoverable group incarnation. A false
 //! synchronization flag can never advance a collective or release the group.
+
+pub const VOCAB: u32 = 131072;
+
 #[total]
 pub fn receipt(expected: u64, received: u64, lane: u64, rank: u64, op: u32, quiet: bool) -> bool
     ensures identity {
@@ -55,4 +58,76 @@ pub fn retire(
     }
     *saved = 0;
     current
+}
+
+/// Compare both saved predictions before consuming the ticket. A committed
+/// group must agree even for a stopped row. An abort has no predictions.
+/// The ordinary row gate still decides publication and physical retirement.
+#[total]
+pub fn resolve(
+    saved: &mut u64, current: u64, cancelled: bool, n: u64,
+    cursor: crate::protocol::Cursor, owner: u64, id: u64,
+    leader: Option<(u32, bool)>, peer: Option<(u32, bool)>,
+) -> (u64, u32, bool)
+    ensures rejected {
+        result.0 ≡ 0 → (result ≡ (0, 0, false)) × (saved.new ≡ saved.old)
+    }
+    ensures released {
+        result.0 ≢ 0 → (owner ≡ id) × (0 < id) × (0 < n) ×
+        (cursor.1 ≡ 4) × (cursor.2 ≡ 4) × (leader ≡ peer) ×
+        (result.0 ≡ saved.old) × (result.0 ≡ current) × (saved.new ≡ 0)
+    }
+    ensures commit {
+        result.0 ≢ 0 → cursor.4 ≡ 1 →
+        (cursor.0 ≡ n) × (cursor.3 ≡ false) × (leader ≢ None)
+    }
+    ensures abort {
+        result.0 ≢ 0 → cursor.4 ≢ 1 → (cursor.4 ≡ 2) × (cursor.0 ≤ n) ×
+        (cursor.3 ≡ true) × (cancelled ≡ true) × (leader ≡ None)
+    }
+    ensures stopped { cancelled ≡ true → (result.1 ≡ 0) × (result.2 ≡ false) }
+    ensures prediction {
+        result.0 ≢ 0 → cancelled ≡ false → (cursor.4 ≡ 1) ×
+        (result.1 < types.rank_gate-VOCAB) × (leader ≡ Some (result.1, result.2)) ×
+        (peer ≡ Some (result.1, result.2))
+    }
+    ensures agreed {
+        (token : ℕ) (eos : Bool) → owner ≡ id → 0 < id → 0 < current → current ≡ saved.old →
+        0 < n → cursor ≡ (n, 4, 4, false, 1) → leader ≡ Some (token, eos) →
+        peer ≡ leader → token < types.rank_gate-VOCAB → result.0 ≡ current
+    }
+    ensures drained {
+        owner ≡ id → 0 < id → 0 < current → current ≡ saved.old → 0 < n →
+        cursor.0 ≤ n → cursor.1 ≡ 4 → cursor.2 ≡ 4 → cursor.3 ≡ true → cursor.4 ≡ 2 →
+        cancelled ≡ true → leader ≡ None → peer ≡ None → result.0 ≡ current
+    }
+{
+    if owner != id || id == 0 {
+        return (0, 0, false);
+    }
+    let prediction = match leader {
+        Some(a) => match peer {
+            Some(b) => {
+                if cursor.4 != 1 || a.0 >= VOCAB || a.0 != b.0 || a.1 != b.1 {
+                    return (0, 0, false);
+                }
+                a
+            }
+            None => return (0, 0, false),
+        },
+        None => match peer {
+            Some(_) => return (0, 0, false),
+            None => {
+                if cursor.4 != 2 {
+                    return (0, 0, false);
+                }
+                (0, false)
+            }
+        },
+    };
+    let ticket = retire(saved, current, cancelled, n, cursor);
+    if cancelled || ticket == 0 {
+        return (ticket, 0, false);
+    }
+    (ticket, prediction.0, prediction.1)
 }

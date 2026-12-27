@@ -74,6 +74,7 @@ pages-release_table = record {
     (now.i ≤ length now.table.now) ×
     (length now.refs.old ≡ length now.args.refs.old) ×
     (length now.table.now ≤ now.left + now.i) × (now.left ≤ now.pinned) ×
+    (now.pinned ≤ now.left + now.i) ×
     (now.pinned ≤ length now.refs.old) × (now.issued ≡ now.completed) ×
     (occupied now.refs.old + now.pinned ≡ occupied now.args.refs.old + now.left) ×
     releasable now.args.refs.old now.table.now ×

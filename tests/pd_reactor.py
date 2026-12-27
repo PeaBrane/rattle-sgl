@@ -12,7 +12,7 @@ from serving.driver import Mock, Row
 from serving.pd_device import _mock_copy
 from tests.reactor import (
     HOST, IDLE, TIMEOUT, expected_tokens, finish, generate, listen_port, read_event,
-    request_json, wait_metrics,
+    malformed_receipt, request_json, wait_metrics,
 )
 
 
@@ -189,6 +189,8 @@ def check_overlap(port, p, d, pd, history, shared):
         assert request_json(port, "DELETE", "/generate/3") == {"cancelled": True}
         finish(b, 3, "cancelled")
         wait_metrics(port, cancelled=1, terminals=2, inflight=3, pinned=13, committed=14)
+        malformed_receipt(port, pd.link, held, token=1, eos=0)
+        check_cache(port, prefix)
         d.complete(decode)
         assert read_event(a) == {"id": 2, "token": expected[1]}
         finish(a, 2, "length")
@@ -204,7 +206,7 @@ def check_overlap(port, p, d, pd, history, shared):
         pd.complete(current)
         assert read_event(c) == {"id": 4, "token": expected_tokens(peer, 1)[0]}
         finish(c, 4, "length")
-    final = wait_metrics(port, **IDLE, terminals=4, cancelled=1, stale=3, hits=432)
+    final = wait_metrics(port, **IDLE, terminals=4, cancelled=1, stale=4, hits=432)
     check_cache(port, prefix)
     return final
 
@@ -261,7 +263,7 @@ def check_copy_coalescing(port, p, pd):
         for rid, stream in peers.items():
             assert read_event(stream) == {"id": rid, "token": expected_tokens(prompts[rid], 1)[0]}
             finish(stream, rid, "length")
-    return wait_metrics(port, **IDLE, terminals=9, cancelled=2, stale=3, max_batch=2)
+    return wait_metrics(port, **IDLE, terminals=9, cancelled=2, stale=4, max_batch=2)
 
 
 def check_drain(port, p, d, pd, dp, history):
@@ -281,6 +283,7 @@ def check_drain(port, p, d, pd, dp, history):
         assert request_json(port, "DELETE", "/generate/5") == {"cancelled": True}
         finish(stream, 5, "cancelled")
         wait_metrics(port, active=1, inflight=1, pinned=1, committed=3, terminals=10, cancelled=3)
+        malformed_receipt(port, dp.link, reverse, token=0, eos=1)
         check_cache(port, history[:144])
         dp.complete(reverse)
 

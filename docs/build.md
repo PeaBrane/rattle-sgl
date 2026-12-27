@@ -13,7 +13,8 @@ stay on the disposable runner. Test output is in the Actions log.
 * The end-to-end job verifies the executable against the Rattle verdict.
   It exercises the scheduler and loopback HTTP server, holds real CPU
   worker replies across Stop, compares four executor modes against their
-  checksum references, and drives the Rust frontend with and without
+  checksum references, rejects five replay corruptions, checks peer and
+  lane interleavings, and drives the Rust frontend with and without
   tool parsing. The [hardware checks](device.md#reproduce-the-checks)
   remain separate.
 
@@ -182,6 +183,13 @@ syntax error, wrong goal or unexpected success fails the run.
 | Fail to restore reservation credit after rollback | `ledger-retract` | `returns-clause-charge` |
 | Accept another rank's control receipt | `rank_gate-receipt` | `returns-clause-identity` |
 | Skip the wider cleanup after a late Stop | `spec_gate-phase` | `returns-clause-settle` |
+| Skip the FIFO head | `admit-head` | `returns-clause-fifo` |
+| Count a stale receipt as service | `stream_gate-stream_step` | `returns-clause-history` |
+| Publish into a full queue | `stream_gate-stream_step` | `returns-clause-frames` |
+| Overwrite the prediction during a copy | `handoff-receive` | `returns-clause-preserved` |
+| Publish a stopped restore | `tier_gate-settle` | `returns-clause-cancelled` |
+| Ignore rank disagreement on EOS | `rank_gate-resolve` | `returns-clause-prediction` |
+| Ignore a speculative stop token | `spec_gate-resolve` | `returns-clause-stop` |
 
 The script restores the original inputs, verifies their hashes, rebuilds,
 repeats the smoke test and compares the resulting binary with the baseline

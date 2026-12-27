@@ -4,6 +4,8 @@
 //! 4 mirrors a newly completed D page back to P. Zero is idle.
 //! Every issued operation, including each copy, has its own ticket.
 
+use crate::{ledger, row};
+
 #[total]
 pub fn select(active: u64, pending: u8, prompt: usize, ready: usize) -> u8
     ensures busy { 0 < active → result ≡ 0 }
@@ -70,4 +72,151 @@ pub fn ack(
         return 4;
     }
     5
+}
+
+/// Save the producer's prediction through the copy. A queued copy has no
+/// device user yet. Only step 5 may pass the saved prediction and the
+/// still-live ticket to row::complete in the same reactor turn.
+#[total]
+pub fn receive(
+    lane: u8, received_lane: u8, ticket: &mut u64, received: u64,
+    stopped: bool, boundary: bool, pending: &mut u8,
+    prediction: &mut (u32, bool), token: u32, eos: bool,
+) -> u8
+    ensures exact {
+        (result ≢ 0) ↔ ((0 < lane) × (lane ≤ 4) × (lane ≡ received_lane) ×
+        (0 < ticket.old) × (ticket.old ≡ received))
+    }
+    ensures retained {
+        (result ≡ 0) ⊎ (result ≡ 5) →
+        (ticket.new ≡ ticket.old) × (pending.new ≡ pending.old)
+    }
+    ensures producer {
+        result ≢ 0 → lane ≤ 2 → prediction.new ≡ (token, eos)
+    }
+    ensures preserved {
+        (result ≡ 0) ⊎ (3 ≤ lane) → prediction.new ≡ prediction.old
+    }
+    ensures queued {
+        result ≢ 0 → result ≢ 5 →
+        (ticket.new ≡ 0) × (pending.new ≡ result) × (stopped ≡ false) ×
+        (((lane ≡ 1) × (result ≡ 3)) ⊎ ((lane ≡ 2) × (boundary ≡ true) × (result ≡ 4)))
+    }
+    ensures forward { result ≢ 0 → stopped ≡ false → lane ≡ 1 → result ≡ 3 }
+    ensures reverse {
+        result ≢ 0 → stopped ≡ false → lane ≡ 2 → boundary ≡ true → result ≡ 4
+    }
+    ensures settle {
+        result ≢ 0 → (stopped ≡ true) ⊎ (3 ≤ lane) ⊎ ((lane ≡ 2) × (boundary ≡ false)) →
+        result ≡ 5
+    }
+{
+    let next = ack(lane, received_lane, *ticket, received, stopped, boundary);
+    if next != 0 && lane <= 2 {
+        *prediction = (token, eos);
+    }
+    if next == 3 || next == 4 {
+        *ticket = 0;
+        *pending = next;
+    }
+    next
+}
+
+/// Proof harness on one funded row, with no intervening peer edits. Follow
+/// a prompt chunk or a page-ending decode through its mirror, optionally
+/// stopping in flight. Both matching receipts must attest quiescence. Code
+/// 6 also excludes the private partial decode that needs no mirror.
+#[total]
+pub fn copy_trace(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+    frontier: u64, left: usize, prompt: usize, start: usize, issued: usize,
+    stored: usize, width: usize, token: u32, eos: bool, room: bool, stop: bool,
+) -> (u8, bool, bool, bool)
+    ensures finishes {
+        frontier + 1 < types.page-MAX → 0 < left → start < issued → issued ≤ stored →
+        0 < width → (start < prompt) ⊎ (issued % width ≡ 0) →
+        length table.now ≡ 1 + (issued - 1) / width → length ranks.old ≡ length refs.old →
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand →
+        specs.releasable refs.old table.now → result.0 ≤ 4
+    }
+    ensures stopped { result.0 ≤ 4 → stop ≡ true → result ≡ (3, false, false, true) }
+    ensures chunk {
+        result.0 ≤ 4 → stop ≡ false → issued < stored → result ≡ (0, false, false, false)
+    }
+    ensures end_of_sequence {
+        result.0 ≤ 4 → stop ≡ false → issued ≡ stored → eos ≡ true →
+        result ≡ (4, false, true, true)
+    }
+    ensures last {
+        result.0 ≤ 4 → stop ≡ false → issued ≡ stored → eos ≡ false → left ≡ 1 →
+        result ≡ (2, room, true, true)
+    }
+    ensures more {
+        result.0 ≤ 4 → stop ≡ false → issued ≡ stored → eos ≡ false → 1 < left →
+        result ≡ (1, room, not room, not room)
+    }
+    ensures held {
+        result.3 ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures once {
+        result.3 ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    let mut serial = frontier;
+    let mut ticket = 0u64;
+    let mut pending = 0u8;
+    let mut prediction = (0u32, false);
+    let mut closed = false;
+    let mut remaining = left;
+    let mut ready = start;
+    let lane = select(ticket, pending, prompt, ready);
+    if !row::issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
+                   table.len(), demand, *pinned, *committed, refs.len()) {
+        return (6, false, false, false);
+    }
+    let boundary = issued % width == 0;
+    if lane == 2 && !boundary {
+        return (6, false, false, false);
+    }
+    let sent = ticket;
+    let next = receive(lane, lane, &mut ticket, sent, closed, boundary,
+                       &mut pending, &mut prediction, token, eos);
+    prove! { (3 ≤ next) × (next ≤ 4) × (ticket ≡ 0) × (pending ≡ next) };
+    let mirror = select(ticket, pending, prompt, ready);
+    prove! { (start < prompt → mirror ≡ 3) × (prompt ≤ start → mirror ≡ 4) };
+    pending = 0;
+    if !row::issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
+                   table.len(), demand, *pinned, *committed, refs.len()) {
+        return (6, false, false, false);
+    }
+    let copy = ticket;
+    prove! { sent < copy };
+    if stop {
+        let terminal = ledger::close(
+            refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+        );
+        prove! { terminal ≡ (true, true, false) };
+    }
+    let stale = receive(mirror, mirror, &mut ticket, sent, closed, boundary,
+                        &mut pending, &mut prediction, 0, false);
+    let busy = select(ticket, pending, prompt, ready);
+    prove! { (stale ≡ 0) × (busy ≡ 0) × (closed ≡ stop) × (ticket ≡ copy) };
+    let done = receive(mirror, mirror, &mut ticket, copy, closed, boundary,
+                       &mut pending, &mut prediction, 0, false);
+    prove! { (done ≡ 5) × (ticket ≡ copy) × (pending ≡ 0) × (prediction ≡ (token, eos)) };
+    let decision = row::complete(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
+        copy, &mut remaining, &mut ready, issued, stored, prediction.1, room,
+    );
+    prove! { decision.0 ≤ 4 → (stop ≡ true → ready ≡ start) × (stop ≡ false → ready ≡ issued) };
+    let duplicate = receive(mirror, mirror, &mut ticket, copy, closed, boundary,
+                            &mut pending, &mut prediction, 0, false);
+    prove! { decision.0 ≤ 4 → (duplicate ≡ 0) × (ticket ≡ 0) };
+    decision
 }
