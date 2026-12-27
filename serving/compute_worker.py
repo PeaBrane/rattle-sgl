@@ -83,6 +83,11 @@ def _load_model(
     if model == "mock":
         return Mock(num_pages, page_size).forward, lambda: None, frozenset()
 
+    qwen, sync = load_qwen(model, num_pages, page_size)
+    return qwen.forward, sync, frozenset({151643, 151645})
+
+
+def load_qwen(model: str, num_pages: int, page_size: int):
     import torch
 
     from .qwen import Qwen
@@ -98,7 +103,7 @@ def _load_model(
         qwen.forward([Row(1, 1, 0, [0], [100, 101])])
         qwen.forward([Row(1, 2, 2, [0], [102])])
         torch.cuda.synchronize(device)
-    return qwen.forward, partial(torch.cuda.synchronize, device), frozenset({151643, 151645})
+    return qwen, partial(torch.cuda.synchronize, device)
 
 
 def serve_connection(connection: socket.socket, model: str) -> None:

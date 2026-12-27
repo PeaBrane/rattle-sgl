@@ -96,6 +96,12 @@ commitments or pending replies at shutdown. The CPU suite separately
 connected the final lane to a different worker identity and required
 startup to fail before listening.
 
+`modesSplit6` repeated the two-L4 run with reservations charged against
+the actual page references. All 11 requests matched private-KV replay,
+with one Stop, up to three rows per batch, 464 reused tokens and zero
+outstanding work at drain. This replay checks equivalence to the same
+model implementation with the observed batch shapes.
+
 ## Original single-request reference
 
 [Split](../serving/disagg.py) runs one request at a time on a single host.

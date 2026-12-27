@@ -70,6 +70,12 @@ CUDA event intervals for compute overlapped 40 spill and 12 restore
 intervals. These intervals include possible launch gaps. Establishing
 hardware utilization or a throughput improvement requires a separate test.
 
+`modesTier6` repeated the test with the [combined reservation
+ledger](../notes/scheduler.md#validation-record). All 13 requests matched
+replay, including the two Stops. The peer finished while two pins and two
+copy tickets were held. The host again recorded 75 spills, 41 restores
+and zero outstanding transfers, pins or commitments at drain.
+
 ## Serialized HTTP worker
 
 The original [TieredQwen](../serving/hicache.py) path uses the scheduler
