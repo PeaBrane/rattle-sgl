@@ -1,18 +1,12 @@
 # Dynamo Rust frontend for the checked token host
 
-This experimental path uses [Dynamo frontend crates](https://github.com/ai-dynamo/frontend-crates/tree/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f)
-and the [Rattle token server](reactor.md). The frontend handles HTTP, SSE,
-OpenEngine v1 gRPC, templates, tokenization and incremental decoding. The
-Rattle process owns requests, batches, publication decisions and logical KV
-lifetimes. A replaceable worker owns physical tensors and execution.
-
-The frontend connects to a trusted host over loopback or consults its own
-[local index](local-index.md) before selecting one. It does not need
-a Python HTTP server, the Dynamo runtime, or a Rattle library export.
-The OpenEngine API is distinct from the SGLang sidecar RPC service. Use
-the [native Rust worker](dynamo.md) for Dynamo registration and KV events.
-Both binaries share the same [token transport](../native/host/client.rs).
-The public Spaces use their own adapter.
+This standalone frontend supplies HTTP, SSE, OpenEngine v1 gRPC, templates,
+tokenization and incremental decoding through pinned [Dynamo frontend crates](https://github.com/ai-dynamo/frontend-crates/tree/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f).
+It uses the [token transport](../native/host/client.rs) to reach a private
+[Rattle host](reactor.md), optionally choosing one through its
+[local index](local-index.md). For stock Dynamo registration, KV events
+and protocol differences, see the [Dynamo worker](dynamo.md). The
+[public Space](../demo/README.md) uses its own adapter.
 
 ## Run the CPU test
 
@@ -21,6 +15,7 @@ The test environment used Rust 1.100.1 on Debian bookworm with CMake,
 Clang, libclang and protoc. Build from the repository root.
 
 ```sh
+cargo test --locked --manifest-path native/frontend/Cargo.toml
 cargo build --locked --manifest-path native/frontend/Cargo.toml
 FRONTEND=native/frontend/target/debug/rattle-dynamo
 .venv/bin/python -m tests.native_frontend --binary "$BINARY" --frontend "$FRONTEND"
@@ -33,10 +28,9 @@ a reply, observe cancellation, and then let the device finish.
 
 ## Run one model
 
-Start a matching worker and token host as in [the token server guide](reactor.md).
-Use a local Qwen3-0.6B model directory on the GPU host. The frontend only reads
-its tokenizer and template files. Specify the token port, combined HTTP
-and gRPC port, served model name, and tokenizer directory.
+Start a [Qwen3-0.6B executor and token host](device.md#qwen3-06b-on-linux).
+Pass the token port, combined HTTP and gRPC port, served model name, and
+model directory. The frontend reads the tokenizer and template files.
 
 ```sh
 "$FRONTEND" 9010 9020 Qwen3-0.6B "$MODEL"
@@ -48,24 +42,22 @@ curl -N -H 'Content-Type: application/json' --data \
   http://localhost:9020/v1/completions
 ```
 
-Use `GET /ready` for admission readiness. The frontend probes a token host
-with a one-second deadline and returns 503 when the probe fails. Indexed
-mode asks its local index for a candidate first. Neither probe consumes a
-generation ID. The model list and `/health` can remain available after a
-host exits.
+Use `GET /ready` for admission readiness. The frontend asks the token host
+within a one-second deadline and returns 503 on failure. In indexed mode it
+first selects a candidate. Readiness probes consume no generation IDs.
+Model metadata and `/health` can remain available after a host exits.
 
-The private pilot supports single-prompt greedy generation with up to
-1,024 prompt tokens and 128 output tokens. Server metadata reports eight
-running rows, 1,024 batched tokens and 256 blocks of 16 tokens. Use the
-tested fields only. The upstream frontend can normalize or omit request
-fields before the adapter sees them. No claim of general OpenAI, tool,
-schema or Anthropic compatibility on this path.
+The frontend supports single-prompt greedy generation at the
+[token host limits](reactor.md#run-on-linux) and reports eight running
+rows, 1,024 batched tokens and 256 blocks of 16 tokens. Use the fields
+covered by the tests. Upstream can normalize or omit request fields
+before the adapter sees them. The validation below covers specific
+completions, chat and OpenEngine exchanges.
 
 ### Private Qwen3 tool publication experiment
 
-Add `--qwen3-tools` after the tokenizer directory only for controlled
-Chat Completions clients. This leaves the default frontend and Spaces
-unchanged. Use Qwen3's JSON envelopes, optional explicit `<think>` tags,
+Add `--qwen3-tools` to the frontend command for controlled Chat
+Completions clients. Use Qwen3's JSON envelopes, optional explicit `<think>` tags,
 non-strict function definitions, automatic tool selection and parallel
 calls allowed. The pinned [Hermes parser](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/parsers/v2/src/unified/hermes.rs#L265-L289)
 handles this format. The upstream Qwen3-Coder grammar expects XML.
@@ -77,11 +69,9 @@ trailer. It requires explicit closing tags, consecutive indexes, offered
 names and parser completion for every call. Each envelope must contain
 exactly `name` and an `arguments` object. Duplicate keys at any depth,
 embedded control delimiters or a mismatch with staged argument bytes
-invalidate the entire batch. Only then
-does Dynamo receive the original argument deltas and assign IDs. A length
-limit discards held calls. Cancellation is an engine error or a dropped
-stream, so the parser cannot normally flush its tail. Bytes committed
-before a cancellation can still arrive.
+invalidate the entire batch. After validation Dynamo receives the original
+argument deltas and assigns IDs. Length exhaustion and cancellation
+discard held calls.
 
 The [upstream handler](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/http/handlers/chat.rs#L67-L100)
 does not pass tool choice or parallel-call restrictions to this hook.
@@ -94,21 +84,13 @@ in the client. Require a successful `tool_calls` finish and, for SSE,
 are committed. The decoder, parser and turn checks are trusted Rust code.
 This experiment adds no formal proof of tool validity or model accuracy.
 
-Run the Rust tests and scripted worker against the same binaries as above.
-The worker feeds byte-fallback tokens and holds a late completion through
-cancellation. It exercises the serving path without model inference.
+Run the [CPU harness](#run-the-cpu-test) with the opt-in parser. The
+scripted worker feeds byte-fallback tokens and holds a late completion
+through cancellation. For real-model tool calls, use the
+[Agents SDK test](agents.md#run-the-real-model-smoke-test).
 
 ```sh
-cargo test --locked --manifest-path native/frontend/Cargo.toml
 .venv/bin/python -m tests.native_frontend --binary "$BINARY" --frontend "$FRONTEND" --qwen3-tools
-```
-
-For the GPU check start with free ports and no separate model processes.
-The harness launches both servers and the PyTorch worker itself.
-
-```sh
-.venv/bin/python -m tests.native_qwen --binary "$BINARY" --frontend "$FRONTEND" \
-  --model "$MODEL" --out results.json
 ```
 
 ## Ownership and limits
@@ -119,23 +101,17 @@ The harness launches both servers and the PyTorch worker itself.
   private sequence ID and connection identify each attempt. Never reuse
   a public ID until previous streams and aborts have drained. The upstream
   cancellation map uses public IDs.
-- Dropping the stream closes its host socket. A polled cancellation
-  interrupts connect and reads. The host observes EOF as Stop. A cancelled
+- Dropping the stream closes its host socket. Cancellation interrupts
+  polled connects and reads. The host observes EOF as Stop. A cancelled
   stream returns a cancellation error so normal parser finalization cannot
-  flush pending text. Physical retirement still requires a worker fence.
-  Bytes already committed can still arrive. There is no bound on time from
-  a remote disconnect to its detection without fair polling and transport
-  progress.
-- HTTP 200 alone is insufficient. A stream must have matching request
-  IDs, a valid terminal frame and a complete end marker. An idle worker
-  loss can still surface on the next batch. A failed host must be replaced
-  with a fresh pool. Frontend model metadata is static and cannot certify
-  worker readiness.
-- The frontend allows five seconds to open the token stream and 125
-  seconds per frame. The first frame can include FIFO waiting and up to
-  eight prefill batches. A healthy but slow request can exceed this
-  deadline even while each batch meets the worker's 120-second deadline.
-  A timeout closes the stream and gives no permission to reuse KV pages.
+  flush pending text. Detection requires fair polling and transport
+  progress. The [token host](reactor.md#decisions-and-assumptions) owns
+  physical retirement.
+- The transport checks request IDs, the terminal frame and `[DONE]`.
+  It allows five seconds to open the stream and 125 seconds per frame.
+  The first frame can include FIFO waiting and up to eight prefill batches,
+  so even timely batches can exceed the frame deadline. A timeout closes
+  the stream.
 - The Rust adapter and upstream libraries are trusted. No proof covers
   transport ordering, decoder behavior, the complete live registry or
   CUDA. Keep both listeners private. No TLS or authentication is configured.
@@ -160,6 +136,14 @@ the checked route executable next to its verdict.
 ```
 
 ### Previous builds
+
+For the Qwen smoke test, the harness launches both servers and a
+PyTorch reference worker without the opt-in tool parser.
+
+```sh
+.venv/bin/python -m tests.native_qwen --binary "$BINARY" --frontend "$FRONTEND" \
+  --model "$MODEL" --out results.json
+```
 
 The CPU integration used the checked executable with SHA-256
 `e8b1dde61406583f14cde9301478016d0920fa735d1b899c98a0dcb651c5dc08`.

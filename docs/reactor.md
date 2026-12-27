@@ -1,27 +1,14 @@
 # Integrated token server
 
-The experimental host runs an HTTP/1.1 event loop and the existing scheduler
-in one Rattle executable. It admits a request, assigns KV slots, issues
-chunks, fences cancellation, queues SSE events and retires pages. It calls
-`Scheduler::dispatch` directly. Only the device batch crosses a worker link.
-There is no per-step Python scheduler client on this path.
+The host runs the HTTP/1.1 event loop and scheduler in one Rattle executable.
+It admits requests, assigns KV slots, calls `Scheduler::dispatch` directly,
+fences cancellation, queues SSE events and retires pages.
 
 ## Run on Linux
 
-Use the [checked build](build.md) from this revision. Start a private
-loopback worker in one terminal and pass its printed port in another.
-The mock is a causal checksum. A local BF16 Qwen3-0.6B directory selects
-the [CUDA implementation](device.md) in a GPU-enabled build.
-Use a trusted isolated host. Neither socket authenticates peers.
-
-```sh
-cargo build --locked --release --manifest-path native/executor/Cargo.toml
-native/executor/target/release/sgl-executor --model mock --port 9011
-```
-
-```sh
-"$BINARY" --serve 9010 9011
-```
+Start the [CPU quick start](device.md#cpu-quick-start) pair on an isolated
+Linux machine. The commands below use its token port, 9010. To substitute a
+local Qwen3-0.6B checkpoint, use the [GPU executor](device.md#qwen3-06b-on-linux).
 
 ```sh
 curl -N -H 'Content-Type: text/plain' --data '6 65 66 67' http://127.0.0.1:9010/generate/1
@@ -30,21 +17,21 @@ curl -X POST http://127.0.0.1:9010/drain
 ```
 
 The first decimal word is the output limit (1–128), followed by 1–1,024
-token IDs in the Qwen embedding range. Use a unique positive u64 request
-ID. A duplicate receives 409 even after completion. Restart the pair
-after draining at the lifetime cap of 1,048,576 IDs. Each accepted turn
+token IDs in the worker's vocabulary with an upper bound of 151,935.
+Use a unique positive u64 request ID. A duplicate receives 409 even after
+completion. Restart the pair after draining at the lifetime cap of
+1,048,576 IDs. Each accepted turn
 streams token IDs and one finish reason followed by `[DONE]`. A broken
 connection can prevent delivery. `DELETE /generate/{id}` stops a live
 attempt. A client write half-close also means Stop. Drain rejects new
 generation, allows pending cancellation and exits when outstanding work
 and buffered responses retire.
 
-The port handles one bounded request per connection and supports neither
-TLS nor chunked input. Use the [Rust frontend](native.md) for text or
-OpenEngine gRPC. For the [native Dynamo worker](dynamo.md), pass
-`--kv-events` after the two ports. This opts the host into a private
-`GET /cache` route containing raw token IDs. It returns 404 by default.
-The [ZeroGPU chat](../demo/README.md) uses a separate adapter.
+The port handles one bounded request per connection without TLS or
+authentication. Keep it on trusted loopback and send input with
+`Content-Length`. Use the [Rust frontend](native.md)
+for text or OpenEngine gRPC. Optional host flags enable private
+[`/cache`](kv-events.md) and [`/routing`](local-index.md) views.
 
 `GET /ready` returns 204 while the host accepts new IDs. Drain and
 exhaustion of the lifetime ID budget close admission, set readiness to
@@ -60,7 +47,7 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
   can issue other lanes independently. Other sockets continue to make progress
   during device work. A stalled device can still block all generation.
 - An ordinary compute lane can drain up to the scheduler's row limit
-  of ready replies per turn. The speculative lane still handles one.
+  of ready replies per turn. The speculative lane handles one.
   A malformed EOS field or a prediction on a copy acknowledgement
   cannot consume a ticket or extend its deadline.
 - A connection holds at most eight ordinary output frames and one reserved
@@ -73,22 +60,20 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
   a worker failure. Rows carry owned copies of request IDs, tickets, start
   positions, logical page tables and token IDs. No borrowed buffers or
   device pointers cross the socket. No pages move between worker incarnations.
-- The worker must honor read and write regions and finish every user of
-  those regions before reporting the ticket. The CUDA adapter synchronizes
-  before replies. On an ambiguous failure, the host stops the instance.
-  A timeout never certifies the old pages for reuse. Operators must retire
-  that worker and use fresh storage. There is no recovery of in-flight work.
-  The host polls the link only during a batch. A worker lost while idle
-  can therefore cause a new stream to end after HTTP 200 without `[DONE]`.
-  Clients must treat a missing end marker as an incomplete response.
-- The total Rattle helpers check ticket resolution, cancellation, terminal
-  decisions and publication under a supplied queue credit. The Rust dialect
-  within the executable still owns socket I/O, registry consistency,
-  exactly-once consumption of a decision and applying it to the page table.
-  These are tested obligations. The complete cross-request invariant and
-  eventual termination of the server have no end-to-end proof. Progress
-  requires fair polling, a responsive worker and eventual delivery or
-  confirmed failure. See [scheduler contracts](../notes/scheduler.md).
+- Each [worker reply](device.md#who-owns-a-batch) must attest that all
+  physical users of its granted regions have finished. On ambiguous failure,
+  the host stops and the operator retires that worker and its storage.
+  An idle device failure can surface on the next batch after HTTP 200.
+  Clients must treat a missing `[DONE]` as an incomplete response.
+- The [ordinary row history proof](../notes/scheduler.md#a-request-across-scheduler-turns)
+  composes checked dispatch, Stop and completion steps. It bounds service
+  in accepted completions and establishes at most one terminal and
+  retirement, with no later commits after Stop. The caller must supply
+  a coherent row and queue credit, authenticate receipts and apply each
+  decision once. The Rust-dialect registry, socket loop, cross-request
+  consistency and whole-server progress remain outside the proof. Progress
+  requires fair polling, responsive workers and eventual delivery or
+  confirmed failure.
 
 ## Reproduce
 
@@ -106,12 +91,11 @@ receipt order and prefix sharing. The [lane barriers](../tests/lane_overlap.py)
 hold a copy while an independent request finishes. They establish
 scheduler progress under those schedules. GPU overlap requires a hardware trace.
 
-The first loopback test controls actual ticket delivery and observes pool
-counters before acknowledging an in-flight cancellation. It injects stale
-and crossed replies, exercises two concurrent rows, compares cold and warm
-tokens, closes a stream and drains at EOS. The second uses the real worker
-protocol. The GPU command compares six greedy tokens before and after prefix
-reuse with eager full-history recomputation. This is a correctness workload.
+[`tests.reactor`](../tests/reactor.py) controls ticket delivery and checks
+pins across cancellation, stale and crossed replies, two concurrent rows,
+cold and warm tokens, disconnect and drain. The remote command runs the
+[reference GPU worker](../tests/reactor_worker.py) and compares six cold and
+warm greedy tokens with eager full-history recomputation.
 
 ## Combined host regression
 

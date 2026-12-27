@@ -1,24 +1,20 @@
 # OpenAI Agents SDK compatibility
 
-The unmodified OpenAI Agents SDK calls the [Rust frontend](native.md) at
-`/v1/chat/completions`. The checked Rattle host schedules Qwen3-0.6B and
-commits generated tokens. The SDK owns the agent loop and executes one
-in-memory fixture with no external access. The public chat has no tools.
-
-This integration supports **automatic tool choice only**. The test offers
-one non-strict function and asks the model to call it with `/no_think` and
-a 128-token limit. The model generates the entire tool envelope. The
-frontend does not enforce schema constraints, named or required choices,
-or single-call restrictions. Clients must authorize each call and validate
-its arguments before execution.
+The unmodified OpenAI Agents SDK calls `/v1/chat/completions` through
+the private [Qwen3 tool adapter](native.md#private-qwen3-tool-publication-experiment).
+Qwen3-0.6B generates the full tool envelope with automatic selection.
+The SDK owns the agent loop and executes one in-memory fixture. The test
+offers one non-strict function with `/no_think` and a 128-token limit.
+The harness must authorize calls and validate arguments before execution.
+The public chat runs separately without tools.
 
 ## Run the real-model smoke test
 
 On a CUDA machine, prepare a [checked host](build.md), the
-[frontend binary](native.md) and a local Qwen3-0.6B directory. Install the
-optional client dependencies in the project worktree. The harness starts
-the PyTorch worker, host and private frontend with `--qwen3-tools`. It runs
-the ordinary and speculative hosts sequentially on one GPU.
+[frontend binary](native.md#run-the-cpu-test) and a local Qwen3-0.6B directory.
+The harness starts the reference PyTorch worker, host and private frontend
+with `--qwen3-tools`. The `both` option runs ordinary and speculative
+serving sequentially on one GPU.
 
 ```sh
 uv pip install --python .venv/bin/python \
@@ -65,32 +61,28 @@ work. The speculative run also requires proposals. Aggregate counters
 cannot locate an accepted or rejected draft inside a particular call.
 
 The [scripted frontend checks](native.md#private-qwen3-tool-publication-experiment)
-exercise parallel calls, malformed second calls and cancellation on the
-direct and indexed paths. These use a controlled worker. Rendering, parsing,
-JSON validation and SDK execution remain trusted runtime boundaries.
+exercise parallel calls, malformed second calls and cancellation with a
+controlled worker. SDK execution and wire validation stay in the harness.
 
 [Pinned Agents SDK release](https://github.com/openai/openai-agents-python/releases/tag/v0.30.0) ·
 [Chat Completions adapter](https://github.com/openai/openai-agents-python/blob/v0.30.0/src/agents/models/openai_chatcompletions.py)
 
 ## Recorded native SDK result
 
-With the stricter envelope checks, the same four real-model cases passed
-on an L4. Each completed two turns and one fixture execution. After trimming
-whitespace, the final answer matched the fresh number in all four cases.
-Each host reused 688 prompt tokens and drained all tickets, reservations
-and pins. The speculative host proposed 95 tokens and accepted 27.
+With the stricter envelope checks, all four JSON or SSE and ordinary or
+speculative combinations passed on an L4. Each completed two turns and one
+fixture execution with the fresh number in the final answer after trimming
+whitespace. Each host reused 688 prompt tokens and drained all tickets,
+reservations and pins. Speculation proposed 95 tokens and accepted 27.
 
 ### Earlier results
 
-`sdkNative1` passed all four combinations of JSON or SSE and ordinary
-or speculative serving. It used the unmodified Agents SDK 0.30.0,
+`sdkNative1` passed the same four cases on one L4 with Agents SDK 0.30.0,
 OpenAI client 3.69.1 and Qwen3-0.6B at
-`c1899de289a04d12100db370d81485cdf75e47ca` on one L4.
-For each combination the model generated a call, the SDK executed
-`lookup_fixture` once and the next model turn returned the fresh value.
-Each host finished with four terminal decisions, 688 reused prompt tokens
-and zero live tickets, pins or commitments. The speculative host proposed
-92 tokens and accepted 28 across its four generations.
+`c1899de289a04d12100db370d81485cdf75e47ca`. Each host finished with four
+terminal decisions, 688 reused prompt tokens and zero live tickets, pins
+or commitments. Speculation proposed 92 tokens and accepted 28 across four
+generations.
 
 The [older SDK runs](../notes/protocols.md) used the retired Python
 `--chat` server and standalone `--spec` controller option. They forced a

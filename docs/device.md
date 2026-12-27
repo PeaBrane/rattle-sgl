@@ -1,10 +1,9 @@
 # Native device worker
 
-The [Rattle host](reactor.md) grants work and controls each request. A single
-`sgl-executor` process accepts one host on loopback. It owns the binary
-protocol, physical batch layouts, stream completion and KV movement. Only
-logical pages, token IDs, request IDs and tickets cross the sockets. Use an
-isolated machine. These links have no authentication.
+The [Rattle host](reactor.md) grants work and controls each request.
+`sgl-executor` accepts one host on loopback and owns the device protocol,
+physical batch layouts, stream completion and KV movement. The device
+links have no authentication. Run both on an isolated machine with trusted peers.
 
 ## CPU quick start
 
@@ -19,10 +18,9 @@ DEVICE=native/executor/target/release/sgl-executor
 "$DEVICE" --mode compute --model mock --port 9011
 ```
 
-The last command waits for a host. In another terminal start
-`"$BINARY" --serve 9010 9011`. For other modes copy **all** printed
-`DEVICE` ports in order after the HTTP port. Use a new pair of processes
-after drain or failure. The first column is the executor's `--mode`.
+In another terminal start `"$BINARY" --serve 9010 9011`. For other
+executor modes pass **all** printed worker ports after the HTTP port, in the
+order below. Restart both processes after drain or failure.
 
 | Mode | Host flag | Port order | Real model |
 | --- | --- | --- | --- |
@@ -30,6 +28,8 @@ after drain or failure. The first column is the executor's `--mode`.
 | [tier](hicache.md) | `--serve-hicache` | forward, spill, restore | One GPU and pinned host memory |
 | [spec](spec-native.md) | `--serve-spec` | forward and scrub | One GPU |
 | [pd](disagg.md) | `--serve-pd` | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
+
+[TP2](tp_native.md) uses its own rank worker.
 
 ## Qwen3-0.6B on Linux
 
@@ -51,8 +51,8 @@ reported library path points to a build machine, pass the real directory
 with `RUSTFLAGS="-L native=/path/to/lib"` and include it on the dynamic
 loader path at runtime. For PD, replace `--features gpu` with
 `--features nixl` and use the [NIXL setup](../native/transfer/README.md).
-A missing library or missing VRAM support fails startup. The Python
-reference workers remain available for migration tests.
+After the executor prints its port, start the host as in the CPU quick start.
+The Python reference workers remain available for migration tests.
 
 ## Who owns a batch
 
@@ -72,18 +72,16 @@ reference workers remain available for migration tests.
    the size of any rollback. [NIXL](../native/transfer/) registers both
    pools, copies authorized slot intervals and waits for a terminal
    success. Both PD directions share one serialized transfer agent.
-5. A success reply permits settlement of that exact ticket. Stop
-   suppresses future output commits while device work still holds its
-   pages. Previously queued bytes can arrive after Stop.
+5. A success reply permits the host to settle that exact ticket.
 
 The model must preserve addresses, plane order, device and dtype, keep its
-own temporaries alive on exceptions and join every auxiliary producer to
-the reported stream. The process intentionally retains each model until
-exit, including on uncertain transfers. A timeout, worker death or failed
-link cannot establish that an external resource is safe to reuse. Discard
-the incarnation and never attach a replacement worker to the old pool.
-The [row proofs](build.md) rely on the adapter and driver for truthful
-completion. They do not verify PyTorch, CUDA, UCX, NIXL or their bindings.
+temporaries alive on exceptions and join every auxiliary producer to the
+reported stream. The process retains each model until exit, including on
+uncertain transfers. A timeout or lost connection cannot establish quiescence.
+Never attach a replacement worker to the old pool.
+The [row proofs](build.md#ordinary-row-lifecycle) rely
+on the adapter and driver for truthful completion and physical quiescence.
+PyTorch, CUDA, UCX, NIXL and their bindings remain outside the proofs.
 
 ## Reproduce the checks
 

@@ -11,38 +11,29 @@ preserves the earlier interface and commands.
 | --- | --- |
 | Mock or greedy Qwen3-0.6B | [Rust executor](device.md) and `sgl --serve` |
 | OpenAI completions and chat | [Rust frontend](native.md) with a tokenizer directory |
-| Token streaming | `POST /generate/{id}` with a plain text output limit followed by input IDs |
+| Token streaming | [`POST /generate/{id}`](reactor.md#run-on-linux) with an output limit followed by input IDs |
 | Stop a token stream | Close its socket or send `DELETE /generate/{id}` to the same host |
 | Split prefill and decode | [`--serve-pd`](disagg.md) with `sgl-executor --mode pd` |
 | GPU and CPU KV | [`--serve-hicache`](hicache.md) with `sgl-executor --mode tier` |
 | Greedy speculative batches | [`--serve-spec`](spec-native.md) with `sgl-executor --mode spec` |
 | Route by prefix | [One local index per frontend](local-index.md) |
 
-The token port accepts up to 1,024 prompt and 128 output tokens. Generate
-with a fresh positive numeric ID per host lifetime. Existing clients must
-change their wire format. The host has no general cache flush or legacy
-cancellation fence header. Stop suppresses future output commits. Previously
-committed bytes can still arrive. Physical pages stay pinned until the last
-matching completion confirms quiescence.
-
-The [agent SDK example](agents.md) opts into `--qwen3-tools`, automatic
-selection and non-strict definitions. The frontend cannot enforce required
-or named selection, disable parallel calls or validate the argument schema.
-Check the tool name, arguments, permissions and result IDs in your harness
-before executing anything. Tool execution stays outside the server.
+Clients must adopt the [token wire format and lifetime IDs](reactor.md#run-on-linux).
+The legacy cache-flush endpoint and cancellation fence header are retired.
+See the [host's Stop and retirement contract](reactor.md#decisions-and-assumptions)
+and the [Agents SDK example](agents.md) for private tool use.
 
 For remote validation use [the build guide](build.md) and a new output
-directory per run. The split case uses two GPUs. The other device checks
-below use one. Running them can incur compute charges.
+directory per run. The split case uses two GPUs. Each other GPU check
+uses one. These commands can incur compute charges.
 
 ```sh
 modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu
 modal run tools/validate.py --binary "$BINARY" --mode gpu --out results/logits
-modal run tools/validate.py --binary "$BINARY" --mode reactor --out results/aggregate
-modal run tools/validate.py --binary "$BINARY" --mode split --out results/split
-modal run tools/validate.py --binary "$BINARY" --mode tier-native --out results/tier
 modal run tools/validate.py --binary "$BINARY" --mode spec-native --out results/spec
 ```
 
-See [benchmark commands](benchmark.md) for current workloads and the
-archived streaming comparison.
+See the [aggregate](reactor.md#reproduce), [split](disagg.md#integrated-host),
+[tier](hicache.md#integrated-host) and [speculative](spec-native.md#run-and-check)
+guides for mode-specific checks. See [benchmark commands](benchmark.md)
+for current workloads and the archived streaming comparison.
