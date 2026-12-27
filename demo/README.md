@@ -74,11 +74,11 @@ Timeouts and absent support fall back to anonymous access. The HTTP smoke
 client uses [the Hub's separate CLI header](https://huggingface.co/docs/hub/spaces-agents)
 only on explicit request. That check cannot verify the signed-in iframe.
 
-Run the release commands from the private project root with an already
+Run the release commands from the project root with an already
 authenticated Hub client. Review the five rendered files from
 `demo.publish.release`, including the model-specific card, and
 verify the current Space head before publishing. The allowlist excludes
-the publisher, tests, logs, private server sources and binary. The checked
+the publisher, tests, logs, server sources and binary. The checked
 release is installed separately through private Space configuration.
 Verify its digest against the compiler verdict before changing the pin.
 The installation command fills missing parts of this particular release.

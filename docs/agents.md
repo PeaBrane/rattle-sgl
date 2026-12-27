@@ -74,6 +74,14 @@ JSON validation and SDK execution remain trusted runtime boundaries.
 
 ## Recorded native SDK result
 
+With the stricter envelope checks, the same four real-model cases passed
+on an L4. Each completed two turns and one fixture execution. After trimming
+whitespace, the final answer matched the fresh number in all four cases.
+Each host reused 688 prompt tokens and drained all tickets, reservations
+and pins. The speculative host proposed 95 tokens and accepted 27.
+
+### Earlier results
+
 `sdkNative1` passed all four combinations of JSON or SSE and ordinary
 or speculative serving. It used the unmodified Agents SDK 0.30.0,
 OpenAI client 3.69.1 and Qwen3-0.6B at

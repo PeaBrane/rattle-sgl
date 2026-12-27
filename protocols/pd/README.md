@@ -1,6 +1,7 @@
 # Prefill → decode handoff
 
-One process owns one serialized slot. Its source is the prefill worker's
+This standalone controller tests one slot. For concurrent serving use
+[the integrated host](../../docs/disagg.md). The slot's source is the prefill worker's
 transfer pin, its destination the decode worker's reserved pages. Other
 references, including scheduler and cache pins, have their own lifetime.
 
@@ -81,5 +82,4 @@ run=$(mktemp -d)
 It checks the executable against its verdict, injects premature cancellation
 release, stale acceptance, duplicate grant and unsafe retry separately,
 requires each named proof failure, then restores and compares the binary.
-The resulting `sgl` is the handoff helper. Pass it separately from the
-scheduler executable.
+The resulting `sgl` is the isolated handoff helper used by the replay.

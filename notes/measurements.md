@@ -167,18 +167,19 @@ physical topology were unavailable.
 
 An earlier two-pair transport pilot on the same executable within each
 pair measured a packed/decimal latency ratio of 0.215. That check justified
-packing the live request payload. The checked scheduler still crosses the
-pipe on every admission. The fixed cost of a miss deserves further study.
+packing the request payload. The Python driver in that experiment crossed
+the pipe on every admission. The native host schedules requests in process.
 
 ## HTTP streaming
 
-The [streaming harness](../docs/benchmark.md) ran two resident servers on
-one NVIDIA L4, with requests sent to one at a time. Both used BF16, greedy
+The [retired streaming harness](../docs/benchmark.md#earlier-streaming-comparison)
+ran two resident servers on one NVIDIA L4, with requests sent to one at a
+time. Both used BF16, greedy
 generation, FlashInfer, decode graphs, 16-token pages, 8,192 KV slots and
-eight concurrent clients. Rattle chunks each request at 512 tokens.
+eight concurrent clients. Rattle chunked each request at 512 tokens.
 SGLang reported `chunked_prefill_size=2048` and the separate
-`max_prefill_tokens=16384` limit. Rattle reserves output growth and
-credits shared pinned pages. These policy differences are part of the
+`max_prefill_tokens=16384` limit. Rattle reserved output growth and
+credited shared pinned pages. These policy differences are part of the
 comparison.
 
 Each schedule used 8 control pairs and 12 comparison pairs with 32 timed
@@ -221,12 +222,12 @@ either p95 latency. We did not repeat confirmations to reach significance.
 
 The [build record](scheduler.md) identifies the checked executable starting
 with `89d67925`. Model snapshot and software versions are in the
-[README](../README.md). Use Modal modes `radix-confirm` and `confirm` with
-the pinned executable. The CPU and primary stream seeds are 43. The
+[benchmark guide](../docs/benchmark.md). The CPU lookup mode is `radix-confirm`. The
+asyncio runs used the [historical `confirm` schedule](https://github.com/PeaBrane/rattle-sgl/blob/a4d9fc72f70551fa2429c833fdcd6aebd93664be/bench/run.py#L92-L120).
+The CPU and primary stream seeds are 43. The
 short-generation seed is 44. The campaign artifact directories are
 `packedText`, `radixConfirm/radix`, `streamConfirm/stream` and
 `streamConfirm/streamShort`. Keep raw traces outside the repository.
-The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.
 
 ## Evidence audit (2026-12-26 PT)
 

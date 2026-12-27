@@ -20,6 +20,11 @@ class Tokenizer:
         return list(text.encode("ascii"))
 
 
+class Words:
+    def encode(self, text, *, add_special_tokens):
+        return [int.from_bytes(x.encode()) for x in re.findall(r"[a-zA-Z]+|[^a-zA-Z]", text)]
+
+
 class Fixture:
     def __init__(self, fault=None):
         self.fault = fault
@@ -35,6 +40,9 @@ class Fixture:
         self.prefixes[arm].add(prefix)
         usage = {"prompt_tokens": len(prompt), "completion_tokens": 1}
         text = str(prompt[-1])
+        if self.fault == "wrong_order":
+            usage["completion_tokens"] = 8
+            text = "00000000"
         if arm == "candidate":
             self.stats["terminals"] += 1
             self.stats["hits"] += hits
@@ -100,16 +108,15 @@ def synthetic_run(out, fault=None):
     with ExitStack() as stack:
         ports = {role: stack.enter_context(server(fixture, role)) for role in native.PORTS}
         with redirect_stderr(StringIO()), redirect_stdout(StringIO()):
-            result = native.run(Tokenizer(), out.parent, out, "pilot", ports)
+            if fault == "wrong_order":
+                result = native.run(Words(), out.parent, out, "pilot", ports, output_tokens=8, tickets=True)
+            else:
+                result = native.run(Tokenizer(), out.parent, out, "pilot", ports)
     return result, fixture
 
 
 class NativeBenchmark(unittest.TestCase):
     def test_support_tickets_have_unique_cache_suffixes_and_answer_keys(self):
-        class Words:
-            def encode(self, text, *, add_special_tokens):
-                return [int.from_bytes(x.encode()) for x in re.findall(r"[a-zA-Z]+|[^a-zA-Z]", text)]
-
         for mode in native.PLANS:
             schedule, count = native.trial_plan(mode)
             roots = set()
@@ -125,6 +132,15 @@ class NativeBenchmark(unittest.TestCase):
                     self.assertIn(f"#{query.answer}", query.suffix)
                     self.assertEqual(json.loads(query.body)["max_tokens"], 8)
                     self.assertEqual(query.cached % 16, 0)
+
+    def test_wrong_eight_digit_answer_fails_before_pairing(self):
+        with TemporaryDirectory() as temp:
+            out = Path(temp) / "result"
+            summary, _ = synthetic_run(out, "wrong_order")
+            trace, = jsonl(out / "requests.jsonl")
+        self.assertEqual(summary["decision"], "validation_failed")
+        self.assertEqual(trace["text"], "00000000")
+        self.assertIn("order extraction mismatch", trace["error"])
 
     def test_paired_pilot_sends_identical_payloads_over_persistent_connections(self):
         with TemporaryDirectory() as temp:

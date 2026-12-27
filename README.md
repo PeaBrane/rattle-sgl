@@ -38,90 +38,69 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 
 ## Try it
 
-[Nemotron 3 Nano 30B chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
-[Qwen3 Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) ·
-[Deployment and validation](demo/README.md) ·
-[Synthetic TP2 hybrid test](docs/hybrid-lab.md) ·
-[DeepSeek-V3 attention test](docs/mla.md) ·
-[Attention, hybrid, sparse, FP8 and distributed expert tests](docs/blocks.md)
+[Chat with Nemotron 3 Nano 30B](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
+[Qwen3-0.6B Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite)
 
-The public demo runs a checked Rattle scheduler with native Transformers
-on free ZeroGPU. The default Nemotron replays full history each turn.
-Lite can reuse Qwen KV pages. The private performance and distributed
-serving paths below target Qwen3-0.6B.
+The [Spaces](demo/README.md) use a separate chat adapter, a checked scheduler
+and Transformers on shared ZeroGPU. Nemotron replays the conversation each
+turn. Lite can reuse Qwen KV pages. Quota and availability vary.
 
-The private [token server](docs/reactor.md) runs the scheduler inside
-the Rattle HTTP event loop. A [Rust frontend](docs/native.md) uses
-Dynamo's HTTP, OpenEngine gRPC, rendering and tokenizer libraries.
-For a Dynamo deployment, the [Rust worker](docs/dynamo.md) registers the
-same token host and publishes its acknowledged cache pages. Both builds
-use the [same Rust client](native/host/client.rs) for generation and
-cancellation. The [split host](docs/disagg.md) runs the same Rattle
-registry and scheduler across two GPUs. The [HiCache host](docs/hicache.md)
-can schedule unrelated requests while GPU and host memory exchange KV
-pages. Python runs the model and physical copy operations. The original
-single-slot workers remain separate reference configurations.
+### Stream a request on Linux
 
-| Serving path | What it exercises |
-| --- | --- |
-| [Rust frontend](docs/native.md) | Real Qwen3-0.6B JSON, SSE and chat on one L4. OpenEngine gRPC and cancellation with a controlled CPU worker. |
-| [Dynamo](docs/dynamo.md) | Rust registration and [KV publication](docs/kv-events.md). Stock Dynamo 1.8 served Qwen3-0.6B chat, JSON and SSE on one L4. A controlled worker exercises cancellation and eviction. |
-| [Mini-Dynamo](docs/local-index.md) | One local Rattle index per native frontend, queue pressure, GPU and CPU hints, full worker revalidation |
-| [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
-| [Concurrent prefill and decode](docs/disagg.md) | Rattle dispatches four independent lanes, orders copies, fences cancellation and gates shared page publication. |
-| [Asynchronous HiCache](docs/hicache.md) | The token host schedules compute, spill and restore separately. Cancelled copies retain both endpoints until completion. |
-| [Speculative batches](docs/spec-native.md) | The host verifies n-gram proposals and waits for rejected slots to be cleared before exposing the accepted prefix. |
-| [Two-rank host](docs/tp_native.md) | The host orders collectives and waits for both ranks to release their work before retiring a row. |
-| [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
-| [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, plus [expert dispatch and combine](docs/blocks.md#expert-parallel-dispatch-and-combine) with cancellation |
-
-Start with [the checked Linux build](docs/build.md), then run the
-[CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
-The same scheduler drives the checksum mock and real GPU executor.
-On one L4, the single-engine stack served **1.29× the request rate of
-SGLang 0.5.6.post2** with one client extracting eight-digit order numbers.
-Both engines gave the correct answer for all 768 timed messages and
-reused 384 prompt tokens per request. With each engine running alone
-on the same workload, Rattle used **33.7% less guest CPU time per request**
-and **5.5% less warm GPU memory**. The [measurement notes](notes/measurements.md)
-identify the measured builds, controls, failed comparisons and limits.
-Chat throughput and physical host RAM savings remain open.
-See the [protocol results](notes/protocols.md) for checked properties,
-hardware evidence and remaining limits, and the [roadmap](notes/roadmap.md)
-for future targets. The public Space serves chat only.
-
-This is an independent experiment. [rattle-vllm](https://github.com/ShuoRaa/rattle-vllm)
-is another Rattle inference engine. [Triton Guard](https://github.com/tgghzyh/triton-guard)
-checks inference histories. The focus here is contracts on the scheduler
-transitions that serve live requests.
-
-## What is checked
-
-[Proof boundaries and validation](notes/scheduler.md) distinguish the
-machine-checked transitions from assumptions about their callers.
-In particular, progress depends on servicing runnable requests and
-eventually acknowledging each issued batch.
-
-## Reproduce a run on Modal
-
-Use a configured Modal CLI with the checked Linux executable. Use a new output
-directory for each trial. Checkpoint runs download weights inside the remote job.
-The [synthetic layer tests](docs/blocks.md) generate their weights on the worker.
+Start with the [checked build](docs/build.md) and set `BINARY` to its
+`sgl` executable. Use three terminals on a trusted host. The CPU worker
+uses a deterministic checksum and needs only Python's standard library.
+Create a virtual environment with `python3 -m venv .venv` if needed.
 
 ```sh
-modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu
-modal run tools/validate.py --binary "$BINARY" --mode gpu --out results/logits
-modal run tools/validate.py --binary "$BINARY" --mode split --out results/split
-modal run tools/validate.py --binary "$BINARY" --mode http --out results/http
+# 1. Start the device worker
+.venv/bin/python -m serving.compute_worker --model mock --port 9011
+
+# 2. Start the Rattle token host
+"$BINARY" --serve 9010 9011
+
+# 3. Generate six tokens from three input IDs
+curl -4 -N -H 'Content-Type: text/plain' --data '6 65 66 67' http://localhost:9010/generate/1
 ```
 
-The GPU environment is SGLang 0.5.6.post2 with Torch 2.9.1+cu129,
-FlashInfer 0.5.3 and Transformers 4.57.1. The model revision is
-`c1899de289a04d12100db370d81485cdf75e47ca`. The service has no
-authentication and listens on loopback. It only supports greedy completion.
-The Qwen3 benchmark runs on one GPU without speculation or host offload.
+Use a fresh request ID on each call. The [loopback API](docs/reactor.md)
+has no authentication. For real chat, use the **Qwen3-0.6B** worker on a GPU
+and add the [Rust frontend](docs/native.md). See [migration notes](docs/http.md)
+for changes from the retired Python server.
 
-Use `--mode smoke` or `--mode confirm` for the [streaming comparison](docs/benchmark.md),
-and `--mode radix` or `--mode radix-confirm` for the [CPU lookup comparison](docs/radix.md).
-Pass `--guards /path/to/linux-bench/scripts` to record host preflight and check
-for concurrent measurements. Capture stdout and keep it with the output directory.
+## Serving paths
+
+| Path | What runs |
+| --- | --- |
+| [Token host](docs/reactor.md) | One Rattle executable owns the HTTP event loop, admission, batching, dispatch, cancellation and KV page lifetimes. |
+| [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through an external agent harness. |
+| [Dynamo worker](docs/dynamo.md) | Native Rust registration and [KV publication](docs/kv-events.md) use the same [token transport](native/host/client.rs). |
+| [Mini-Dynamo](docs/local-index.md) | A Rattle index per frontend scores GPU and CPU hits and queue load. Each worker revalidates the full prompt. |
+| [Split serving](docs/disagg.md) | Independent prefill, decode and transfer lanes with versioned handoffs on two GPUs. |
+| [HiCache](docs/hicache.md) | Unrelated requests can progress while cancelled transfers retain their pages until completion. |
+| [Speculation](docs/spec-native.md) | Batched n-gram proposals with rollback and cleanup before publication. |
+| [Two ranks](docs/tp_native.md) | Coordinated launch and retirement on a synthetic hybrid fixture. |
+
+These modes have separate tests. Python workers still load weights, execute
+GPU work and report completion. The [hybrid TP2](docs/hybrid-lab.md),
+[MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)
+exercise selected blocks with synthetic weights. Full checkpoint support
+and arbitrary combinations of serving modes remain [open](notes/roadmap.md).
+
+## Measured performance
+
+On one L4, an earlier build served **1.29× the request rate of SGLang
+0.5.6.post2** for a single client extracting eight-digit order numbers.
+Both engines produced the correct eight tokens for all 768 synthetic
+messages. Each non-streaming request sent token IDs and reused a 384-token
+prefix. Separate isolated runs measured **33.7% less guest CPU time per
+request** and **5.5% less warm GPU memory**. Chat throughput, host RAM
+savings and performance at the current tip remain unmeasured.
+
+[Results and limits](notes/measurements.md) · [Reproduce the comparison](docs/benchmark.md) ·
+[CPU regressions](docs/regressions.md) · [Protocol evidence](notes/protocols.md) ·
+[Upstream design references](notes/upstream.md)
+
+This is an independent experiment. Related work includes
+[rattle-vllm](https://github.com/ShuoRaa/rattle-vllm) and
+[Triton Guard](https://github.com/tgghzyh/triton-guard).

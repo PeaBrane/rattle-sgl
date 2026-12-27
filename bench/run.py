@@ -1,4 +1,4 @@
-"""Isolated single-host pilot or confirmation against a stock SGLang server."""
+"""Radix benchmark entry point and launch helpers for native comparisons."""
 
 import importlib.metadata
 import json
@@ -14,7 +14,6 @@ from urllib.request import urlopen
 
 OUT = Path("results")
 BASE = "http://127.0.0.1:30000"
-CANDIDATE = "http://127.0.0.1:30001"
 
 
 def module(name, *args):
@@ -67,57 +66,14 @@ def inventory(tag):
         raise RuntimeError("unexpected SGLang version")
 
 
-def main(model, mode):
+def main(_model, mode):
+    options = {"radix": (), "radix-confirm": ("--confirm",), "radix-text": ("--compare-text",)}
+    if mode not in options:
+        raise ValueError(f"unknown radix mode: {mode}")
     OUT.mkdir(exist_ok=True)
     inventory("start")
-    if mode in ("radix", "radix-confirm", "radix-text"):
-        args = ["--confirm"] if mode == "radix-confirm" else []
-        if mode == "radix-text":
-            args.append("--compare-text")
-        return subprocess.call(module("bench.radix", "--binary", "./sgl",
-                                      "--out", str(OUT / "radix"), *args))
-    if mode not in ("smoke", "confirm", "http"):
-        raise ValueError("unknown run mode")
-    name = Path(model).name
-    candidate = module("serving.http_server", "--binary", "./sgl", "--model", model,
-                       "--port", "30001", "--num-pages", "512", "--page-size", "16",
-                       "--batch-size", "8", "--chunk-size", "512", "--ignore-eos")
-    base = module("sglang.launch_server", "--model-path", model, "--served-model-name", name,
-                  "--host", "127.0.0.1", "--port", "30000", "--tp", "1",
-                  "--dtype", "bfloat16", "--mem-fraction-static", "0.35",
-                  "--cuda-graph-max-bs", "8", "--max-running-requests", "8",
-                  "--max-total-tokens", "8192", "--page-size", "16",
-                  "--context-length", "4096", "--stream-interval", "1",
-                  "--attention-backend", "flashinfer")
-    with server("candidate", candidate, CANDIDATE):
-        test = subprocess.run(module("tests.gpu_http", CANDIDATE, model),
-                              stdout=subprocess.PIPE, text=True, timeout=360)
-        print(test.stdout, flush=True)
-        (OUT / "gpu-http.json").write_text(test.stdout)
-        test.check_returncode()
-        if mode == "http":
-            return 0
-        with server("baseline", base, BASE):
-            inventory("ready")
-            schedules = [("stream", ["--seed", "43"] if mode == "confirm" else [])]
-            if mode == "confirm":
-                schedules.append(("streamShort", [
-                    "--seed", "44", "--prompt-tokens", "256", "--output-tokens", "8",
-                ]))
-            result = 0
-            for label, args in schedules:
-                trial = subprocess.call(module(
-                    "bench.compare", "--base", BASE, "--candidate", CANDIDATE, "--model", model,
-                    "--mode", mode, "--out", str(OUT / label), "--timeout-s", "90", *args))
-                result = result or trial
-                if trial:
-                    summary = OUT / label / "summary.json"
-                    if not summary.exists() or json.loads(summary.read_text())["failures"]:
-                        break
-            with urlopen(CANDIDATE + "/metrics", timeout=5) as response:
-                (OUT / "candidate-metrics.json").write_bytes(response.read())
-            inventory("end")
-            return result
+    return subprocess.call(module("bench.radix", "--binary", "./sgl",
+                                  "--out", str(OUT / "radix"), *options[mode]))
 
 
 if __name__ == "__main__":

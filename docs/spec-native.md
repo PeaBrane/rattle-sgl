@@ -5,7 +5,7 @@ prefix cache, page reservations and request IDs as `--serve`. A single
 packed device can verify up to eight live requests together. The native
 host owns proposals, page tables, launch tickets, cleanup, stop decisions
 and SSE publication. The Python worker performs the tensor operations.
-The [serial decoder](speculative.md) remains available separately.
+The [standalone verifier](../protocols/spec/) remains a differential oracle.
 
 ## Run and check
 

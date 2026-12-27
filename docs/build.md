@@ -32,7 +32,7 @@ BINARY=$run/checked/sgl
 ```
 
 Use `$BINARY` for the [scheduler regressions](regressions.md) or the
-[HTTP service](http.md). The checked build and its smoke test need no GPU,
+[token service](reactor.md). The checked build and its smoke test need no GPU,
 weights, Python environment, or cloud account.
 
 ## Prepare the toolchain

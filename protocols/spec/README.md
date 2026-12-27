@@ -66,7 +66,7 @@ owner suppresses it. Do not use this protocol for grammar stops or stop
 strings that could terminate inside an accepted span. The executor must
 associate the exact predictions and private reservation with the ticket,
 protect old KV and any shared pages, and invalidate the rejected suffix
-before reuse. See [the Qwen executor](../../serving/speculative.py).
+before reuse. See [integrated speculative serving](../../docs/spec-native.md).
 The separation of reserved and committed lengths follows
 [SGLang's speculative allocation and commit](https://github.com/sgl-project/sglang/blob/f40cdd99eb14733b0b65590749e1bb29c13fdd84/python/sglang/srt/managers/req.py#L320-L359).
 

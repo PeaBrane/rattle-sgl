@@ -62,6 +62,19 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The Linux host with admission readiness matched its Rattle verdict at
+SHA-256 `7b7ece0e5d38cc1524c409569d41619ee8e1d0991d6981a96210178e372aa090`.
+It passed 432 fork histories, seeds 0–1023, 682 speculative pairs and
+120 event orders. The [reactor test](../tests/reactor.py) held a batch
+across drain and confirmed readiness and routing both refused new work.
+A separate build changed only the lifetime ID cap to two. After two
+admissions, generation, readiness and routing all returned 503 while
+metrics and cache snapshots remained readable. This checks the cutoff
+logic at a reduced limit. Readiness and the socket loop remain tested
+Rust-dialect code.
+
+### Earlier builds
+
 The combined Linux host in `modesProof6` matched its Rattle verdict at
 SHA-256 `50c69db49ee446f603b40c3dbc61673ce3193218a3cd3cf35e5557c0ea84dfbe`.
 `modesCPU6` ran that executable on 432 bounded fork histories and seeds
@@ -95,7 +108,7 @@ worker startup rejection, CPU cache pressure, 682 speculative draft and
 target pairs and 120 event orders. A previous fixture assumed one timed
 socket read would return a full header. The corrected fixture reads the
 entire frame. The same host ran the [tier](../docs/hicache.md),
-[split](../docs/disagg.md) and [speculative](../docs/speculative.md)
+[split](../docs/disagg.md) and [speculative](https://github.com/PeaBrane/rattle-sgl/blob/d48929c69fb98c3bea5c328ccdfd61cf4f8d0abf/docs/speculative.md)
 device checks. The worker, wire adapter and host application of verified
 decisions remain trusted.
 
@@ -153,7 +166,5 @@ token count. This pipe is private to the trusted driver. The standalone
 mutation runner rejected all five changes at their specified proof goals.
 The restored build reproduced the integrated executable byte for byte.
 
-Evidence under the campaign artifact root is in `integration/four`,
-`integration/credit`, `standaloneCached`, `cpu256.log`, `matrix.log`, `gpu1.log`
-and the per-module trial directories.
-The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.
+Use the [build instructions](../docs/build.md) and [scheduler
+regressions](../docs/regressions.md) to check the current revision.
