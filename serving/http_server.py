@@ -83,6 +83,23 @@ class Serving:
         self.submitted_requests = 0
         self.finished_requests = 0
         self.cancelled_requests = 0
+        self.observers: list[Callable[[list[int] | None], None]] = []
+
+    def observe(self, prompt: list[int] | None) -> None:
+        for observer in tuple(self.observers):
+            try:
+                observer(prompt)
+            except Exception:
+                # Cache hints must never change the outcome of an admitted request.
+                LOG.exception("disabled cache observer")
+                self.observers.remove(observer)
+
+    def metrics(self) -> dict:
+        return {"driver": self.driver.stats(), "forward_batches": self.forward_batches,
+                "max_batch_rows": self.max_batch_rows}
+
+    async def flush(self) -> bool:
+        return not self.active and not self.forward_in_progress and self.driver.flush()
 
     def submit(self, request_id: str, tokens: list[int], limit: int) -> Completion | None:
         rid = next(self.next_rid)
@@ -92,6 +109,8 @@ class Serving:
         self.active[rid] = completion
         self.request_ids[request_id] = rid
         self.submitted_requests += 1
+        if self.observers:
+            self.observe(tokens)
         self.wake.set()
         return completion
 
@@ -361,30 +380,31 @@ async def flush_cache(request: web.Request) -> web.Response:
     if service.failed:
         return error(503, "serving worker failed")
     try:
-        if service.active or service.forward_in_progress or not service.driver.flush():
+        if not await service.flush():
+            if service.failed:
+                return error(503, "serving worker failed")
             return error(409, "cache can be flushed only while the server is idle")
     except Exception:
         service.fail()
         return error(503, "serving worker failed")
+    service.observe(None)
     return web.json_response({"flushed": True})
 
 
 async def metrics(request: web.Request) -> web.Response:
     service = request.app[SERVICE]
     try:
-        driver = service.driver.stats() if not service.failed else {}
+        counters = service.metrics() if not service.failed else {"driver": {}}
     except Exception:
         service.fail()
-        driver = {}
+        counters = {"driver": {}}
     return web.json_response({
         "active_requests": len(service.active),
         "submitted_requests": service.submitted_requests,
         "finished_requests": service.finished_requests,
         "cancelled_requests": service.cancelled_requests,
         "forward_in_progress": service.forward_in_progress,
-        "forward_batches": service.forward_batches,
-        "max_batch_rows": service.max_batch_rows,
-        "driver": driver,
+        **counters,
     }, status=503 if service.failed else 200)
 
 
@@ -431,12 +451,29 @@ def application(args: argparse.Namespace) -> web.Application:
                     driver.close()
 
     app = web.Application(client_max_size=MAX_BODY_BYTES)
-    app.cleanup_ctx.append(runtime)
+    if getattr(args, "execution", "batch") != "batch":
+        from . import serialized
+
+        serialized.install(app, args)
+    else:
+        app.cleanup_ctx.append(runtime)
     app.router.add_post("/v1/completions", complete)
     app.router.add_delete("/v1/completions/{request_id}", cancel)
     app.router.add_post("/flush_cache", flush_cache)
     app.router.add_get("/health", health)
     app.router.add_get("/metrics", metrics)
+    if getattr(args, "token_api", False):
+        from . import token_api
+
+        token_api.install(app, args)
+    if getattr(args, "kv_events", None):
+        from . import kv_events
+
+        kv_events.install(app, args.kv_events, args.page_size, args.num_pages)
+    if getattr(args, "chat", False):
+        from . import chat
+
+        chat.install(app)
     return app
 
 
@@ -458,8 +495,25 @@ def main() -> None:
     parser.add_argument("--batch-size", type=positive_int, default=8)
     parser.add_argument("--chunk-size", type=positive_int, default=128)
     parser.add_argument("--ignore-eos", action="store_true")
+    parser.add_argument("--token-api", action="store_true", help="enable the loopback token stream")
+    parser.add_argument("--kv-events", help="publish cache hints to a loopback ZeroMQ endpoint")
+    parser.add_argument("--chat", action="store_true", help="enable Qwen chat completions")
+    parser.add_argument("--execution", choices=("batch", "pd", "hicache", "spec"), default="batch")
+    parser.add_argument("--controller", help="checked executable for the selected execution mode")
+    parser.add_argument("--cpu-pages", type=positive_int, default=64)
     parser.add_argument("--mock-delay-ms", type=int, default=0, help="delay each mock forward for tests")
     args = parser.parse_args()
+    if args.execution != "batch":
+        if not args.controller or args.batch_size != 1 or args.model == "mock":
+            parser.error("single-slot execution requires --controller, --batch-size 1 and Qwen")
+        if args.kv_events:
+            parser.error("the event publisher requires the batched scheduler")
+        if args.execution == "hicache":
+            args.chunk_size = args.page_size
+    elif args.controller:
+        parser.error("--controller requires a single-slot execution mode")
+    if args.chat and (args.ignore_eos or args.model == "mock"):
+        parser.error("--chat requires Qwen with EOS enabled")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if args.mock_delay_ms < 0 or (args.mock_delay_ms and args.model != "mock"):
@@ -468,4 +522,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Extensions import SERVICE by identity. Use the same module instance under -m.
+    from .http_server import main as serve
+
+    serve()
