@@ -83,7 +83,7 @@ impl Lane {
 
     pub fn issue(&mut self, s: &mut Scheduler, out: &mut Vec<u8>) {
         assert!(self.rounds.is_empty() && s.active.len() <= s.limit);
-        let committed = s.committed();
+        let committed = s.pool.committed;
         for r in &mut s.active {
             let draft = propose(r);
             let mut end = r.issued;
@@ -104,7 +104,7 @@ impl Lane {
                 accepted: 0, predictions: Vec::new(),
             });
         }
-        assert_eq!(committed, s.committed());
+        assert_eq!(committed, s.pool.committed);
     }
 
     pub fn draft(&self, row: usize) -> &[u32] {

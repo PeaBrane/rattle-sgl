@@ -151,7 +151,7 @@ impl Group {
         -> (bool, Vec<Reply>)
     {
         if self.rows.is_empty() {
-            if s.active.is_empty() && s.waiting.is_empty() {
+            if s.idle() {
                 return (false, Vec::new());
             }
             self.seq = self.seq.checked_add(1).expect("rank sequence exhausted");

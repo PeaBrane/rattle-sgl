@@ -206,6 +206,41 @@ impl Registry {
         true
     }
 
+    fn tick_devices(&mut self, scheduler: &mut Scheduler, devices: &mut [Device]) -> bool {
+        let mut busy = false;
+        for device in devices.iter_mut() {
+            // Forward a packed set of ready replies together. Bound even stale
+            // traffic so clients and the other lanes get a turn.
+            let budget = device.reply_budget(scheduler.limit);
+            for _ in 0..budget {
+                if !device.busy(scheduler) {
+                    break;
+                }
+                let Some(event) = device.poll(scheduler) else { break; };
+                self.device_event(scheduler, device.lane, event);
+                busy = true;
+            }
+        }
+        if scheduler.idle() {
+            return busy;
+        }
+        if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(scheduler) == 0) {
+            scheduler.admit_fifo();
+        }
+        for device in devices {
+            if device.busy(scheduler) {
+                continue;
+            }
+            let count = scheduler.dispatch(device.lane);
+            if count != 0 {
+                self.max_batch = self.max_batch.max(count);
+                device.submit(scheduler, count);
+                busy = true;
+            }
+        }
+        busy
+    }
+
     fn acknowledge(&mut self, s: &mut Scheduler, lane: u8, row: (u64, u64, u32, bool)) {
         if row.2 >= self.vocab {
             self.stale += 1;
@@ -220,30 +255,26 @@ impl Registry {
             self.stale += 1;
             return;
         };
-        if let Some(tier) = &mut s.tier {
-            match tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos)) {
-                None => self.stale += 1,
-                Some(false) => {}
-                Some(true) => {
-                    let prediction = r.prediction;
-                    self.complete(s, (id, ticket, prediction.0, prediction.1));
-                }
+        let settled = if let Some(tier) = &mut s.tier {
+            tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos))
+        } else {
+            match handoff::receive(
+                r.lane, lane, &mut r.ticket, ticket, r.cancelled,
+                r.issued % s.pool.width == 0, &mut r.pending, &mut r.prediction, token, eos,
+            ) {
+                0 => None,
+                5 => Some(true),
+                _ => Some(false),
             }
-            return;
+        };
+        match settled {
+            None => self.stale += 1,
+            Some(false) => {}
+            Some(true) => {
+                let (token, eos) = r.prediction;
+                self.complete(s, (id, ticket, token, eos));
+            }
         }
-        let next = handoff::receive(
-            r.lane, lane, &mut r.ticket, ticket, r.cancelled,
-            r.issued % s.pool.width == 0, &mut r.pending, &mut r.prediction, token, eos,
-        );
-        if next == 0 {
-            self.stale += 1;
-            return;
-        }
-        if next != 5 {
-            return;
-        }
-        let prediction = r.prediction;
-        self.complete(s, (id, ticket, prediction.0, prediction.1));
     }
 
     fn complete(&mut self, s: &mut Scheduler, row: (u64, u64, u32, bool)) {
@@ -304,7 +335,7 @@ impl Registry {
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
                  \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}}}",
-                s.active.len(), s.waiting.len(), s.pool.pinned, s.committed(), s.pool.hits,
+                s.active.len(), s.waiting.len(), s.pool.pinned, s.pool.committed, s.pool.hits,
                 inflight(s), self.terminals, self.cancelled, self.stale, self.max_batch,
                 s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()), self.speculative.metrics(),
             )),
@@ -344,7 +375,7 @@ impl Registry {
         let input = self.clients[i].read(buf)?;
         self.handle(s, i, input);
         let c = &mut self.clients[i];
-        if self.draining && s.active.is_empty() && s.waiting.is_empty()
+        if self.draining && s.idle()
             && c.id.is_none() && !c.closing {
             return None;
         }
@@ -390,7 +421,7 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
     loop {
         // Keep cancellation and metrics reachable during drain while device
         // work remains. Once idle, no new connection can prolong shutdown.
-        let idle = scheduler.active.is_empty() && scheduler.waiting.is_empty();
+        let idle = scheduler.idle();
         for _ in 0..16 {
             if registry.clients.len() >= SOCKETS || (registry.draining && idle) {
                 break;
@@ -411,47 +442,12 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
             for row in receipts {
                 registry.complete(&mut scheduler, row);
             }
-            if registry.draining && registry.clients.is_empty()
-                && scheduler.active.is_empty() && scheduler.waiting.is_empty() {
-                break;
-            }
-            if !busy && !work {
-                std::thread::sleep(Duration::from_micros(100));
-            }
-            continue;
-        }
-        for device in &mut devices {
-            // Forward a packed set of ready replies together. Bound even stale
-            // traffic so clients and the other lanes get a turn.
-            let budget = device.reply_budget(scheduler.limit);
-            for _ in 0..budget {
-                if !device.busy(&scheduler) {
-                    break;
-                }
-                let Some(event) = device.poll(&mut scheduler) else { break; };
-                registry.device_event(&mut scheduler, device.lane, event);
-                busy = true;
-            }
-        }
-        if scheduler.active.is_empty() && scheduler.waiting.is_empty() {
-            if registry.draining && registry.clients.is_empty() {
-                break;
-            }
+            busy |= work;
         } else {
-            if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(&scheduler) == 0) {
-                scheduler.admit_fifo();
-            }
-            for device in &mut devices {
-                if device.busy(&scheduler) {
-                    continue;
-                }
-                let count = scheduler.dispatch(device.lane);
-                if count != 0 {
-                    registry.max_batch = registry.max_batch.max(count);
-                    device.submit(&mut scheduler, count);
-                    busy = true;
-                }
-            }
+            busy |= registry.tick_devices(&mut scheduler, &mut devices);
+        }
+        if registry.draining && registry.clients.is_empty() && scheduler.idle() {
+            break;
         }
         if !busy {
             std::thread::sleep(Duration::from_micros(100));

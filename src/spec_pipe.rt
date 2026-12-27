@@ -73,7 +73,7 @@ pub fn prepare(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &
     }
     let accepted = args[2] as usize;
     let keep = args[3] as usize;
-    let committed = s.committed();
+    let committed = s.pool.committed;
     let r = &mut s.active[0];
     assert!(r.id == round.id && r.ticket == round.launch);
     let Some(end) = spec_batch::window(
@@ -114,7 +114,7 @@ pub fn prepare(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &
     for page in &r.table[original..] {
         write!(out, " {}", page).unwrap();
     }
-    assert_eq!(committed, s.committed());
+    assert_eq!(committed, s.pool.committed);
 }
 
 // SA id launch grant quiet cleared_from cleared_until

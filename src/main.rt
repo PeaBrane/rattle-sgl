@@ -115,14 +115,13 @@ impl Scheduler {
     }
 
     fn retire(&mut self, i: usize, completed: u64) -> bool {
-        let (decide, recycle) = self.pool.close(&mut self.active[i], completed);
-        assert!(recycle);
+        let decide = self.pool.retire(&mut self.active[i], completed);
         self.active.remove(i);
         decide
     }
 
-    fn committed(&self) -> usize {
-        self.pool.committed
+    fn idle(&self) -> bool {
+        self.active.is_empty() && self.waiting.is_empty()
     }
 
     fn admit_fifo(&mut self) {
@@ -331,10 +330,10 @@ fn main() {
                 let p = &scheduler.pool;
                 write!(&mut out, "{} {} {} {} {} {} {}", scheduler.active.len(),
                        scheduler.waiting.len(), p.pinned, p.cached, p.hits,
-                       p.free.len(), scheduler.committed()).unwrap();
+                       p.free.len(), p.committed).unwrap();
             }
             "F" => {
-                if scheduler.active.is_empty() && scheduler.waiting.is_empty() {
+                if scheduler.idle() {
                     scheduler.pool = cache::Pool::new(args[0], args[1]);
                     out.push('1');
                 } else {

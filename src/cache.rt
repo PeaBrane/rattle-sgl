@@ -58,7 +58,7 @@ impl Pool {
         true
     }
 
-    pub fn close(&mut self, r: &mut crate::Request, completed: u64) -> (bool, bool) {
+    pub fn retire(&mut self, r: &mut crate::Request, completed: u64) -> bool {
         let (accepted, decide, recycle) = ledger::close(
             &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
             r.demand, &mut r.cancelled, &mut r.ticket, false, completed,
@@ -67,7 +67,7 @@ impl Pool {
         // indicates a broken ownership invariant, never permission to recycle.
         assert!(accepted && recycle);
         self.recycle(&r.table);
-        (decide, true)
+        decide
     }
 
     fn recycle(&mut self, table: &[usize]) {
