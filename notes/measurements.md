@@ -1,5 +1,41 @@
 # Qwen3-0.6B measurements on a single L4
 
+## Native executor concurrency pilot
+
+The [warm email cleanup pilot](../docs/benchmark.md#native-executor-concurrency-pilot)
+compared the checked host, Rust frontend and Rust executor with SGLang
+0.5.6.post2 on one L4. Both ran Qwen3-0.6B BF16 at `c1899de`. Every one
+of 800 responses matched the expected text and output length. This includes
+priming, warmup and repeated SGLang controls. Of 640 timed responses, 160
+were Rattle, 160 were the paired baseline and 320 were control requests.
+
+| Clients | Output tokens | SGLang req/s | Rattle req/s | Paired rate ratio | SGLang p95 ms | Rattle p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 8.10 | 8.89 | 1.097 | 124.1 | 114.2 |
+| 1 | 32 | 4.59 | 4.62 | 1.007 | 218.6 | 219.3 |
+| 4 | 16 | 24.73 | 31.50 | 1.274 | 162.9 | 128.2 |
+| 4 | 32 | 15.44 | 16.51 | 1.070 | 263.7 | 246.8 |
+
+Each row shows medians across two comparison pairs, one per order.
+Rates use complete HTTP responses per wall second. Each arm's p95 comes
+from 20 timed requests. At four clients and 16 tokens the SGLang repeat
+ratios were 0.859 and 1.001, outside the stability gate. No cell has
+enough pairs for a confirmation interval. These are descriptive results.
+The comparison excludes streaming, chat templates and input tokenization.
+
+Each warm request reused 288 tokens and added at most 72 input tokens.
+The host recorded 55,296 cache hits in tokens, 200 terminals, a peak batch
+of four and no outstanding pins or commitments. The executor processed
+4,816 rows, including cold prefill. SHA-256 prefixes were `6dd69cf69c09`
+for the checked host, `cae296f1f751` for the frontend and `d9ffa4ca32a1`
+for the executor.
+
+Private receipts under `control/swarm10` include the rejected setup
+`scale10A` (two tickets shared an unexpected page, zero forward rows),
+the corrected tokenizer check `tokens10A`, smoke `scale10B` and full pilot
+`scale10C`. An independent calculation checked the request hashes,
+answers, reuse, timings and row totals against the retained reports.
+
 ## Eight-token support ticket extraction
 
 **1.29× SGLang's single-client HTTP request rate** on a synthetic

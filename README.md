@@ -99,13 +99,19 @@ and arbitrary combinations of serving modes remain [open](notes/roadmap.md).
 
 ## Measured performance
 
+The [native executor pilot](notes/measurements.md#native-executor-concurrency-pilot)
+compared Qwen3-0.6B on one L4 with SGLang at one and four clients,
+generating 16 or 32 tokens. All 800 responses matched the expected text.
+The largest throughput difference coincided with noisy baseline repeats.
+We need more pairs to establish a speedup.
+
 On one L4, an earlier build served **1.29× the request rate of SGLang
 0.5.6.post2** for a single client extracting eight-digit order numbers.
 Both engines produced the correct eight tokens for all 768 synthetic
 messages. Each non-streaming request sent token IDs and reused a 384-token
 prefix. Separate isolated runs measured **33.7% less guest CPU time per
-request** and **5.5% less warm GPU memory**. Chat throughput, host RAM
-savings and a current head-to-head with SGLang remain unmeasured.
+request** and **5.5% less warm GPU memory**. Chat throughput and host RAM
+savings remain unmeasured.
 
 In a separate [worker comparison](notes/measurements.md#native-device-worker)
 on one L4, both workers extracted all 80 order numbers correctly. Warm

@@ -145,6 +145,21 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The concurrent host at `a2544e5` passed Rattle `3237c1496`. The executable
+and verdict matched at SHA-256
+`6dd69cf69c099c29eeeccd2597f1efc4cff1823eb209eb593d9c658bb7c93eec`.
+Forty CPU peer histories rejected 320 stale or crossed receipts. The same
+host passed 432 bounded fork histories and 32 randomized histories. Held
+copy tests observed unrelated requests finishing during a pending transfer.
+
+The seven added [mutation checks](../docs/build.md#replay-negative-controls)
+failed at their named obligations. Two separate probes changed the
+induction conclusion to two retirements and replaced the stale ticket
+with the peer's current ticket. Both failed at the affected proofs.
+Restoring the original inputs reproduced the same executable. Private
+evidence is in `control/swarm10/{proof10D,negative10A,negative10B}` and
+`2026/December/26/rattle-sgl-20261226-worklog.md`.
+
 The [live row and composition proofs](../docs/build.md) passed with
 Rattle `3237c1496`. In `formal9D` and `formal9E` the executable matched
 its verdict byte for byte at SHA-256
