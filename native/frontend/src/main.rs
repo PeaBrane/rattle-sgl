@@ -1,9 +1,12 @@
-//! Experimental, loopback-only Dynamo frontend for one Rattle token host.
+//! Experimental, loopback-only Dynamo frontend for one or more Rattle token hosts.
 //! The response socket is also the request lease. Dropping it signals Stop.
 
+mod cli;
 #[path = "../../host/client.rs"]
 mod client;
-use client::{Generation, Output};
+mod routing;
+mod tool_turn;
+use client::Output;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Host {
     info: EngineInfo,
-    port: u16,
+    hosts: routing::Hosts,
 }
 
 fn plan(req: &GenerateRequest) -> Result<(&[u32], u32), EngineError> {
@@ -75,11 +78,16 @@ async fn guarded<T>(
     secs: u64,
     work: impl Future<Output = Result<T, client::Error>>,
 ) -> Result<T, EngineError> {
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(EngineError::cancelled("request stopped")),
-        result = timeout(Duration::from_secs(secs), work) => result.map_err(|_| translate(client::Error::Protocol))?.map_err(translate),
+        result = timeout(Duration::from_secs(secs), work) => result.unwrap_or(Err(client::Error::Protocol)).map_err(translate),
+    };
+    // The read itself can race with Abort after select's first cancellation poll.
+    if cancel.is_cancelled() {
+        return Err(EngineError::cancelled("request stopped"));
     }
+    result
 }
 
 #[async_trait]
@@ -94,7 +102,7 @@ impl InferenceEngine for Host {
         cancel: CancellationToken,
     ) -> Result<GenerateStream, EngineError> {
         let (tokens, limit) = plan(&request)?;
-        let mut lease = guarded(&cancel, 5, Generation::start(self.port, tokens, limit)).await?;
+        let mut lease = guarded(&cancel, 5, self.hosts.start(tokens, limit, &cancel)).await?;
         let prompt_tokens = tokens.len() as u32;
         Ok(Box::pin(async_stream::try_stream! {
             loop {
@@ -114,17 +122,18 @@ impl InferenceEngine for Host {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let [_, host_port, http_port, model, assets]: [String; 5] = std::env::args()
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| {
-            anyhow::anyhow!("usage: rattle-dynamo HOST_PORT HTTP_PORT MODEL ASSETS_DIR")
-        })?;
-    let assets = Path::new(&assets);
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    let args = cli::parse(&argv).ok_or_else(|| anyhow::anyhow!(cli::USAGE))?;
+    let parser_family = if args.tools {
+        Some(tool_turn::register()?)
+    } else {
+        None
+    };
+    let assets = Path::new(args.assets);
     let tokenizer = load_tokenizer_from_file(&assets.join("tokenizer.json"))?;
     let formatter = load_formatter_from_file(&assets.join("tokenizer_config.json"))
         .ok_or_else(|| anyhow::anyhow!("missing or invalid chat template"))?;
-    let mut info = EngineInfo::new("rattle-sgl", model, 1152);
+    let mut info = EngineInfo::new("rattle-sgl", args.model.to_owned(), 1152);
     info.supports_text_input = false;
     info.max_output_tokens = Some(128);
     info.capacity = EngineCapacity {
@@ -136,11 +145,12 @@ async fn main() -> anyhow::Result<()> {
     };
     let host = Host {
         info,
-        port: host_port.parse()?,
+        hosts: routing::Hosts::new(args.target)?,
     };
     let config = ServerConfig {
+        parser_family,
         host: Ipv4Addr::LOCALHOST.to_string(),
-        http_port: Some(http_port.parse()?),
+        http_port: Some(args.http_port),
         grpc_port: None,
         multiplex_grpc_on_http: true,
         write_idle_timeout: Duration::from_secs(5),
@@ -160,6 +170,17 @@ mod tests {
     use pb::control_client::ControlClient;
     use pb::generate_response::Event;
     use pb::inference_client::InferenceClient;
+
+    #[tokio::test]
+    async fn abort_during_ready_read_wins() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let result = super::guarded(&cancel, 1, async {
+            cancel.cancel();
+            Ok(super::Output::Stop)
+        })
+        .await;
+        assert!(result.is_err());
+    }
 
     // The fault harness holds the second device reply until Abort has arrived.
     #[tokio::test]

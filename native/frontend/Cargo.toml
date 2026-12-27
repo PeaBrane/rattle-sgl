@@ -8,8 +8,9 @@ publish = false
 anyhow = "1"
 async-stream = "0.3"
 async-trait = "0.1"
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f" }
 dynamo-server = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "process", "sync"] }
 tokio-util = "0.7"

@@ -33,6 +33,15 @@ pub enum Output {
 
 impl Generation {
     pub async fn start(port: u16, tokens: &[u32], limit: u32) -> Result<Self, Error> {
+        Self::start_at(port, None, tokens, limit).await
+    }
+
+    pub async fn start_at(
+        port: u16,
+        assigned: Option<u64>,
+        tokens: &[u32],
+        limit: u32,
+    ) -> Result<Self, Error> {
         if tokens.is_empty()
             || tokens.len() > 1024
             || tokens.iter().any(|&id| id >= 151936)
@@ -40,9 +49,13 @@ impl Generation {
         {
             return Err(Error::Invalid);
         }
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Unavailable)?;
+        let id = match assigned {
+            Some(id) if id >> 32 != 0 => id,
+            Some(_) => return Err(Error::Invalid),
+            None => NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::Unavailable)?,
+        };
         let mut body = limit.to_string();
         for token in tokens {
             write!(body, " {token}").unwrap();

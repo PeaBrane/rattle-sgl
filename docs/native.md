@@ -6,7 +6,8 @@ OpenEngine v1 gRPC, templates, tokenization and incremental decoding. The
 Rattle process owns requests, batches, publication decisions and logical KV
 lifetimes. A replaceable worker owns physical tensors and execution.
 
-The frontend connects to one trusted host over loopback. It does not need
+The frontend connects to a trusted host over loopback or consults its own
+[local index](local-index.md) before selecting one. It does not need
 a Python HTTP server, the Dynamo runtime, or a Rattle library export.
 The OpenEngine API is distinct from the SGLang sidecar RPC service. Use
 the [native Rust worker](dynamo.md) for Dynamo registration and KV events.
@@ -54,6 +55,45 @@ tested fields only. The upstream frontend can normalize or omit request
 fields before the adapter sees them. No claim of general OpenAI, tool,
 schema or Anthropic compatibility on this path.
 
+### Private Qwen3 tool publication experiment
+
+Add `--qwen3-tools` after the tokenizer directory only for controlled
+Chat Completions clients. This leaves the default frontend and Spaces
+unchanged. Use Qwen3's JSON envelopes, optional explicit `<think>` tags,
+non-strict function definitions, automatic tool selection and parallel
+calls allowed. The pinned [Hermes parser](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/parsers/v2/src/unified/hermes.rs#L265-L289)
+handles this format. The upstream Qwen3-Coder grammar expects XML.
+
+The [adapter](../native/frontend/src/tool_turn.rs) streams text and
+reasoning separately until the first tool fragment. It holds that fragment
+and the rest of the turn for the host's successful EOS and complete stream
+trailer. It requires explicit closing tags, consecutive indexes, offered
+names, object arguments and parser completion for every call. Only then
+does Dynamo receive the original argument deltas and assign IDs. A length
+limit discards held calls. Cancellation is an engine error or a dropped
+stream, so the parser cannot normally flush its tail. Bytes committed
+before a cancellation can still arrive.
+
+The [upstream handler](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/http/handlers/chat.rs#L67-L100)
+does not pass tool choice or parallel-call restrictions to this hook.
+It does not enforce schemas. Malformed calls are withheld, but the
+[pipeline](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/pipeline.rs#L575-L604)
+can report ordinary `stop` with no calls on parser failure. Decoder errors
+can also be logged and skipped upstream. Keep execution and validation
+in the client. Require a successful `tool_calls` finish and, for SSE,
+`[DONE]`. The existing Rattle gate decides which token IDs and terminal
+are committed. The decoder, parser and turn checks are trusted Rust code.
+This experiment adds no formal proof of tool validity or model accuracy.
+
+Run the Rust tests and scripted worker against the same binaries as above.
+The worker feeds byte-fallback tokens and holds a late completion through
+cancellation. It exercises the serving path without model inference.
+
+```sh
+cargo test --locked --manifest-path native/frontend/Cargo.toml
+.venv/bin/python -m tests.native_frontend --binary "$BINARY" --frontend "$FRONTEND" --qwen3-tools
+```
+
 For the GPU check start with free ports and no separate model processes.
 The harness launches both servers and the PyTorch worker itself.
 
@@ -64,7 +104,9 @@ The harness launches both servers and the PyTorch worker itself.
 
 ## Ownership and limits
 
-- Run one frontend per fresh token host. Restart the pair together. A
+- In direct mode run one frontend per fresh token host. Restart the pair together.
+  In indexed mode assign distinct frontend instances and monotonically
+  increasing worker epochs. Keep direct and indexed worker pools separate. A
   private sequence ID and connection identify each attempt. Never reuse
   a public ID until previous streams and aborts have drained. The upstream
   cancellation map uses public IDs.
@@ -93,6 +135,23 @@ The harness launches both servers and the PyTorch worker itself.
 
 ## Validation
 
+`modesNative6` built the pinned frontend with Cargo on Linux and reproduced
+the `frontNative4` binary byte for byte. Nine Rust
+tests passed. The live harness separately ran the gRPC Abort test that
+the standalone suite skips. Direct and indexed clients exercised JSON,
+SSE, gRPC, cancellation and recovery. The tool fixture fed split UTF-8
+bytes, held completion across Stop, tried a truncated second call and
+checked distinct IDs on a valid pair. These were scripted worker outputs.
+
+Run the [combined test](../native/frontend/tests/indexed_tools.py) with
+the checked route executable next to its verdict.
+
+```sh
+.venv/bin/python -B -m native.frontend.tests.indexed_tools "$BINARY" "$ROUTE" "$FRONTEND"
+```
+
+### Previous builds
+
 The CPU integration used the checked executable with SHA-256
 `e8b1dde61406583f14cde9301478016d0920fa735d1b899c98a0dcb651c5dc08`.
 It compared JSON and streamed deltas with recomputation, reused 16 tokens,
@@ -111,7 +170,7 @@ The server took token IDs for cold JSON and text for warm SSE. Both
 outputs matched the decoded six-token greedy reference computed without
 a cache. The second request hit 144 of 150 prompt tokens. Chat returned
 the correct sum of 17 and 26 and included an empty `<think>` block in
-the content. This adapter does not separate Qwen reasoning tags yet.
+the content. That run used the default frontend without the opt-in parser.
 All three requests ended with zero pins and zero outstanding work.
 Only the CPU run exercised gRPC and cancellation through this frontend.
 See [the benchmark prerequisites](benchmark.md) before timing this path.

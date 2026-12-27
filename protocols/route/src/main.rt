@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod live;
 mod policy;
 
 use std::collections::HashMap;
@@ -68,7 +69,7 @@ impl Row {
     }
 }
 
-fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) {
+fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) -> Option<(usize, u32, u32)> {
     let mut winner = None;
     let mut held = false;
     let mut best = 0;
@@ -83,14 +84,17 @@ fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) {
             best = price;
         }
     }
-    let (i, gpu, cpu) = winner.unwrap();
-    let row = &rows[i];
-    writeln!(stdout(), "{} {} {} {} {} {} {}", i, row.epoch, row.seq, gpu, cpu,
-             row.queue, row.ready as u8).unwrap();
+    winner
 }
 
 // Private pipe with one validated writer per frontend. EOF also allows a no-input build check.
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(op) = args.next() {
+        assert_eq!(op, "--live");
+        live::run(args);
+        return;
+    }
     let mut reader = stdin().lock();
     let mut line = String::new();
     if reader.read_line(&mut line).unwrap() == 0 { return; }
@@ -112,7 +116,10 @@ fn main() {
             }
             "Q" => {
                 let (exclude, keys) = args[2..].split_at(args[1] as usize);
-                choose(&rows, worker, exclude, keys);
+                let (i, gpu, cpu) = choose(&rows, worker, exclude, keys).unwrap();
+                let row = &rows[i];
+                writeln!(stdout(), "{} {} {} {} {} {} {}", i, row.epoch, row.seq, gpu, cpu,
+                         row.queue, row.ready as u8).unwrap();
             }
             _ => panic!("invalid index command"),
         }

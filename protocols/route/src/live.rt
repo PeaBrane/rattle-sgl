@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+//! One private index per native frontend. No shared view, retries or KV grants.
+
+use crate::{Row, choose};
+use std::collections::HashSet;
+use std::io::{stdin, stdout, BufRead, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const WIDTH: usize = 16;
+
+fn parse(bytes: &[u8]) -> Option<Vec<u64>> {
+    let (head, body) = std::str::from_utf8(bytes).ok()?.split_once("\r\n\r\n")?;
+    let mut lines = head.split("\r\n");
+    if lines.next()? != "HTTP/1.1 200 OK" { return None; }
+    let mut length = None;
+    for header in lines {
+        let (name, value) = header.split_once(':')?;
+        if name.eq_ignore_ascii_case("transfer-encoding") { return None; }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() { return None; }
+            length = Some(value.trim().parse::<usize>().ok()?);
+        }
+    }
+    if length? != body.len() { return None; }
+    let data = body.strip_prefix('[')?.strip_suffix(']')?;
+    let fields: Vec<u64> = data.split(',').map(|s| s.parse::<u64>().ok()).collect::<Option<_>>()?;
+    let [1, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else { return None; };
+    if *width != WIDTH as u64 || *epoch == 0 || *seq == 0 || *queue > 128 ||
+        *gpu > 256 || *cpu > 512 || *gpu + *cpu != keys.len() as u64 ||
+        keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+        return None;
+    }
+    Some(fields)
+}
+
+fn fetch(port: u16) -> Option<Vec<u64>> {
+    let deadline = Duration::from_millis(750);
+    let start = Instant::now();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut socket = TcpStream::connect_timeout(&addr, deadline).ok()?;
+    socket.set_write_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
+    socket.write_all(b"GET /routing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    // At most 768 decimal u64 keys plus fixed header and counters.
+    let mut bytes = [0u8; 17 * 1024];
+    let mut n = 0;
+    while n < bytes.len() {
+        socket.set_read_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
+        let count = socket.read(&mut bytes[n..]).ok()?;
+        if count == 0 { return parse(&bytes[..n]); }
+        n += count;
+    }
+    None
+}
+
+struct Index {
+    rows: Vec<Row>,
+    fresh: Vec<Option<Instant>>,
+}
+
+impl Index {
+    fn apply(&mut self, i: usize, fields: Option<Vec<u64>>) {
+        let Some(fields) = fields else {
+            self.fresh[i] = None;
+            return;
+        };
+        let row = &mut self.rows[i];
+        let args = &fields[2..];
+        // Every live response has a new sequence. Replays cannot renew a
+        // lease or re-enable an endpoint after a failed poll.
+        if (row.epoch, row.seq) == (args[0], args[1]) { return; }
+        self.fresh[i] = (row.update(true, args) == "applied").then(Instant::now);
+    }
+
+    fn select(&self, tokens: &[u32]) -> Option<(usize, u32, u32)> {
+        let mut keys = Vec::new();
+        let mut key = 0xcbf29ce484222325u64;
+        // Same private route-v1 encoding as cache::extend_hint. Keep one token for logits.
+        for page in tokens[..tokens.len() - 1].chunks_exact(WIDTH) {
+            for &t in page {
+                key = (key ^ u64::from(t)).wrapping_mul(0x100000001b3);
+            }
+            keys.push(key);
+        }
+        let sticky = keys.first().copied().unwrap_or(u64::from(tokens[0]));
+        let start = (sticky % self.rows.len() as u64) as usize;
+        let mut exclude = Vec::new();
+        for (i, seen) in self.fresh.iter().enumerate() {
+            if !seen.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                exclude.push(i as u64);
+            }
+        }
+        choose(&self.rows, start, &exclude, &keys)
+    }
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) {
+    let instance: u32 = args.next().unwrap().parse().unwrap();
+    let interval: u64 = args.next().unwrap().parse().unwrap();
+    assert!(instance != 0 && (interval == 0 || (50..=1000).contains(&interval)));
+    let ports: Vec<u16> = args.map(|p| p.parse().unwrap()).collect();
+    assert!(!ports.is_empty() && ports.len() <= 32 && !ports.contains(&0));
+    assert_eq!(ports.len(), ports.iter().collect::<HashSet<_>>().len());
+    let index = Arc::new(Mutex::new(Index {
+        rows: ports.iter().map(|_| Row::new()).collect(),
+        fresh: vec![None; ports.len()],
+    }));
+    if interval != 0 {
+        for (i, &port) in ports.iter().enumerate() {
+            let local = Arc::clone(&index);
+            std::thread::spawn(move || loop {
+                let snapshot = fetch(port);
+                local.lock().unwrap().apply(i, snapshot);
+                std::thread::sleep(Duration::from_millis(interval));
+            });
+        }
+    }
+    let mut serial = 0u32;
+    for line in stdin().lock().lines() {
+        let line = line.unwrap();
+        if interval == 0 && line == "R" {
+            // Deterministic reconciliation barrier for tests.
+            for (i, &port) in ports.iter().enumerate() {
+                let snapshot = fetch(port);
+                index.lock().unwrap().apply(i, snapshot);
+            }
+            println!("ok");
+        } else {
+            let tokens: Vec<u32> = line.split_ascii_whitespace().map(|t| t.parse().unwrap()).collect();
+            assert!(!tokens.is_empty() && tokens.len() <= 1024 && tokens.iter().all(|&t| t < 151936));
+            let local = index.lock().unwrap();
+            if let (Some((i, gpu, cpu)), Some(next)) = (local.select(&tokens), serial.checked_add(1)) {
+                serial = next;
+                let id = (u64::from(instance) << 32) | u64::from(serial);
+                let row = &local.rows[i];
+                println!("{} {} {} {} {} {} {}", i, id, row.epoch, row.seq, gpu, cpu, row.queue);
+            } else {
+                println!("unavailable");
+            }
+        }
+        stdout().flush().unwrap();
+    }
+}

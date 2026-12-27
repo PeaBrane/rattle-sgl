@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -14,7 +15,7 @@ from time import monotonic, sleep
 from tests import reactor
 
 
-def fixture(directory):
+def fixture(directory, tools=False):
     model = {
         "version": "1.0", "truncation": None, "padding": None, "added_tokens": [],
         "normalizer": None, "post_processor": None,
@@ -24,6 +25,13 @@ def fixture(directory):
         "model": {"type": "WordLevel", "vocab": {chr(i): i for i in range(128)}, "unk_token": "?"},
     }
     template = "{% for m in messages %}{{ m.role }}={{ m.content }}|{% endfor %}assistant="
+    if tools:
+        # Normal ASCII tokens keep delimiters incremental. One UTF-8 byte per
+        # fallback token exercises the decoder's real pending-run logic.
+        vocab = {**model["model"]["vocab"], **{f"<0x{i:02X}>": i + 128 for i in range(256)}}
+        model.update(decoder={"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]},
+                     model={"type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": True})
+        template = "{% if tools %}{{ tools[0].function.name }}|{% endif %}" + template
     (directory / "tokenizer.json").write_text(json.dumps(model))
     (directory / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
 
@@ -137,9 +145,88 @@ def verify_grpc(port, host, worker):
         print("OpenEngine gRPC info, generate, abort and recovery passed", json.dumps(stats))
 
 
-def run(binary, frontend):
+def verify_tools(port, host, worker):
+    tool = {"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"q": {"type": "string"}}}}}
+    call = '<tool_call>{"name":"f","arguments":{"q":"雪"}}</tool_call>'.encode()
+
+    def reply(row, token=0, eos=False):
+        worker.link.sendall(struct.pack("<QQII", row.rid, row.ticket, token, eos))
+
+    def turn(data, end="stop", *, stream=True):
+        limit = len(data) if end == "length" else 128
+        assert 0 < len(data) <= limit and (end == "length" or len(data) < limit)
+        with start_client(port, messages=[{"role": "user", "content": "go"}],
+                          tools=[tool], max_tokens=limit, stream=stream) as conn:
+            previous = None
+            for byte in data:
+                row, = worker.batch().values()
+                if previous is None:
+                    prompt = b"f|user=go|assistant="
+                    assert bytes(row.tokens) == prompt[row.start:], row
+                else:
+                    assert row.tokens == [previous]
+                previous = byte if byte < 128 else byte + 128
+                reply(row, previous)
+            if end != "length":
+                held, = worker.batch().values()
+                if end == "cancel":
+                    assert reactor.request_json(host, "DELETE", f"/generate/{held.rid}") == {"cancelled": True}
+                    reactor.wait_metrics(host, cancelled=3, pinned=len(held.pages), inflight=1)
+                else:
+                    reply(held, eos=True)
+            with conn.getresponse() as response:
+                assert response.status == 200, response.status
+                if not stream:
+                    return json.load(response)["choices"][0]
+                events = []
+                while (event := reactor.read_event(response)) is not None:
+                    events.append(event)
+                assert events and not response.read()
+            if end == "cancel":
+                assert "error" in events.pop(), events
+                assert all(e["choices"][0].get("finish_reason") is None for e in events)
+                reply(held, eos=True)
+            assert len({e["id"] for e in events}) == 1
+            return [e["choices"][0] for e in events]
+
+    def deltas(choices, key):
+        return "".join(c["delta"].get(key) or "" for c in choices)
+
+    def fragments(choices):
+        return [part for c in choices for part in (c["delta"].get("tool_calls") or [])]
+
+    prefix = "<think>雪</think>ok".encode()
+    cancelled = turn(prefix + call + b"\xe9", "cancel")
+    assert deltas(cancelled, "reasoning_content") == "雪" and deltas(cancelled, "content") == "ok", cancelled
+    assert not fragments(cancelled), cancelled
+    reactor.wait_metrics(host, **reactor.IDLE, cancelled=3, terminals=7)
+
+    valid = turn(prefix + call)
+    assert deltas(valid, "reasoning_content") == "雪" and deltas(valid, "content") == "ok", valid
+    assert valid[-1]["finish_reason"] == "tool_calls", valid
+    parts = fragments(valid)
+    assert len(parts) > 1 and parts[0]["id"] and parts[0]["function"]["name"] == "f", parts
+    assert all(p["index"] == 0 for p in parts) and not any(p.get("id") for p in parts[1:])
+    assert "".join(p["function"].get("arguments") or "" for p in parts) == '{"q":"雪"}'
+    limited = turn(call, "length")
+    assert limited[-1]["finish_reason"] == "length" and not fragments(limited), limited
+    invalid = turn(call + b"<tool_call>{")
+    assert not fragments(invalid) and invalid[-1]["finish_reason"] != "tool_calls", invalid
+    pair = turn(call + b"\n" + call, stream=False)
+    a, b = pair["message"]["tool_calls"]
+    assert pair["finish_reason"] == "tool_calls" and a["id"] != b["id"], pair
+    for item in (a, b):
+        assert item["function"] == {"name": "f", "arguments": '{"q":"雪"}'}, item
+    tail = turn("雪".encode())
+    assert deltas(tail, "content") == "雪" and not fragments(tail), tail
+    stats = reactor.wait_metrics(host, **reactor.IDLE, cancelled=3, terminals=12)
+    print("Hermes tool and reasoning publication, UTF-8, cancellation and recovery passed", json.dumps(stats))
+
+
+def run(binary, frontend, tools=False):
     with TemporaryDirectory() as tmp, socket.socket() as listener:
-        fixture(Path(tmp))
+        fixture(Path(tmp), tools)
         listener.bind((reactor.HOST, 0))
         listener.listen(1)
         listener.settimeout(10)
@@ -152,7 +239,8 @@ def run(binary, frontend):
                 with socket.socket() as reservation:
                     reservation.bind((reactor.HOST, 0))
                     port = reservation.getsockname()[1]
-                with process(frontend, str(host), str(port), "mock", tmp) as server:
+                flags = ["--qwen3-tools"] if tools else []
+                with process(frontend, str(host), str(port), "mock", tmp, *flags) as server:
                     deadline = monotonic() + 10
                     while True:
                         try:
@@ -167,6 +255,8 @@ def run(binary, frontend):
                             sleep(0.05)
                     verify(port, host, worker)
                     verify_grpc(port, host, worker)
+                    if tools:
+                        verify_tools(port, host, worker)
                     assert server.poll() is None
                 reactor.request_json(host, "POST", "/drain", status=202)
                 assert engine.wait(timeout=5) == 0
@@ -176,5 +266,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--frontend", required=True, type=Path)
+    parser.add_argument("--qwen3-tools", action="store_true")
     args = parser.parse_args()
-    run(args.binary.resolve(), args.frontend.resolve())
+    run(args.binary.resolve(), args.frontend.resolve(), args.qwen3_tools)

@@ -3838,6 +3838,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "dynamo-parsers-v2",
  "dynamo-server",
  "serde",
  "serde_json",
