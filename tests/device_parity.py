@@ -22,7 +22,7 @@ from uuid import uuid4
 from bench import native
 from bench.compare import order_for, p95
 from serving.compute_worker import REPLY
-from tests import reactor
+from tests import pd_replay, reactor
 from tests.reactor_worker import child
 
 MODES = {
@@ -142,6 +142,8 @@ def server(args, report, name):
             )
             ports = list(map(int, line[1:]))
             assert len(set(ports)) == count and all(0 < p < 65536 for p in ports), ports
+            if args.replay_pd:
+                stack.enter_context(pd_replay.record(ports, report))
             gate = stack.enter_context(watch_lanes(ports, arm, args.model == "mock", args.mode == "pd"))
             host = stack.enter_context(child(args.binary, flag, "0", *map(str, ports), "--kv-events"))
             reactor.TIMEOUT = 500
@@ -375,6 +377,19 @@ def run(args, report):
     report["soak_workload"], queries = native.extraction(tokenizer, "pilot", "soak", args.rounds, 8)
     tickets = queries[native.WARMUP_REQUESTS:]
     assert len(tickets) == args.rounds
+    if args.replay_pd:
+        report["stage"] = "capture native split"
+        with server(args, report, "native") as (port, candidate, gate):
+            exercise(args, encode, tickets, port, candidate, gate)
+            exact(args, candidate)
+            candidate["final"] = idle(port, candidate, args.mode)
+        checks["mechanism"] = checks["drain"] = checks["cancellation_recovery"] = True
+        for step, check in enumerate(("parity", "control_repeat"), 1):
+            report["stage"] = f"reference replay {step}"
+            save(args, report)
+            pd_replay.replay(args.model, report)
+            checks[check] = True
+        return
     workloads = [native.extraction(tokenizer, "pilot", f"ab-{i:02d}", 4 if args.rounds == 1 else 8, 8)
                  for i in range(len(schedule))]
     report["workloads"] = [plan for plan, _ in workloads]
@@ -439,9 +454,13 @@ def main():
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=MODES, required=True)
+    parser.add_argument("--replay-pd", action="store_true",
+                        help="compare split worker replies on one captured schedule")
     parser.add_argument("--rounds", type=int, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if args.replay_pd and args.mode != "pd":
+        parser.error("--replay-pd requires --mode pd")
     if not __debug__ or args.rounds < 1:
         parser.error("assertions and at least one round required")
     args.binary, args.worker = args.binary.resolve(), args.worker.resolve()
@@ -452,7 +471,7 @@ def main():
         checks["balanced_benchmark"] = False
     report = dict(run_id=uuid4().hex, mode=args.mode, rounds=args.rounds, model=args.model,
                   scope="checksum" if args.model == "mock" else "Qwen3-0.6B device migration",
-                  orders=orders, checks=checks, arms={}, exit_code=None)
+                  replay_pd=args.replay_pd, orders=orders, checks=checks, arms={}, exit_code=None)
     try:
         report["sha256"] = {str(file): hashlib.sha256(file.read_bytes()).hexdigest()
                             for file in (args.binary, args.worker, Path(__file__))}

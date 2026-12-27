@@ -88,3 +88,5 @@ for mode in compute tier spec pd; do
     run_case "device-$mode" -m tests.device_parity --binary "$binary" --worker "$worker" \
         --model mock --mode "$mode" --rounds 1 --report "$out/device-$mode.json"
 done
+run_case pd-replay -m tests.device_parity --binary "$binary" --worker "$worker" \
+    --model mock --mode pd --replay-pd --rounds 5 --report "$out/pd-replay.json"
