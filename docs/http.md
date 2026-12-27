@@ -66,6 +66,12 @@ value for a protected request returns 404. The rule also covers the Chat
 Completions route and the mini-router. Unversioned requests with a reused
 ID cannot distinguish a delayed DELETE intended for an earlier owner.
 
+On cancellation the HTTP service discards queued tokens. A network write
+already in progress can finish. In the single-slot speculative worker,
+DELETE also waits for the worker to settle any outstanding round before
+returning success. An in-flight device operation can delay that response.
+Disconnecting the DELETE client does not cancel the worker's cleanup.
+
 The API returns `400` for invalid or unsupported fields, `409` for an already active request ID, `413` when the body exceeds 1 MiB, and `429` when the queue is full. Cancellation of a request that has already finished returns `404`.
 
 ## Health and cache control

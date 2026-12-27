@@ -87,6 +87,16 @@ class Serial(Serving):
         self.publish(Event(completion.rid, None, True, "cancelled"))
         return True
 
+    async def confirm_cancel(self, completion):
+        current = self.current
+        if not self.cancel(completion):
+            return False
+        # Suppress output immediately. Only the worker can settle a speculative
+        # round. Its last stop check may already have authorized an exchange.
+        if self.mode == "spec" and current is not None:
+            await asyncio.shield(current)
+        return not self.failed
+
     def _snapshot(self):
         pool = self.driver.stats()
         if any(pool[key] for key in ("active", "waiting", "pinned", "committed")):

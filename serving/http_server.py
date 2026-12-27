@@ -143,6 +143,9 @@ class Serving:
         self.wake.set()
         return True
 
+    async def confirm_cancel(self, completion: Completion) -> bool:
+        return self.cancel(completion)
+
     def publish(self, event: Event) -> None:
         completion = self.active.get(event.rid)
         if completion is None:
@@ -152,6 +155,10 @@ class Serving:
             del self.request_ids[completion.id]
             if event.reason == "cancelled":
                 self.cancelled_requests += 1
+                # The event loop owns this queue. A slow writer can already
+                # have a write in flight, but it must not start another token.
+                while not completion.events.empty():
+                    completion.events.get_nowait()
             else:
                 self.finished_requests += 1
         completion.events.put_nowait(event)
@@ -384,8 +391,9 @@ async def cancel(request: web.Request) -> web.Response:
         attempt = request_attempt(request)
     except ValueError as exc:
         return error(400, str(exc))
-    if rid is not None and service.active[rid].attempt == attempt and service.cancel(service.active[rid]):
-        return web.json_response({"id": request_id, "cancelled": True})
+    if rid is not None and service.active[rid].attempt == attempt:
+        if await service.confirm_cancel(service.active[rid]):
+            return web.json_response({"id": request_id, "cancelled": True})
     if service.failed:
         return error(503, "serving worker failed")
     return error(404, "request is no longer active")
