@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{pages, prefix};
+use std::fmt::Write;
 
 /// A page can outlive its writer as an immutable radix edge. The sentinel
 /// parent (capacity) has no storage, just a list of root edges.
@@ -65,6 +66,27 @@ impl Pool {
         };
         self.acquire(p);
         p
+    }
+
+    /// A consistent, parent-first view of acknowledged edges only. IDs are
+    /// local to this snapshot. Readers must never use them to name storage.
+    pub fn snapshot(&self) -> String {
+        let root = self.refs.len();
+        let mut queue = vec![root];
+        let mut body = String::from("[");
+        let mut i = 0;
+        while i < queue.len() {
+            for &p in &self.next[queue[i]] {
+                if queue.len() > 1 {
+                    body.push(',');
+                }
+                write!(body, "[{i}, {:?}]", self.keys[p]).unwrap();
+                queue.push(p);
+            }
+            i += 1;
+        }
+        body.push(']');
+        body
     }
 
     /// A hit on a dormant page still needs a capacity reservation.

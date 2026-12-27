@@ -88,6 +88,7 @@ impl Client {
 }
 
 struct Registry {
+    events: bool,
     clients: Vec<Client>,
     // Clients must choose unique IDs for this process lifetime. Never evict
     // tombstones: a delayed DELETE must not cancel a different request.
@@ -156,6 +157,13 @@ impl Registry {
         let reply = match input {
             Input::More => return,
             Input::Bad => wire::response(400, "{}"),
+            Input::Cache => {
+                if self.events {
+                    wire::response(200, &s.pool.snapshot())
+                } else {
+                    wire::response(404, "{}")
+                }
+            }
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
                  \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}}}",
@@ -227,13 +235,14 @@ impl Registry {
     }
 }
 
-pub fn run(mut scheduler: Scheduler, port: u16, mut device: Device) {
+pub fn run(mut scheduler: Scheduler, port: u16, mut device: Device, events: bool) {
     scheduler.limit = scheduler.limit.min(8);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     listener.set_nonblocking(true).unwrap();
     println!("LISTEN {}", listener.local_addr().unwrap().port());
     stdout().flush().unwrap();
     let mut registry = Registry {
+        events,
         clients: Vec::new(), ids: HashSet::new(), draining: false,
         terminals: 0, cancelled: 0, stale: 0, max_batch: 0,
     };

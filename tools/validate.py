@@ -38,7 +38,7 @@ def cpu(files, seeds):
         checks = [("tests.adversarial", ["--binary", "./sgl", "--seeds", str(seeds), "--fork-matrix"]),
                   ("tests.http_smoke", ["--binary", "./sgl"]), ("tests.tool_calls", []),
                   ("tests.chat", ["--binary", "./sgl"]),
-                  ("unittest", ["tests.test_registration", "tests.test_compute_worker"]),
+                  ("unittest", ["tests.kv_observation", "tests.test_compute_worker"]),
                   ("tests.reactor", ["--binary", "./sgl"]),
                   ("tests.reactor_worker", ["--binary", "./sgl"])]
         if "route" in files:
@@ -76,6 +76,9 @@ def gpu(files, mode):
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
         cmd = ["tests.gpu_correctness", model] if mode == "gpu" else ["bench.run", model, mode]
+        if mode in {"native", "native-eight", "native-tickets"}:
+            (root / "front").chmod(0o700)
+            cmd = ["bench.native_run", model, {"native-eight": "8", "native-tickets": "tickets"}.get(mode, "1")]
         if mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
         if mode == "tier":
@@ -142,11 +145,17 @@ def checked(binary):
 
 @app.local_entrypoint()
 def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: str = "",
-         controller: str = "", index: str = ""):
+         controller: str = "", index: str = "", frontend: str = ""):
     root = Path(__file__).resolve().parents[1]
     files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
              for f in (root/pkg).glob("*.py")}
-    files["sgl"] = Path(binary).read_bytes()
+    files["sgl"] = checked(Path(binary))
+    if mode in {"native", "native-eight", "native-tickets"}:
+        if not frontend or not guards:
+            raise ValueError("native requires a release frontend and host guards")
+        files["front"] = Path(frontend).read_bytes()
+    if mode == "cpu":
+        files["protocols/route/index.py"] = (root / "protocols/route/index.py").read_bytes()
     if mode == "reactor":
         files = {name: files[name] for name in (
             "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py",
@@ -159,17 +168,16 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         names = ["serving/driver.py", "serving/__init__.py", "tests/__init__.py",
                  f"serving/{runtime}.py", f"tests/{test}.py"]
         if mode == "route":
-            names.extend(["serving/http_server.py", "tests/http_smoke.py", "serving/kv_events.py"])
+            names.extend(["serving/http_server.py", "tests/http_smoke.py"])
         elif mode == "ranks":
             names.extend(["tests/hybrid_lab.py", "tests/hybrid_kernels.py"])
         else:
-            names.extend(["serving/qwen.py", "serving/http_server.py", "serving/token_api.py",
+            names.extend(["serving/qwen.py", "serving/http_server.py",
                           "serving/serialized.py", "tests/http_smoke.py", "tests/worker_modes.py"])
             if lane == "hicache":
                 names.append("serving/tier_backend.py")
                 if mode == "tier":
-                    names.extend(["serving/kv_events.py", "serving/router.py", "tests/routing.py",
-                                  "tests/tier_routing.py"])
+                    names.extend(["serving/router.py", "tests/routing.py", "tests/tier_routing.py"])
             elif mode == "spec":
                 names.append("serving/spec_backend.py")
         files = {name: files[name] for name in names}

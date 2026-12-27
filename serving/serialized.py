@@ -192,5 +192,5 @@ def install(app, args):
         return error(409, "worker busy")
 
     app.cleanup_ctx.append(runtime)
-    if args.execution == "hicache" and args.token_api:
+    if args.execution == "hicache" and getattr(args, "allow_gpu_cache_drop", False):
         app.router.add_post("/internal/drop_gpu", drop_gpu)

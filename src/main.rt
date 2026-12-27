@@ -198,13 +198,17 @@ fn main() {
         assert_eq!(mode, "--serve");
         let port: u16 = args.next().unwrap().parse().unwrap();
         let worker: u16 = args.next().unwrap().parse().unwrap();
+        let events = match args.next() {
+            Some(flag) => { assert_eq!(flag, "--kv-events"); true }
+            None => false,
+        };
         assert!(args.next().is_none() && worker != 0);
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
             limit: 8, chunk: 128, serial: 0,
         };
         let device = device::Device::connect(&scheduler, worker);
-        reactor::run(scheduler, port, device);
+        reactor::run(scheduler, port, device, events);
         return;
     }
     let mut reader = stdin().lock();

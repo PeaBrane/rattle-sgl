@@ -49,7 +49,7 @@ on NVIDIA L4. Each configuration ran separately.
   acceptance lengths 0, 2 and 4, output caps, EOS and stale completion
   exercised rollback. These observations cover n-gram proposals only.
 * Each of the three workers served the same 18-token fixture through JSON,
-  SSE and the private token interface. Busy admission, DELETE, dropped
+  SSE and the former private token interface. Busy admission, DELETE, dropped
   connections and cold regeneration were checked. After retirement there
   were zero active requests, waiters, pinned pages and outstanding credits.
 * [Mini-Dynamo](../docs/routing.md) ran two Qwen processes on one L4
@@ -58,8 +58,15 @@ on NVIDIA L4. Each configuration ran separately.
   pages. A stale GPU hint caused zero hits and zero restores after a full
   flush. Reconciliation returned traffic to the sticky worker. All four
   responses matched the direct four-token continuation.
-* [Dynamo 1.8.0](../docs/dynamo.md) served completion and chat requests
-  through its own frontend and our custom backend. The real Qwen check
+* The [Rust worker](../docs/dynamo.md) registered with the stock Dynamo
+  1.8.0 frontend. On one L4, Qwen3-0.6B produced the same eight-token
+  completion via the direct host, JSON and SSE. The frontend recorded a
+  store, and both repeats hit 16 tokens. A controlled worker exercised
+  consumer-side removal, disconnect with a pinned batch and recovery.
+  Separate two-L4 regressions after removing the bridge covered the
+  standalone PD, HiCache, speculative and tier-routing adapters.
+* Dynamo 1.8.0 served completion and chat requests through its own frontend
+  and the former Python backend at `29430bb`. The real Qwen check
   saw three accepted store events, 32 worker hit tokens, a two-row batch
   and recovery from a cancelled stream. The standalone indexer also
   passed eviction, lost flush, reconnect and restart with a mock executor.
@@ -81,13 +88,14 @@ on NVIDIA L4. Each configuration ran separately.
 These are correctness workloads. See [matched measurements](measurements.md)
 for the separate timing experiment and its limitations.
 
-## Dynamo across worker modes
+## Historical Python Dynamo integration across worker modes
 
 At `29430bb`, the same released Dynamo 1.8.0 frontend and custom backend
 served real Qwen3-0.6B in all four configurations. Each ran in a separate
 temporary app with one worker registration, a KV-aware frontend,
 the native ZeroMQ subscriber and 256 device pages. The split worker used
 two L4s behind that one registration. The other runs used one L4 each.
+The adapter and its dedicated test harnesses have since been retired.
 
 | Mode | Prompt tokens reused | Accepted store events | Additional observation |
 | --- | ---: | ---: | --- |
@@ -108,15 +116,14 @@ generation consistency. The chat sample stops during reasoning.
 All four runs cancelled a disconnected stream, drained outstanding work
 and reproduced the direct completion. Each single-slot worker refused a
 second direct request with 429 while busy. Its idle-only pin gauge cannot
-report live load. See [launch and validation](../docs/dynamo.md#alternative-workers).
+report live load.
 
 Each of `dy3batch/`, `dy3pd/`, `dy3hicache/` and `dy3spec/` contains
 `inputs.json`, `devices.csv`, `run.log` and `receipt.json`. The CPU
 regressions are in `cpu6.log`, `dykv3.log`, `kv3.log` and `route5.log`.
 `tier2/tier_routing.json` reproduced the earlier two-frontend result
-byte for byte. The independent [observation fixtures](../tests/kv_observation.py)
-cover cancellation before physical drain, a disconnected flush and a reset
-while a probe result is pending.
+byte for byte. The current [observation fixtures](../tests/kv_observation.py)
+cover cancellation before physical drain and a disconnected flush.
 
 ## Evidence record
 
@@ -129,10 +136,10 @@ changes and the new executable separately.
 
 | Claim | Verdict and evidence |
 | --- | --- |
-| Custom Dynamo backend | Supported for the four recorded modes in `dy3{pd,hicache,spec,batch}`. The newer registration limit has fixture coverage. A stock SGLang gRPC sidecar remains unverified. |
+| Former Python Dynamo backend | Tested in the four recorded modes in `dy3{pd,hicache,spec,batch}`. These receipts predate retirement and are not evidence for the Rust frontend. A stock SGLang gRPC sidecar remains unverified. |
 | Tool integration | The SDK made a **required named call** and consumed its result in four runs. It had no choice among tools. Those runs establish neither general tool selection nor a rejected draft inside the call. See [agents](../docs/agents.md). |
 | Hybrid ranks | `hybrid1` and `ranks3` exercise the [five-block synthetic fixture](../docs/hybrid-lab.md). The full public checkpoint uses native Transformers on a separate single device. |
-| Cache and cancellation | Ticket fencing assumes truthful completion and distinct request attempts. The [HTTP attempt header](../docs/http.md) fences delayed deletes for callers reusing IDs. A Dynamo context ID must stay unique through its callbacks. |
+| Cache and cancellation | Ticket fencing assumes truthful completion and distinct request attempts. The [HTTP attempt header](../docs/http.md) fences delayed deletes for callers reusing IDs. The former Python backend required a Dynamo context ID to stay unique through its callbacks. |
 | Performance | [Earlier HTTP controls failed](measurements.md#evidence-audit-2026-12-26-pt). No speed claim transfers to the new loop or the public chat. |
 
 The earlier demo could accept Stop during final export and still report
@@ -184,9 +191,6 @@ do
 done
 modal run tools/validate.py --binary "$BINARY" --mode tier \
   --controller "$CONTROLLERS/hicache" --index "$CONTROLLERS/route" --out results/tier
-modal run tools/backend_tests.py --binary "$BINARY" --mode kv_events --out results/indexer
-modal run tools/backend_tests.py --binary "$BINARY" --mode dynamo_sidecar --with-events --out results/dynamo-cpu
-modal run tools/dynamo_gpu.py --binary "$BINARY" --out results/dynamo-gpu
 modal run tools/agent_test.py --binary "$BINARY" --out results/sdk
 modal run tools/agent_test.py --binary "$BINARY" --spec "$CONTROLLERS/spec" --out results/sdk-spec
 ```

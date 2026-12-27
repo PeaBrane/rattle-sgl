@@ -48,13 +48,16 @@ serving paths below target Qwen3-0.6B.
 The private [token server](docs/reactor.md) runs the scheduler inside
 the Rattle HTTP event loop. A [Rust frontend](docs/native.md) uses
 Dynamo's HTTP, OpenEngine gRPC, rendering and tokenizer libraries.
-Python can stay on the model side of this path. The original asyncio
-adapter and scheduler subprocess remain available for other modes.
+For a Dynamo deployment, the [Rust worker](docs/dynamo.md) registers the
+same token host and publishes its acknowledged cache pages. Both builds
+use the [same Rust client](native/host/client.rs) for generation and
+cancellation. Python runs the model plugin. HiCache, disaggregated
+prefill/decode and speculation still use the separate asyncio adapter.
 
 | Serving path | What it exercises |
 | --- | --- |
 | [Rust frontend](docs/native.md) | Real Qwen3-0.6B JSON, SSE and chat on one L4. OpenEngine gRPC and cancellation with a controlled CPU worker. |
-| [Dynamo](docs/dynamo.md) | Stock Dynamo frontend, a custom token adapter and [ZeroMQ KV events](docs/kv-events.md) |
+| [Dynamo](docs/dynamo.md) | Rust registration and [KV publication](docs/kv-events.md). Stock Dynamo 1.8 served Qwen3-0.6B chat, JSON and SSE on one L4. A controlled worker exercises cancellation and eviction. |
 | [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
 | [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
@@ -63,7 +66,9 @@ adapter and scheduler subprocess remain available for other modes.
 Start with [the checked Linux build](docs/build.md), then run the
 [CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
 The same scheduler drives the checksum mock and real GPU executor.
-See the [measurement notes](notes/measurements.md) for the matched SGLang runs.
+The [measurement notes](notes/measurements.md) separate a matched
+next-token microbenchmark from a failed longer comparison and the
+earlier inconclusive streaming runs against SGLang 0.5.6.post2.
 See the [protocol results](notes/protocols.md) for checked properties,
 hardware evidence and remaining limits, and the [roadmap](notes/roadmap.md)
 for future targets. The public Space serves chat only.

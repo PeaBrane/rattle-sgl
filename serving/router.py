@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
 import json
@@ -14,13 +15,57 @@ from aiohttp import web
 
 from protocols.route.index import MAX_PAGES, MAX_WORKERS, Index, page_keys
 from . import http_server as http
-from .kv_events import Prefixes
 
 
 COMPLETIONS = "/v1/completions"
 # One full set of u64 puts and one of removals, including JSON separators.
 MAX_REPORT_BYTES = 3 * 1024 * 1024
 LOG = logging.getLogger(__name__)
+
+
+class Prefixes:
+    """Track candidates separately from what the scheduler has acknowledged."""
+
+    def __init__(self, page_size: int, num_pages: int):
+        self.width = page_size
+        self.limit = min(num_pages, MAX_PAGES)
+        self.probes = OrderedDict()
+        self.pages = 0
+
+    def observe(self, tokens: list[int] | None) -> None:
+        if tokens is None:
+            self.probes.clear()
+            self.pages = 0
+            return
+        count = min(len(tokens) // self.width, self.limit)
+        if not count:
+            return
+        prefix = tuple(tokens[:count * self.width])
+        if prefix in self.probes:
+            self.probes.move_to_end(prefix)
+            return
+        self.probes[prefix] = page_keys(prefix, self.width)
+        self.pages += count
+        while self.pages > self.limit or len(self.probes) > 64:
+            self.pages -= len(self.probes.popitem(last=False)[1])
+
+    def probe(self):
+        # Freeze candidates so a later observation cannot change a pending probe.
+        candidates = tuple(self.probes.items())
+        return lambda driver: self._resident(driver, candidates)
+
+    def _resident(self, driver, candidates) -> dict[int, tuple[int | None, tuple[int, ...]]]:
+        # The trailing token keeps the last page eligible.
+        result = {}
+        for prefix, keys in candidates:
+            hit = driver.lookup([*prefix, 0])
+            parent = None
+            for i, key in enumerate(keys[:hit // self.width]):
+                edge = (parent, prefix[i * self.width:(i + 1) * self.width])
+                if result.setdefault(key, edge) != edge:
+                    break  # Never attach a suffix to a conflicting fingerprint.
+                parent = key
+        return result
 
 
 class Publisher:
@@ -319,8 +364,7 @@ def main():
     parser.add_argument("--served-model-name")
     parser.add_argument("--page-size", type=http.positive_int, default=16)
     parser.add_argument("--binary")
-    parser.add_argument("--kv-events", help="optional loopback Dynamo PUB for the worker")
-    parser.add_argument("--token-api", action="store_true")
+    parser.add_argument("--allow-gpu-cache-drop", action="store_true", help="enable HiCache GPU-only flush")
     parser.add_argument("--hicache-controller", dest="controller")
     parser.add_argument("--cpu-pages", type=http.positive_int, default=64)
     parser.add_argument("--epoch", type=http.positive_int)
@@ -336,10 +380,12 @@ def main():
     args.served_model_name = args.served_model_name or Path(args.model).name
     if args.port > 65535:
         parser.error("invalid port")
+    if args.allow_gpu_cache_drop and (args.role != "worker" or not args.controller):
+        parser.error("--allow-gpu-cache-drop requires a worker with --hicache-controller")
     if args.role == "worker":
         if args.controller:
-            if args.model == "mock" or args.batch_size != 1 or args.kv_events:
-                parser.error("HiCache requires Qwen, batch size one and local routing")
+            if args.model == "mock" or args.batch_size != 1:
+                parser.error("HiCache requires Qwen and batch size one")
             if args.num_pages + args.cpu_pages > MAX_PAGES:
                 parser.error("combined page count exceeds the routing limit")
             args.execution = "hicache"

@@ -25,7 +25,8 @@ async def run(model, scheduler, controller, index):
     payload = {"prompt": prompt, "max_tokens": 4}
     x, y, p, q = await reserve_ports()
     worker = ["--epoch", 1, "--binary", scheduler, "--hicache-controller", controller,
-              "--cpu-pages", 8, "--num-pages", 96, "--batch-size", 1, "--token-api", "--ignore-eos"]
+              "--cpu-pages", 8, "--num-pages", 96, "--batch-size", 1,
+              "--allow-gpu-cache-drop", "--ignore-eos"]
     frontend = ["--index", index, "--workers", x, y, "--poll-ms", 0]
     results = []
     async with AsyncExitStack() as stack:

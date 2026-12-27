@@ -9,8 +9,9 @@ lifetimes. A replaceable worker owns physical tensors and execution.
 The frontend connects to one trusted host over loopback. It does not need
 a Python HTTP server, the Dynamo runtime, or a Rattle library export.
 The OpenEngine API is distinct from the SGLang sidecar RPC service. Use
-the [Dynamo runtime adapter](dynamo.md) for ZeroMQ events and the older
-multi-mode path. The public Spaces use their own adapter.
+the [native Rust worker](dynamo.md) for Dynamo registration and KV events.
+Both binaries share the same [token transport](../native/host/client.rs).
+The public Spaces use their own adapter.
 
 ## Run the CPU test
 

@@ -1,10 +1,66 @@
 # Qwen3-0.6B measurements on a single L4
 
-The strongest result is specific to CPU prefix lookup. With 1,024 cached
+## Native warm-prefix HTTP
+
+The single-client next-token request rate was 4.38× SGLang's on
+the [native benchmark](../docs/benchmark.md#native-warm-prefix-completions).
+Every request supplied 513 prompt IDs. Both engines reused 512 and computed
+the same next token, a colon following a shelf label. The rate is based
+on the time to complete a whole HTTP request. It describes this narrow
+workload. It does not predict concurrent chat throughput.
+
+| One output token | SGLang 0.5.6.post2 | Rattle | Paired Rattle/SGLang | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Requests/s | 29.21 | 128.34 | 4.379 | 4.332–4.460 |
+| p50 latency, ms | 34.08 | 7.59 | 0.223 | 0.220–0.226 |
+| p95 latency, ms | 35.29 | 8.62 | 0.244 | 0.242–0.248 |
+
+All eight SGLang/SGLang control pairs and all twelve comparison pairs
+passed without exclusions. All 768 timed candidate replies matched their
+paired baseline in text, prompt count, completion count and finish reason.
+Every timed request reused its HTTP connection and had 512 cache hits.
+The control rate ratio median was 0.997, range 0.988–1.042. Comparison
+order medians were 4.345 with SGLang first and 4.449 with Rattle first.
+Absolute values are medians across the twelve arms for each server.
+Intervals invert a two-sided sign test on paired ratios.
+
+The two servers ran sequential traffic on the same L4 under gVisor with
+eight shared logical CPUs. SMT topology and clock isolation were unavailable.
+Both servers used the same pinned Qwen checkpoint, FlashInfer, BF16 and
+decode graphs. The Rattle worker handles a one-token suffix with its
+decode path. SGLang records this as prefill and [rounds its logged token
+budget to pages](https://github.com/sgl-project/sglang/blob/v0.5.6.post2/python/sglang/srt/managers/schedule_policy.py#L439-L452).
+Its log of 16 new tokens does not establish that 16 tokens were forwarded.
+We have no causal breakdown between CPU, GPU and scheduling costs.
+
+The private run is `retireWarm1`, with checked host SHA-256
+`c0c026809f150f8867d0f7d31656c5b8044ba0cc120d5c9908a874d1e6fc693a`
+and stripped release frontend
+`d4757b87f92f00e21d2d7a68868aa6d19f44160e212c5d488df961a02357b4d3`.
+
+## Eight-token inventory continuation
+
+**The longer comparison failed exact output validation.** In
+`retireEight1` the first confirmation comparison disagreed on shelf 5
+in the prime and all six timed repeats. Rattle returned “other” where
+SGLang returned “empty”. Measurement stopped without a rate claim.
+
+On a separate L4, `retireDiag1` replayed that exact 513-token prompt
+with the same 128-token chunking. After the colon, the BF16 worker
+tied “other” (ID 1008) and “empty” (ID 4287) at 15.1875. Replaying the
+suffix with cached pages reproduced the entire logit vector exactly.
+One full forward favored “empty” by 0.1875. Transformers eager recomputation
+favored “empty” by 0.125 in BF16 and 0.079 in FP32 with the same weights.
+This reproduces sensitivity to how the sequence is evaluated. The probe
+did not measure SGLang's internal logits or identify a particular kernel.
+
+## Earlier lookup and streaming results
+
+With 1,024 cached
 tokens and a 1,025-token query, the checked Rattle path took **20% less
 time with one leaf and 29% less with 64 leaves** than SGLang 0.5.6.post2.
 Misses were slower. The primary, equally weighted lookup mix took **11%
-more time**. We have no validated end-to-end speedup claim.
+more time**. The earlier asyncio streaming runs failed their controls.
 
 ## CPU lookup
 

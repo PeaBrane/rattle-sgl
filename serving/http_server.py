@@ -484,14 +484,6 @@ def application(args: argparse.Namespace) -> web.Application:
     app.router.add_post("/flush_cache", flush_cache)
     app.router.add_get("/health", health)
     app.router.add_get("/metrics", metrics)
-    if getattr(args, "token_api", False):
-        from . import token_api
-
-        token_api.install(app, args)
-    if getattr(args, "kv_events", None):
-        from . import kv_events
-
-        kv_events.install(app, args.kv_events, args.page_size, args.num_pages)
     if getattr(args, "chat", False):
         from . import chat
 
@@ -517,8 +509,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=positive_int, default=8)
     parser.add_argument("--chunk-size", type=positive_int, default=128)
     parser.add_argument("--ignore-eos", action="store_true")
-    parser.add_argument("--token-api", action="store_true", help="enable the loopback token stream")
-    parser.add_argument("--kv-events", help="publish cache hints to a loopback ZeroMQ endpoint")
+    parser.add_argument("--allow-gpu-cache-drop", action="store_true", help="enable HiCache GPU-only flush")
     parser.add_argument("--chat", action="store_true", help="enable Qwen chat completions")
     parser.add_argument("--execution", choices=("batch", "pd", "hicache", "spec"), default="batch")
     parser.add_argument("--controller", help="checked executable for the selected execution mode")
@@ -532,6 +523,8 @@ def main() -> None:
             args.chunk_size = args.page_size
     elif args.controller:
         parser.error("--controller requires a single-slot execution mode")
+    if args.allow_gpu_cache_drop and args.execution != "hicache":
+        parser.error("--allow-gpu-cache-drop requires --execution hicache")
     if args.chat and (args.ignore_eos or args.model == "mock"):
         parser.error("--chat requires Qwen with EOS enabled")
     if not 1 <= args.port <= 65535:

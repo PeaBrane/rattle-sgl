@@ -1,0 +1,19 @@
+[package]
+name = "rattle-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+dynamo-backend-common = { git = "https://github.com/ai-dynamo/dynamo", rev = "96860ccd59476b3531cde661bd4e381aab0fd16f" }
+dynamo-kv-events = { git = "https://github.com/ai-dynamo/dynamo", rev = "96860ccd59476b3531cde661bd4e381aab0fd16f" }
+dynamo-kv-hashing = { git = "https://github.com/ai-dynamo/dynamo", rev = "96860ccd59476b3531cde661bd4e381aab0fd16f" }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "time", "io-util"] }
+tokio-util = "0.7"

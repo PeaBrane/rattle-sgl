@@ -34,10 +34,9 @@ These modes keep the scheduler and GPU work on one executor thread.
 Admission during an active turn or drain returns 429. Cancellation stops
 publication while the worker retains its slot through retirement. Driver
 and execution statistics describe the last idle state. Enable `--chat`
-for [Chat Completions](chat.md) or `--token-api` for the private
-[token stream](dynamo.md). In HiCache mode the latter also exposes
-`POST /internal/drop_gpu`, which leaves the host tier intact.
-All modes can publish [Dynamo KV events](kv-events.md) for GPU residency.
+for [Chat Completions](chat.md). With HiCache, opt in to
+`--allow-gpu-cache-drop` to enable `POST /internal/drop_gpu`, which
+clears GPU residency while idle and leaves the host tier intact.
 Use [local routing](routing.md#live-host-pages) for CPU residency hints.
 
 ## Completions

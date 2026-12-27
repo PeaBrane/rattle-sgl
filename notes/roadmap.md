@@ -32,7 +32,9 @@ decisions on one real request preserve the same checked invariant.
 
 Real Qwen supports separate prefill/decode, asynchronous host copies and
 greedy n-gram speculation as independent single-request configurations.
-All four modes serve real Dynamo through a custom backend. A separate
+The [native Dynamo worker](../docs/dynamo.md) currently supports the
+integrated, aggregated token host. Connecting the other modes to this
+same host and proving their shared retirement conditions remains open. A separate
 mini-router uses a local index at each frontend. An unmodified Agents SDK
 executes fixture tools against the private chat endpoint. The two-rank
 controller has run with synthetic Mamba, attention and expert layers.

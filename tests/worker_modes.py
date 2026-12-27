@@ -15,7 +15,6 @@ from transformers import AutoTokenizer
 from tests.http_smoke import COMPLETIONS, STREAM, get_json, post, read_event, read_remaining
 
 
-TOKEN_API = "/internal/generate"
 COUNT = 18
 LONG = 1024
 
@@ -36,11 +35,12 @@ async def worker(args):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     with TemporaryFile() as log:
+        cache_flags = ["--allow-gpu-cache-drop"] if args.mode == "hicache" else []
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "serving.http_server", "--port", str(port),
             "--model", args.model, "--binary", args.scheduler, "--execution", args.mode,
             "--controller", args.controller, "--batch-size", "1", "--num-pages", "96",
-            "--page-size", "16", "--token-api", "--ignore-eos", stdout=log, stderr=log,
+            "--page-size", "16", "--ignore-eos", *cache_flags, stdout=log, stderr=log,
         )
         try:
             try:
@@ -84,37 +84,22 @@ def usage(prompt, n):
 
 
 async def generate(session, prompt, rid):
-    payload = {"prompt": prompt, "request_id": rid, "max_tokens": COUNT}
-    async with session.post(TOKEN_API, json=payload) as response:
-        assert response.status == 200, await response.text()
-        assert response.content_type == "application/x-ndjson" and response.headers["X-Request-ID"] == rid
-        output = []
-        terminal = False
-        async for line in response.content:
-            frame = json.loads(line)
-            assert not terminal and frame["index"] == 0, frame
-            assert all(type(token) is int and token >= 0 for token in frame["token_ids"]), frame
-            output.extend(frame["token_ids"])
-            if "finish_reason" in frame:
-                assert frame["finish_reason"] == "length", frame
-                assert frame["completion_usage"] == usage(prompt, COUNT), frame
-                terminal = True
-        assert terminal and len(output) == COUNT, output
-        return output
+    plain = await post(session, prompt=prompt, request_id=rid, max_tokens=COUNT)
+    assert plain["id"] == rid and plain["usage"] == usage(prompt, COUNT), plain
+    choice, = plain["choices"]
+    assert choice["finish_reason"] == "length", plain
+    return choice["text"]
 
 
 async def check_completions(session, prompt, text):
-    plain = await post(session, prompt=prompt, max_tokens=COUNT)
-    assert plain["usage"] == usage(prompt, COUNT), plain
-    choice, = plain["choices"]
-    assert choice["finish_reason"] == "length" and choice["text"] == text, plain
+    assert await generate(session, prompt, "warm") == text
     await drained(session)
     async with session.post(COMPLETIONS, json={"prompt": prompt, "max_tokens": COUNT, **STREAM}) as r:
         assert r.status == 200, await r.text()
         assert r.content_type == "text/event-stream", r.headers
         events = await read_remaining(r)
         assert all(event["id"] == r.headers["X-Request-ID"] for event in events)
-    assert events[-1]["choices"] == [] and events[-1]["usage"] == plain["usage"], events[-1]
+    assert events[-1]["choices"] == [] and events[-1]["usage"] == usage(prompt, COUNT), events[-1]
     choices = [event["choices"][0] for event in events[:-1]]
     assert choices[-1]["finish_reason"] == "length", choices
     assert all(choice["finish_reason"] is None for choice in choices[:-1]), choices
@@ -122,7 +107,7 @@ async def check_completions(session, prompt, text):
     return len(choices)
 
 
-async def check_cancel(session, prompt, expected, text):
+async def check_cancel(session, prompt, text):
     before = await drained(session)
     rid = "cancel"
     payload = {"prompt": prompt, "request_id": rid, "max_tokens": LONG}
@@ -133,9 +118,6 @@ async def check_cancel(session, prompt, expected, text):
         assert text.startswith(first["choices"][0]["text"]), first
         assert first["choices"][0]["finish_reason"] is None, first
         await get_json(session, "POST", COMPLETIONS, status=429, json={"prompt": "busy", "max_tokens": 1})
-        await get_json(session, "POST", TOKEN_API, status=429, json={
-            "prompt": prompt, "request_id": "busy", "max_tokens": 1,
-        })
         cancel = await get_json(session, "DELETE", f"{COMPLETIONS}/{rid}")
         assert cancel == {"id": rid, "cancelled": True}, cancel
         rest = await read_remaining(r)
@@ -147,25 +129,25 @@ async def check_cancel(session, prompt, expected, text):
     assert after["submitted_requests"] == before["submitted_requests"] + 1, after
     assert after["cancelled_requests"] == before["cancelled_requests"] + 1, after
     assert after["finished_requests"] == before["finished_requests"], after
-    assert await generate(session, prompt, rid) == expected
+    assert await generate(session, prompt, rid) == text
 
-    # Drop the token transport without DELETE and reuse the same public ID after drain.
+    # Drop the stream without DELETE and reuse the same public ID after drain.
     before = await drained(session)
-    async with session.post(TOKEN_API, json=payload) as r:
+    async with session.post(COMPLETIONS, json={**payload, **STREAM}) as r:
         assert r.status == 200, await r.text()
-        frame = json.loads(await r.content.readline())
-        assert frame["token_ids"] == expected[:1] and "finish_reason" not in frame, frame
+        first = await read_event(r)
+        choice, = first["choices"]
+        assert first["id"] == rid and choice["finish_reason"] is None, first
+        assert choice["text"] and text.startswith(choice["text"]), first
         r.close()
     after = await drained(session)
     assert after["cancelled_requests"] == before["cancelled_requests"] + 1, after
     assert after["finished_requests"] == before["finished_requests"], after
-    assert await generate(session, prompt, rid) == expected
+    assert await generate(session, prompt, rid) == text
     return delivered
 
 
 async def check(session, mode, tokenizer):
-    info = await get_json(session, "GET", "/internal/info")
-    assert (info["batch_size"], info["page_size"], info["ignore_eos"]) == (1, 16, True), info
     initial = await drained(session)
     assert initial["execution"]["mode"] == mode, initial
     pages = initial["driver"]["free"]
@@ -173,9 +155,8 @@ async def check(session, mode, tokenizer):
     week = " Monday Tuesday Wednesday Thursday Friday Saturday Sunday"
     prompt = tokenizer.encode(week * 6, add_special_tokens=False)[:31]
     assert len(prompt) == 31
-    expected = await generate(session, prompt, "cold")
-    text = tokenizer.decode(expected, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-    assert text.strip(), expected
+    text = await generate(session, prompt, "cold")
+    assert text.strip(), text
     cold = await drained(session)
     assert cold["driver"]["hits"] == 0, cold
     chunks = await check_completions(session, prompt, text)
@@ -183,8 +164,8 @@ async def check(session, mode, tokenizer):
     # One full page reused by each of the JSON and SSE requests.
     assert warm["driver"]["hits"] == 32, warm
     stats = warm["execution"]["stats"]
-    report = dict(mode=mode, worker=info, greedy_ids=expected, text=text,
-                  sse_chunks=chunks, warm_hits=warm["driver"]["hits"], warm_stats=stats)
+    report = dict(mode=mode, text=text, sse_chunks=chunks,
+                  warm_hits=warm["driver"]["hits"], warm_stats=stats)
     if mode == "spec":
         assert stats["proposed"] > 0, stats
     elif mode == "hicache":
@@ -192,20 +173,20 @@ async def check(session, mode, tokenizer):
         await get_json(session, "POST", "/internal/drop_gpu")
         dropped = await drained(session)
         assert dropped["driver"]["cached"] == 0, dropped
-        assert await generate(session, prompt, "restored") == expected
+        assert await generate(session, prompt, "restored") == text
         restored = await drained(session)
         counters = restored["execution"]["stats"]
         assert counters["restores"] > stats["restores"], counters
-        report.update(restored_stats=counters, restored_ids_match=True)
+        report.update(restored_stats=counters, restored_text_match=True)
 
-    delivered = await check_cancel(session, prompt, expected, text)
+    delivered = await check_cancel(session, prompt, text)
     before_flush = await drained(session)
     assert before_flush["cancelled_requests"] == 2, before_flush
     await get_json(session, "POST", "/flush_cache")
     flushed = await drained(session)
     empty = flushed["driver"]
     assert empty["cached"] == empty["hits"] == 0 and empty["free"] == pages, empty
-    assert await generate(session, prompt, "recompute") == expected
+    assert await generate(session, prompt, "recompute") == text
     final = await drained(session)
     driver = final["driver"]
     assert driver["hits"] == 0 and driver["cached"] + driver["free"] == pages, driver
@@ -214,7 +195,7 @@ async def check(session, mode, tokenizer):
     assert final["execution"]["mode"] == mode, final
     assert await get_json(session, "GET", "/health") == {"status": "ok"}
     report.update(busy_status=429, tokens_before_delete=delivered, delete_recovery=True,
-                  disconnect_recovery=True, recompute_ids_match=True, final=final)
+                  disconnect_recovery=True, recompute_text_match=True, final=final)
     return report
 
 

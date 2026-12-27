@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, main
 
 from serving.driver import Event
-from serving.kv_events import Prefixes, publish
+from serving.router import Prefixes
 from serving.serialized import Serial
 
 
@@ -79,37 +79,11 @@ class Observation(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await client
         self.assertTrue(self.worker.forward_in_progress)
-        self.assertEqual(self.prefixes.resets, 0)
+        self.assertEqual(self.prefixes.pages, 1)
         self.owner.resume.set()
         self.assertTrue(await self.worker.current)
-        self.assertEqual(self.prefixes.resets, 1)
+        self.assertEqual(self.prefixes.pages, 0)
         self.assertEqual(await self.worker.inspect_cache(self.prefixes.probe()), {})
-
-    async def test_invalidation_discards_an_already_sampled_store(self):
-        self.prefixes.observe([1, 2])
-        sent = asyncio.Queue()
-        original = self.worker.inspect_cache
-
-        async def race(probe):
-            view = await original(probe)
-            if view:
-                self.prefixes.observe(None)
-            return view
-
-        self.worker.inspect_cache = race
-        subscription = iter([True])
-        task = asyncio.create_task(publish(
-            self.worker, self.prefixes, lambda: next(subscription, None),
-            lambda seq, events: sent.put_nowait((seq, events)),
-        ))
-        try:
-            result = await asyncio.wait_for(sent.get(), 2)
-            self.assertEqual(result, (0, [{"type": "AllBlocksCleared"}]))
-            self.assertEqual(len(self.owner.lookups), 1)
-        finally:
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
 
 
 if __name__ == "__main__":

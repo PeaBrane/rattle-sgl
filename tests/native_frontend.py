@@ -115,7 +115,9 @@ def verify_grpc(port, host, worker):
                "openengine_abort", "--", "--ignored", "--nocapture"]
     token, = reactor.expected_tokens([65, 66], 1)
     env = {**os.environ, "RATTLE_TEST_PORT": str(port), "RATTLE_TEST_TOKEN": str(token)}
-    worker.link.settimeout(25)
+    if os.environ.get("RATTLE_TEST_RELEASE") == "1":
+        command.insert(2, "--release")
+    worker.link.settimeout(70)
     with process(*command, env=env) as client:
         first, = worker.batch().values()
         assert first.tokens == [65, 66], first

@@ -26,9 +26,10 @@ See [validation](protocols.md) for results from this engine.
 
 ## Native transport candidates
 
-[Dynamo](../docs/dynamo.md) uses its unified Python backend plus the worker's token
-stream. Its [stock SGLang adapter](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/lib/backends/sglang/src/client.rs#L452-L524)
-also expects gRPC discovery, health, streaming generation and abort.
+[Dynamo](../docs/dynamo.md) registers the integrated host using the Rust
+[engine trait and push publisher](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/lib/backends/common/src/engine.rs#L521-L545).
+Its [stock SGLang adapter](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/lib/backends/sglang/src/client.rs#L452-L524)
+expects SGLang-specific gRPC discovery, health, streaming generation and abort.
 
 [by77er's gRPC module](https://github.com/by77er/rattle-grpc/blob/99f48c537af30e918253f0de53945f9ee8620215/MODULE.bazel#L13-L63)
 pins async, H2, transport and service against our compiler generation.

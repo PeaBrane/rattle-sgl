@@ -286,14 +286,42 @@ def check_drain(port, worker, process, terminals):
     assert process.wait(timeout=TIMEOUT) == 0, process.returncode
 
 
-def run(binary):
+def check_visibility(port, worker):
+    def edges():
+        return request_json(port, "GET", "/cache")
+
+    prompt = list(range(33))
+    with generate(port, 1, prompt, 1) as cancelled:
+        held = worker.batch()[1]
+        assert edges() == []
+        assert request_json(port, "DELETE", "/generate/1")["cancelled"]
+        finish(cancelled, 1, "cancelled")
+        worker.complete(held)
+    wait_metrics(port, **IDLE)
+    assert edges() == []
+    with generate(port, 2, prompt, 1) as cold:
+        row = worker.batch()[2]
+        assert edges() == []
+        complete_stream(worker, cold, row, expected_tokens(prompt, 1), len(prompt))
+    first = [[0, prompt[:16]], [1, prompt[16:32]]]
+    assert edges() == first
+    fork = prompt[:16] + list(range(101, 118))
+    with generate(port, 3, fork, 1) as warm:
+        row = worker.batch()[3]
+        assert row.start == 16 and edges() == first
+        complete_stream(worker, warm, row, expected_tokens(fork, 1), len(fork))
+    assert edges() == first + [[1, fork[16:32]]]
+    return wait_metrics(port, **IDLE, terminals=3, hits=16)
+
+
+def run(binary, *, events=False):
     with socket.socket() as listener:
         listener.bind((HOST, 0))
         listener.listen(1)
         listener.settimeout(TIMEOUT)
         worker_port = listener.getsockname()[1]
         process = subprocess.Popen(
-            [binary, "--serve", "0", str(worker_port)],
+            [binary, "--serve", "0", str(worker_port), *(["--kv-events"] if events else [])],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
         )
         try:
@@ -303,6 +331,13 @@ def run(binary):
                 worker = Worker(link, reader)
                 port = listen_port(process.stdout)
                 wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
+                if events:
+                    check_visibility(port, worker)
+                    request_json(port, "POST", "/drain", status=202)
+                    assert process.wait(timeout=TIMEOUT) == 0
+                    print("KV snapshot cancellation, acknowledgment and fork passed")
+                    return
+                assert request_json(port, "GET", "/cache", status=404) == {}
                 check_prefix_and_batch(port, worker)
                 baseline = check_cancellation(port, worker)
                 baseline = check_shared_cancellation(port, worker, baseline)
@@ -319,7 +354,9 @@ def run(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    run(parser.parse_args().binary.resolve())
+    binary = parser.parse_args().binary.resolve()
+    run(binary)
+    run(binary, events=True)
 
 
 if __name__ == "__main__":

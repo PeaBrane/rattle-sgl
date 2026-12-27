@@ -1,4 +1,75 @@
-# L4 streaming completion comparison
+# Single-engine L4 comparisons
+
+## Native warm-prefix completions
+
+[The native comparison](../bench/native.py) measures sequential
+`POST /v1/completions` requests to the standalone Rust frontend and
+SGLang. It includes HTTP handling, KV lookup, model execution and response
+serialization. A persistent client sends token IDs, so input tokenization
+and chat templates are outside the measurement. There is no distributed
+router. See [results and limits](../notes/measurements.md).
+
+Build the release frontend on Linux and run the synthetic fixtures first.
+Set `BINARY` to the checked Linux host beside its matching `.verdict`.
+The remote runner accepts an absolute path to the Linux benchmark
+guards `host_preflight.sh` and `measure_guard.sh`. It uses one private L4.
+
+```sh
+cargo build --release --locked --manifest-path native/frontend/Cargo.toml
+FRONTEND=native/frontend/target/release/rattle-dynamo
+.venv/bin/python -B -m unittest tests.native_bench
+modal run tools/validate.py --mode native --binary "$BINARY" \
+  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native
+modal run tools/validate.py --mode native-eight --binary "$BINARY" \
+  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native-eight
+modal run tools/validate.py --mode native-tickets --binary "$BINARY" \
+  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native-tickets
+```
+
+[The launcher](../bench/native_run.py) loads both servers with the same
+model on one GPU. Both use TP1, BF16, greedy generation, a 4,096-token
+cache, 16-token pages, eight running slots and 128-token chunks.
+For an existing Linux CUDA host, place the binaries at `./sgl` and
+`./front` and run `.venv/bin/python -m bench.native_run "$MODEL" 1`
+or use `8` or `tickets` in a fresh working directory. Use the same Qwen3-0.6B snapshot
+and SGLang 0.5.6.post2 as the remote runner.
+
+The workload varies the last digit after a 512-token inventory prefix
+and requests one or eight tokens. Each pair has a new prefix. Each arm
+primes it with four requests. Every subsequent request must have exactly
+512 tokens cached, verified by SGLang's cache report and Rattle's host
+counter. The client checks completion length, prompt length, rendered
+text, status, finish reason, connection reuse and host drain. All requests
+in a pair have matching payloads in both arms. The first request can be
+cold. Only the 64 requests after warmup count toward confirmation.
+
+The separate `tickets` workload models a support inbox. Eight solved
+examples precede each new message. Products, issues, ticket IDs and
+order numbers vary. The client checks all eight generated digits against
+the order number in that message. Both engines must hit exactly the
+complete shared pages after priming. Pair prefixes are unique, with a
+flush between the two SGLang control arms to avoid reusing the full
+messages on the second pass. Every arm uses four untimed requests.
+It tests structured extraction with a common prompt template.
+
+The rate is the reciprocal mean of the nonoverlapping HTTP response times,
+measured through the last response byte with `perf_counter_ns`. Counter
+probes and assertions outside each POST are excluded on both sides.
+This measures one closed-loop client and does not estimate peak capacity.
+The schedule, inputs, versions, launch logs, per-request replies and raw
+timings stay in the run directory.
+
+The pilot runs two control and two comparison pairs with 20 timed requests
+per arm. Proceed on correct responses, control ratios within 20% and median
+comparison rate ratio above 1.05. Fresh confirmation uses eight controls
+and twelve comparisons, with equal counts in both orders. Any failed
+request or output mismatch invalidates the comparison. Require every
+control within 20%, control median within 5%, and control median for each
+order within 10%. Both comparison orders must favor Rattle, the 95% lower
+bound for the median paired rate ratio must exceed 1.05, and the median
+paired p95 latency ratio must be at most 1.05. All pairs count.
+
+## Earlier streaming comparison
 
 This procedure targets the asyncio server. The [Rust frontend](native.md)
 is a separate configuration. Its first validation built a development

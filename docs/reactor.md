@@ -40,9 +40,10 @@ and buffered responses retire.
 
 The port handles one bounded request per connection and supports neither
 TLS nor chunked input. Use the [Rust frontend](native.md) for text or
-OpenEngine gRPC. The [asyncio API](http.md), the existing
-Dynamo adapter and the [ZeroGPU chat](../demo/README.md) remain separate.
-The new loop serves explicit tokens only.
+OpenEngine gRPC. For the [native Dynamo worker](dynamo.md), pass
+`--kv-events` after the two ports. This opts the host into a private
+`GET /cache` route containing raw token IDs. It returns 404 by default.
+The [asyncio API](http.md) and [ZeroGPU chat](../demo/README.md) remain separate.
 
 ## Decisions and assumptions
 
@@ -80,7 +81,7 @@ The new loop serves explicit tokens only.
 ## Reproduce
 
 ```sh
-.venv/bin/python -m unittest tests.test_compute_worker tests.test_registration
+.venv/bin/python -m unittest tests.test_compute_worker
 .venv/bin/python -m tests.reactor --binary "$BINARY"
 .venv/bin/python -m tests.reactor_worker --binary "$BINARY"
 modal run tools/validate.py --mode reactor --binary "$BINARY" --out results/reactor

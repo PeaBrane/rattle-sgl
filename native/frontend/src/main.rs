@@ -1,11 +1,12 @@
 //! Experimental, loopback-only Dynamo frontend for one Rattle token host.
 //! The response socket is also the request lease. Dropping it signals Stop.
 
-use std::fmt::Write as _;
+#[path = "../../host/client.rs"]
+mod client;
+use client::{Generation, Output};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,34 +15,21 @@ use dynamo_server::{
     EngineCapacity, EngineError, EngineInfo, FinishReason, FrontendServer, GenerateOutput,
     GenerateRequest, GenerateStream, GenerationUsage, InferenceEngine, ServerConfig,
 };
-use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 struct Host {
     info: EngineInfo,
     port: u16,
-    next_id: AtomicU64,
 }
 
-fn plan(req: &GenerateRequest) -> Result<(String, GenerationUsage, u32), EngineError> {
+fn plan(req: &GenerateRequest) -> Result<(&[u32], u32), EngineError> {
     let tokens = req
         .input
         .token_ids()
         .ok_or_else(|| EngineError::unsupported("expected tokens"))?;
     let stop = &req.stopping;
     let limit = stop.max_tokens.unwrap_or(16);
-    if tokens.is_empty()
-        || tokens.len() > 1024
-        || tokens.iter().any(|&id| id >= 151936)
-        || !(1..=128).contains(&limit)
-    {
-        return Err(EngineError::invalid_argument(
-            "token or length out of range",
-        ));
-    }
     let s = &req.sampling;
     if s.temperature.unwrap_or(0.) != 0.
         || s.top_p.unwrap_or(1.) != 1.
@@ -70,109 +58,27 @@ fn plan(req: &GenerateRequest) -> Result<(String, GenerationUsage, u32), EngineE
             "only plain greedy generation is supported",
         ));
     }
-    let mut body = limit.to_string();
-    for token in tokens {
-        write!(body, " {token}").unwrap();
-    }
-    Ok((
-        body,
-        GenerationUsage {
-            prompt_tokens: tokens.len() as u32,
-            ..Default::default()
-        },
-        limit,
-    ))
+    Ok((tokens, limit))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Frame {
-    id: u64,
-    token: Option<u32>,
-    finish_reason: Option<String>,
-}
-
-type Lease = BufReader<Take<TcpStream>>;
-
-fn protocol_error() -> EngineError {
-    EngineError::internal("invalid or incomplete Rattle stream")
-}
-
-// Private protocol from src/wire.rt. One response per socket, no chunk encoding.
-// A complete 128-token response fits under 16 KiB, including headers and trailer.
-async fn line(lease: &mut Lease) -> Result<String, EngineError> {
-    let mut data = String::new();
-    lease
-        .read_line(&mut data)
-        .await
-        .map_err(|_| protocol_error())?;
-    if !data.ends_with('\n') || data.len() > 512 {
-        return Err(protocol_error());
+fn translate(error: client::Error) -> EngineError {
+    match error {
+        client::Error::Invalid => EngineError::invalid_argument("invalid prompt or length"),
+        client::Error::Overloaded => EngineError::overloaded("Rattle queue full"),
+        client::Error::Unavailable => EngineError::overloaded("Rattle host unavailable"),
+        client::Error::Protocol => EngineError::internal("invalid or incomplete Rattle stream"),
     }
-    Ok(data)
-}
-
-async fn open(port: u16, id: u64, body: String) -> Result<Lease, EngineError> {
-    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .map_err(|_| EngineError::overloaded("Rattle host unavailable"))?;
-    let request = format!(
-        "POST /generate/{id} HTTP/1.1\r\nHost: localhost:{port}\r\n\
-        Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    socket
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|_| protocol_error())?;
-    let mut lease = BufReader::new(socket.take(16 * 1024));
-    match line(&mut lease).await?.split_whitespace().nth(1) {
-        Some("200") => {}
-        Some("429" | "503") => return Err(EngineError::overloaded("Rattle at capacity")),
-        Some("400") => return Err(EngineError::invalid_argument("Rattle rejected prompt")),
-        _ => return Err(protocol_error()),
-    }
-    let mut is_sse = false;
-    loop {
-        let header = line(&mut lease).await?;
-        if header == "\r\n" {
-            break;
-        }
-        is_sse |= header.starts_with("Content-Type: text/event-stream;");
-    }
-    if !is_sse {
-        return Err(protocol_error());
-    }
-    Ok(lease)
-}
-
-async fn next_frame(lease: &mut Lease, id: u64) -> Result<Frame, EngineError> {
-    let data = line(lease).await?;
-    let json = data.strip_prefix("data: ").ok_or_else(protocol_error)?;
-    let frame: Frame = serde_json::from_str(json).map_err(|_| protocol_error())?;
-    if frame.id != id
-        || line(lease).await? != "\n"
-        || frame.token.is_some() == frame.finish_reason.is_some()
-    {
-        return Err(protocol_error());
-    }
-    if frame.finish_reason.is_some()
-        && (line(lease).await? != "data: [DONE]\n" || line(lease).await? != "\n")
-    {
-        return Err(protocol_error());
-    }
-    Ok(frame)
 }
 
 async fn guarded<T>(
     cancel: &CancellationToken,
     secs: u64,
-    work: impl Future<Output = Result<T, EngineError>>,
+    work: impl Future<Output = Result<T, client::Error>>,
 ) -> Result<T, EngineError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(EngineError::cancelled("request stopped")),
-        result = timeout(Duration::from_secs(secs), work) => result.map_err(|_| protocol_error())?,
+        result = timeout(Duration::from_secs(secs), work) => result.map_err(|_| translate(client::Error::Protocol))?.map_err(translate),
     }
 }
 
@@ -187,31 +93,18 @@ impl InferenceEngine for Host {
         request: GenerateRequest,
         cancel: CancellationToken,
     ) -> Result<GenerateStream, EngineError> {
-        let (body, mut usage, limit) = plan(&request)?;
-        // Public request IDs are reusable. Only the private monotonically
-        // increasing handle ever names an attempt on this host.
-        let id = self
-            .next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| EngineError::overloaded("request IDs exhausted"))?;
-        let mut lease = guarded(&cancel, 5, open(self.port, id, body)).await?;
+        let (tokens, limit) = plan(&request)?;
+        let mut lease = guarded(&cancel, 5, Generation::start(self.port, tokens, limit)).await?;
+        let prompt_tokens = tokens.len() as u32;
         Ok(Box::pin(async_stream::try_stream! {
             loop {
-                let frame = guarded(&cancel, 125, next_frame(&mut lease, id)).await?;
-                if let Some(token) = frame.token {
-                    if token >= 151936 || usage.completion_tokens == limit { Err(protocol_error())?; }
-                    usage.completion_tokens += 1;
-                    yield GenerateOutput::token(token);
-                    continue;
-                }
-                let reason = match frame.finish_reason.as_deref() {
-                    Some("stop") => FinishReason::Stop,
-                    Some("length") if usage.completion_tokens == limit => FinishReason::Length,
-                    // An error bypasses normal parser finalization, so cancellation
-                    // cannot flush uncommitted UTF-8 or buffered tool arguments.
-                    Some("cancelled" | "slow_client") => Err(EngineError::cancelled("request stopped"))?,
-                    _ => Err(protocol_error())?,
+                let reason = match guarded(&cancel,125,lease.next()).await? {
+                    Output::Token(token)=>{yield GenerateOutput::token(token); continue;}
+                    Output::Stop => FinishReason::Stop,
+                    Output::Length => FinishReason::Length,
+                    Output::Cancelled=>Err(EngineError::cancelled("request stopped"))?,
                 };
+                let usage=GenerationUsage { prompt_tokens, completion_tokens:lease.count, ..Default::default() };
                 yield GenerateOutput::finished(reason, Some(usage));
                 break;
             }
@@ -244,7 +137,6 @@ async fn main() -> anyhow::Result<()> {
     let host = Host {
         info,
         port: host_port.parse()?,
-        next_id: AtomicU64::new(1),
     };
     let config = ServerConfig {
         host: Ipv4Addr::LOCALHOST.to_string(),

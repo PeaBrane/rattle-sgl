@@ -102,9 +102,10 @@ The worker accepts one request at a time and may return 429. Clients
 decide whether to retry.
 
 The [two-replica GPU test](../tests/tier_routing.py) uses manual polling,
-drops the GPU tier on one worker, then flushes both tiers without updating
-one frontend. It checks replica choice, actual hits or restores, response
-equality and eventual return to sticky selection after reconciliation.
+enables `--allow-gpu-cache-drop` to drop the GPU tier on one worker,
+then flushes both tiers without updating one frontend. It checks replica
+choice, actual hits or restores, response equality and eventual return
+to sticky selection after reconciliation.
 
 ## Request ownership and failure
 

@@ -12,6 +12,7 @@ const MAX_OUTPUT: usize = 128;
 const VOCAB: u32 = 151936;
 
 pub enum Input {
+    Cache,
     More,
     Bad,
     Metrics,
@@ -21,6 +22,7 @@ pub enum Input {
 }
 
 enum Route {
+    Cache,
     Metrics,
     Drain,
     Cancel(u64),
@@ -43,6 +45,7 @@ fn parse_route(line: &str) -> Option<Route> {
     };
     match (method, target) {
         ("GET", "/metrics") => Some(Route::Metrics),
+        ("GET", "/cache") => Some(Route::Cache),
         ("POST", "/drain") => Some(Route::Drain),
         ("POST" | "DELETE", _) => {
             let id = decimal::<u64>(target.strip_prefix("/generate/")?)?;
@@ -197,6 +200,7 @@ pub fn parse(bytes: &[u8]) -> Input {
     }
     match route {
         Route::Metrics => Input::Metrics,
+        Route::Cache => Input::Cache,
         Route::Drain => Input::Drain,
         Route::Cancel(id) => Input::Cancel(id),
         Route::Generate(id) => parse_generation(id, body).unwrap_or(Input::Bad),

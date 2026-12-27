@@ -4,3 +4,4 @@ __pycache__/
 /results/
 /build/
 /native/frontend/target/
+/native/worker/target/
