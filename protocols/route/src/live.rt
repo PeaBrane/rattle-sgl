@@ -127,6 +127,12 @@ pub fn run(mut args: impl Iterator<Item = String>) {
                 index.lock().unwrap().apply(i, snapshot);
             }
             println!("ok");
+        } else if line == "?" {
+            // Health probes must not consume request IDs.
+            match index.lock().unwrap().select(&[0]) {
+                Some((i, _, _)) if serial < u32::MAX => println!("ready {}", i),
+                _ => println!("unavailable"),
+            }
         } else {
             let tokens: Vec<u32> = line.split_ascii_whitespace().map(|t| t.parse().unwrap()).collect();
             assert!(!tokens.is_empty() && tokens.len() <= 1024 && tokens.iter().all(|&t| t < 151936));

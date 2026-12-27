@@ -43,7 +43,13 @@ TLS nor chunked input. Use the [Rust frontend](native.md) for text or
 OpenEngine gRPC. For the [native Dynamo worker](dynamo.md), pass
 `--kv-events` after the two ports. This opts the host into a private
 `GET /cache` route containing raw token IDs. It returns 404 by default.
-The [asyncio API](http.md) and [ZeroGPU chat](../demo/README.md) remain separate.
+The [ZeroGPU chat](../demo/README.md) uses a separate adapter.
+
+`GET /ready` returns 204 while the host accepts new IDs. Drain and
+exhaustion of the lifetime ID budget close admission, set readiness to
+503 and suppress new routing snapshots. A full queue can still yield 429.
+Metrics and opt-in cache snapshots remain available while the host drains.
+Readiness cannot detect a lost idle device before a batch is dispatched.
 
 ## Decisions and assumptions
 

@@ -2,12 +2,10 @@
 
 import argparse
 from pathlib import Path
-import socket
 from tempfile import TemporaryDirectory
 
-from tests.local_index import host, wait_for_polls
-from tests.native_frontend import fixture, process, verify, verify_grpc, verify_tools
-from tests.reactor import HOST, request_json
+from tests.local_index import host, indexed
+from tests.native_frontend import fixture, verify, verify_grpc, verify_tools
 
 
 INSTANCE = 97
@@ -28,19 +26,12 @@ class Namespaced:
 def run(binary, route, frontend):
     with TemporaryDirectory() as tmp, host(binary, 1) as (token_port, device):
         fixture(Path(tmp), tools=True)
-        with socket.socket() as reservation:
-            reservation.bind((HOST, 0))
-            http_port = reservation.getsockname()[1]
-        with process(frontend, str(token_port), str(http_port), "mock", tmp,
-                     route, str(INSTANCE), "--qwen3-tools") as server:
-            wait_for_polls(token_port)
-            assert request_json(http_port, "GET", "/v1/models")["data"][0]["id"] == "mock"
+        with indexed(frontend, route, tmp, [token_port], INSTANCE, tools=True) as http_port:
             worker = Namespaced(device)
             # Existing fixtures check cumulative terminal and cancellation counters.
             verify(http_port, token_port, worker)
             verify_grpc(http_port, token_port, worker)
             verify_tools(http_port, token_port, worker)
-            assert server.poll() is None
 
 
 if __name__ == "__main__":

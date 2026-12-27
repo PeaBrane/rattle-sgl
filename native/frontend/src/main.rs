@@ -15,8 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dynamo_server::pipeline::{load_formatter_from_file, load_tokenizer_from_file};
 use dynamo_server::{
-    EngineCapacity, EngineError, EngineInfo, FinishReason, FrontendServer, GenerateOutput,
-    GenerateRequest, GenerateStream, GenerationUsage, InferenceEngine, ServerConfig,
+    EngineCapacity, EngineError, EngineHealth, EngineInfo, FinishReason, FrontendServer,
+    GenerateOutput, GenerateRequest, GenerateStream, GenerationUsage, InferenceEngine,
+    ServerConfig,
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -94,6 +95,14 @@ async fn guarded<T>(
 impl InferenceEngine for Host {
     fn info(&self) -> EngineInfo {
         self.info.clone()
+    }
+
+    async fn health(&self) -> EngineHealth {
+        if self.hosts.ready().await {
+            EngineHealth::ready()
+        } else {
+            EngineHealth::not_ready("no ready Rattle host")
+        }
     }
 
     async fn generate(

@@ -3,11 +3,13 @@ use crate::cli::Target;
 use crate::client::{Error, Generation};
 use anyhow::Result;
 use std::fmt::Write;
+use std::net::Ipv4Addr;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -47,6 +49,37 @@ impl Hosts {
             let _ = timeout(Duration::from_secs(1), child.wait()).await;
         });
         Ok(Self::Indexed(tx))
+    }
+
+    pub async fn ready(&self) -> bool {
+        matches!(
+            timeout(Duration::from_secs(1), self.probe()).await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn probe(&self) -> Result<()> {
+        let port = match self {
+            Self::Direct(port) => *port,
+            Self::Indexed(tx) => {
+                let (reply, response) = oneshot::channel();
+                tx.try_send(("?\n".into(), reply))
+                    .map_err(|_| anyhow::anyhow!("index busy"))?;
+                let (port, _) = response.await?.map_err(|_| anyhow::anyhow!("no route"))?;
+                port
+            }
+        };
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        stream
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut response = Vec::new();
+        stream.take(128).read_to_end(&mut response).await?;
+        anyhow::ensure!(
+            response == b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            "admission unavailable"
+        );
+        Ok(())
     }
 
     pub async fn start(
@@ -111,6 +144,18 @@ async fn pump(
         }
         if response == "unavailable\n" {
             let _ = reply.send(Err(Error::Unavailable));
+            continue;
+        }
+        if line == "?\n" {
+            let Some(&port) = response
+                .strip_prefix("ready ")
+                .and_then(|s| s.trim_end().parse::<usize>().ok())
+                .and_then(|i| ports.get(i))
+            else {
+                break;
+            };
+            // Only generation lookups advance the checked ID sequence.
+            let _ = reply.send(Ok((port, 0)));
             continue;
         }
         let Ok(fields) = response

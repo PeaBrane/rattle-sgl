@@ -5,7 +5,8 @@ identify workers in one model, tokenizer and page-size namespace. Each query
 returns a destination and diagnostics. The worker receives the complete
 prompt, checks token contents and parent links against its own cache, and
 pins pages before using them. No index result grants reuse. See the
-[HTTP runtime and stale-hit regression](../../docs/routing.md).
+[live snapshot protocol](../../docs/local-index.md). The delta replay
+below uses a separate encoding and an independent Python oracle.
 
 With the [pinned Linux build environment](../../docs/build.md), run from the
 project root and use a fresh output directory.

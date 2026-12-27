@@ -170,13 +170,17 @@ impl Registry {
         }
     }
 
+    fn admission_closed(&self) -> bool {
+        self.draining || self.ids.len() >= IDS
+    }
+
     // One event-loop turn captures both tiers and pressure. Every poll is a
     // complete snapshot, so sequence gaps between independent readers are fine.
     fn routing(&mut self, s: &Scheduler) -> Vec<u8> {
         if self.route_epoch == 0 {
             return wire::response(404, "{}");
         }
-        if self.draining || self.route_seq == u64::MAX {
+        if self.admission_closed() || self.route_seq == u64::MAX {
             return wire::response(503, "{}");
         }
         self.route_seq += 1;
@@ -291,6 +295,7 @@ impl Registry {
         let reply = match input {
             Input::More => return,
             Input::Bad => wire::response(400, "{}"),
+            Input::Ready => wire::response(if self.admission_closed() { 503 } else { 204 }, "{}"),
             Input::Routing => self.routing(s),
             Input::Cache => {
                 if self.events {
@@ -332,7 +337,7 @@ impl Registry {
             Input::Generate(id, limit, tokens) => {
                 if self.ids.contains(&id) {
                     wire::response(409, "{}")
-                } else if self.draining || self.ids.len() >= IDS {
+                } else if self.admission_closed() {
                     wire::response(503, "{}")
                 } else if s.waiting.len() + s.active.len() >= STREAMS
                     || self.clients.iter().filter(|c| c.id.is_some()).count() >= STREAMS {

@@ -278,7 +278,12 @@ def check_drain(port, worker, process, terminals):
     with generate(port, 7, [5100], 2) as draining:
         rows = worker.batch()
         assert rows.keys() == {7}, rows
+        with request(port, "GET", "/ready", status=204):
+            pass
+        assert request_json(port, "GET", "/routing")[0] == 1
         assert request_json(port, "POST", "/drain", status=202) == {"draining": True}
+        for endpoint in ("/ready", "/routing"):
+            assert request_json(port, "GET", endpoint, status=503) == {}
         with generate(port, 8, [5200], 1, status=503):
             pass
         wait_metrics(port, active=1, inflight=1, waiting=0, terminals=terminals)
@@ -322,7 +327,7 @@ def run(binary, *, events=False):
         listener.settimeout(TIMEOUT)
         worker_port = listener.getsockname()[1]
         process = subprocess.Popen(
-            [binary, "--serve", "0", str(worker_port), *(["--kv-events"] if events else [])],
+            [binary, "--serve", "0", str(worker_port), *(["--kv-events"] if events else ["--route-epoch", "1"])],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
         )
         try:

@@ -66,7 +66,7 @@ class Index:
 
 
 @contextmanager
-def host(binary, epoch, port=0, *, tier=False):
+def host(binary, epoch, port=0, *, tier=False, lose_device=False):
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.create_server((HOST, 0)))
                      for _ in range(3 if tier else 1)]
@@ -78,6 +78,7 @@ def host(binary, epoch, port=0, *, tier=False):
         proc = stack.enter_context(subprocess.Popen(
             [binary, mode, str(port), *ports, "--kv-events", *flags],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
+            stderr=subprocess.PIPE if lose_device else None,
         ))
         if tier:
             device = Device(stack, listeners)
@@ -89,10 +90,14 @@ def host(binary, epoch, port=0, *, tier=False):
         actual = listen_port(proc.stdout)
         try:
             yield actual, device
+            if lose_device:
+                _, error = proc.communicate(timeout=TIMEOUT)
+                assert proc.returncode != 0 and b"device link closed" in error, error
         finally:
             if proc.poll() is None:
                 request_json(actual, "POST", "/drain", status=202)
-            assert proc.wait(timeout=TIMEOUT) == 0
+            if not lose_device:
+                assert proc.wait(timeout=TIMEOUT) == 0
 
 
 def aggregate(port, worker, rid, prompt, start):
@@ -233,20 +238,46 @@ def replay(route):
 
 
 def wait_for_polls(port):
-    # Each local probe increments the sequence once. Other increments come from pollers.
+    # One frontend at a time. Its next GET starts only after applying the prior reply.
     before = request_json(port, "GET", "/routing")[3]
     deadline = monotonic() + TIMEOUT
     attempts = 0
     while True:
         sleep(0.05)
         attempts += 1
-        if request_json(port, "GET", "/routing")[3] >= before + attempts + 4:
+        polls = request_json(port, "GET", "/routing")[3] - before - attempts
+        if polls >= 2:
             return
-        assert monotonic() < deadline
+        assert monotonic() < deadline, (port, polls)
+
+
+@contextmanager
+def indexed(frontend, route, assets, ports, instance, *, tools=False):
+    from tests.native_frontend import process
+
+    with socket.socket() as reserved:
+        reserved.bind((HOST, 0))
+        client = reserved.getsockname()[1]
+    flags = ["--qwen3-tools"] if tools else []
+    with process(frontend, ",".join(map(str, ports)), str(client), "mock", assets,
+                 route, str(instance), *flags) as proc:
+        deadline = monotonic() + TIMEOUT
+        while True:
+            try:
+                assert request_json(client, "GET", "/v1/models")["data"][0]["id"] == "mock"
+                break
+            except ConnectionRefusedError:
+                assert proc.poll() is None and monotonic() < deadline
+                sleep(0.02)
+        for port in ports:
+            wait_for_polls(port)
+        assert request_json(client, "GET", "/ready") == {"status": "ready"}
+        yield client
+        assert proc.poll() is None
 
 
 def native(binary, route, frontend):
-    from tests.native_frontend import fixture, process, start_client
+    from tests.native_frontend import fixture, start_client
 
     with ExitStack() as stack:
         assets = stack.enter_context(TemporaryDirectory())
@@ -259,38 +290,19 @@ def native(binary, route, frontend):
         warm = 1 - cold.choose(prompt).slot
         port, worker = hosts[warm]
         aggregate(port, worker, 1, prompt, 0)
-        clients = []
-        for instance in (80, 81):
-            with socket.socket() as reserved:
-                reserved.bind((HOST, 0))
-                client = reserved.getsockname()[1]
-            clients.append(client)
-            proc = stack.enter_context(process(
-                frontend, ",".join(map(str, ports)), str(client), "mock", assets, route, str(instance),
-            ))
-            deadline = monotonic() + TIMEOUT
-            while True:
-                try:
-                    assert request_json(client, "GET", "/v1/models")["data"][0]["id"] == "mock"
-                    break
-                except ConnectionRefusedError:
-                    assert proc.poll() is None and monotonic() < deadline
-                    sleep(0.02)
-        for endpoint in ports:
-            wait_for_polls(endpoint)
-        with start_client(clients[0], prompt=prompt, max_tokens=16, stream=True) as conn:
-            row, = worker.batch().values()
-            assert row.rid >> 32 == 80 and row.start == WIDTH and row.tokens == prompt[WIDTH:]
-            worker.complete(row)
-            with conn.getresponse() as response:
-                assert read_event(response)["choices"][0]["text"]
-                held, = worker.batch().values()
-        wait_metrics(port, inflight=1, cancelled=1, terminals=2)
-        worker.complete(held)
-        wait_metrics(port, **IDLE, cancelled=1, terminals=2)
-        # A pressure observation from the held request can temporarily break affinity.
-        wait_for_polls(port)
-        with start_client(clients[1], prompt=prompt, max_tokens=1) as conn:
+        with indexed(frontend, route, assets, ports, 80) as client:
+            with start_client(client, prompt=prompt, max_tokens=16, stream=True) as conn:
+                row, = worker.batch().values()
+                assert row.rid == (80 << 32) + 1 and row.start == WIDTH and row.tokens == prompt[WIDTH:]
+                worker.complete(row)
+                with conn.getresponse() as response:
+                    assert read_event(response)["choices"][0]["text"]
+                    held, = worker.batch().values()
+            wait_metrics(port, inflight=1, cancelled=1, terminals=2)
+            worker.complete(held)
+            wait_metrics(port, **IDLE, cancelled=1, terminals=2)
+        with (indexed(frontend, route, assets, ports, 81) as client,
+              start_client(client, prompt=prompt, max_tokens=1) as conn):
             next_row, = worker.batch().values()
             assert next_row.rid >> 32 == 81 and next_row.start == WIDTH
             worker.complete(next_row)
@@ -298,8 +310,26 @@ def native(binary, route, frontend):
                 result = json.load(response)
                 assert result["choices"][0]["text"] == bytes(expected_tokens(prompt, 1)).decode()
         wait_metrics(port, **IDLE, hits=32, terminals=3)
-        wait_metrics(ports[1 - warm], **IDLE, terminals=0)
-    print("native route consumers passed: real frontend, affinity, SSE disconnect and recovery")
+        spare = ports[1 - warm]
+        wait_metrics(spare, **IDLE, terminals=0)
+
+        # Break an accepted stream after one visible token. A second healthy
+        # replica must never receive a retry of this partially served request.
+        with (host(binary, 9, lose_device=True) as (broken, device),
+              indexed(frontend, route, assets, [broken, spare], 82) as client,
+              start_client(client, prompt=[66], max_tokens=2, stream=True) as conn):
+            first, = device.batch().values()
+            assert first.rid >> 32 == 82 and first.tokens == [66], first
+            device.complete(first)
+            with conn.getresponse() as response:
+                assert read_event(response)["choices"][0]["text"] == bytes(expected_tokens([66], 1)).decode()
+                held, = device.batch().values()
+                assert held.rid == first.rid and held.ticket != first.ticket
+                device.link.shutdown(socket.SHUT_WR)
+                assert "error" in read_event(response)
+                assert read_event(response) is None and not response.read()
+        wait_metrics(spare, **IDLE, terminals=0)
+    print("native route consumers passed: affinity, SSE disconnect, recovery and interruption without replay")
 
 
 if __name__ == "__main__":

@@ -33,7 +33,8 @@ host samples active plus waiting requests, acknowledged GPU edges and
 retained CPU images in one reactor turn. Its compact JSON array is
 `[1,16,epoch,sequence,pressure,gpu_count,cpu_count,...gpu_keys,...cpu_keys]`.
 No storage IDs cross this channel. The host increments its sequence on
-every sample and returns 503 on drain or exhaustion. The HiCache path
+every sample and returns 503 on drain, request-ID exhaustion or snapshot
+sequence exhaustion. The HiCache path
 hashes each CPU prefix once on publication. Eviction removes its exact
 index membership. GPU credit wins for a copy resident in both tiers.
 
@@ -77,8 +78,10 @@ closed and requires a fresh frontend instance.
 The CPU fixture holds actual host device replies. It checks diverging views,
 pressure, GPU drops, CPU restores, stale routing across process replacement,
 duplicate and malformed frames, and automatic reconciliation. The optional
-native test also exercises HTTP, disjoint instance IDs, a held SSE disconnect
-and follow-up generation. There is no dynamic discovery, cross-frontend
+native test runs two frontend instances in sequence. It checks readiness,
+disjoint instance IDs, a held SSE disconnect and follow-up generation.
+It also cuts a device connection mid-stream to check that the other
+host receives no retry. There is no dynamic discovery, cross-frontend
 deduplication, recurrent checkpoint model or measured performance claim.
 
 `modesNative6` passed both the native fixture and the indexed tool-call
