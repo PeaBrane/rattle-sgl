@@ -2,7 +2,7 @@
 
 use crate::device::Device;
 use crate::wire::Input;
-use crate::{Scheduler, stream_gate, wire};
+use crate::{Scheduler, handoff, stream_gate, wire};
 use std::collections::HashSet;
 use std::io::{stdout, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -120,6 +120,39 @@ impl Registry {
         true
     }
 
+    fn acknowledge(&mut self, s: &mut Scheduler, lane: u8, row: (u64, u64, u32, bool)) {
+        if lane == 0 {
+            self.complete(s, row);
+            return;
+        }
+        let (id, ticket, token, eos) = row;
+        let Some(r) = s.active.iter_mut().find(|r| r.id == id) else {
+            self.stale += 1;
+            return;
+        };
+        let next = handoff::ack(r.lane, lane, r.ticket, ticket, r.cancelled,
+                                r.issued % s.pool.width == 0);
+        if next == 0 {
+            self.stale += 1;
+            return;
+        }
+        if next != 5 {
+            // The producer is quiescent. The pending copy has no device
+            // user yet, so cancellation can still retire it immediately.
+            r.prediction = (token, eos);
+            r.pending = next;
+            r.ticket = 0;
+            return;
+        }
+        let prediction = if lane >= 3 {
+            assert!(token == 0 && !eos);
+            r.prediction
+        } else {
+            (token, eos)
+        };
+        self.complete(s, (id, ticket, prediction.0, prediction.1));
+    }
+
     fn complete(&mut self, s: &mut Scheduler, row: (u64, u64, u32, bool)) {
         let (id, ticket, token, eos) = row;
         let slot = self.clients.iter_mut().find(|c| c.id == Some(id) && !c.closing);
@@ -235,7 +268,7 @@ impl Registry {
     }
 }
 
-pub fn run(mut scheduler: Scheduler, port: u16, mut device: Device, events: bool) {
+pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events: bool) {
     scheduler.limit = scheduler.limit.min(8);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -264,9 +297,16 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut device: Device, events: bool
             });
         }
         let mut busy = registry.service(&mut scheduler);
-        if inflight(&scheduler) != 0 {
-            if let Some(row) = device.poll() {
-                registry.complete(&mut scheduler, row);
+        for device in &mut devices {
+            // Forward a packed set of ready replies together. Bound even stale
+            // traffic so clients and the other lanes get a turn.
+            let budget = if device.lane == 0 { 1 } else { scheduler.limit };
+            for _ in 0..budget {
+                if !device.busy(&scheduler) {
+                    break;
+                }
+                let Some(row) = device.poll() else { break; };
+                registry.acknowledge(&mut scheduler, device.lane, row);
                 busy = true;
             }
         }
@@ -274,11 +314,21 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut device: Device, events: bool
             if registry.draining && registry.clients.is_empty() {
                 break;
             }
-        } else if inflight(&scheduler) == 0 {
-            scheduler.issue();
-            registry.max_batch = registry.max_batch.max(scheduler.active.len());
-            device.submit(&scheduler);
-            busy = true;
+        } else {
+            if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(&scheduler) == 0) {
+                scheduler.admit_fifo();
+            }
+            for device in &mut devices {
+                if device.busy(&scheduler) {
+                    continue;
+                }
+                let count = scheduler.dispatch(device.lane);
+                if count != 0 {
+                    registry.max_batch = registry.max_batch.max(count);
+                    device.submit(&scheduler, count);
+                    busy = true;
+                }
+            }
         }
         if !busy {
             std::thread::sleep(Duration::from_micros(100));

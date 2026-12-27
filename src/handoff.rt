@@ -1,0 +1,73 @@
+#![dialect(Rattle)]
+
+//! Lane 1 computes prompt chunks, 2 decodes, 3 mirrors P to D and
+//! 4 mirrors a newly completed D page back to P. Zero is idle.
+//! Every issued operation, including each copy, has its own ticket.
+
+#[total]
+pub fn select(active: u64, pending: u8, prompt: usize, ready: usize) -> u8
+    ensures busy { 0 < active → result ≡ 0 }
+    ensures mirror { active ≡ 0 → 3 ≤ pending → pending ≤ 4 → result ≡ pending }
+    ensures prefill { active ≡ 0 → pending ≡ 0 → ready < prompt → result ≡ 1 }
+    ensures decode { active ≡ 0 → pending ≡ 0 → prompt ≤ ready → result ≡ 2 }
+    ensures grant { result ≡ 2 → (active ≡ 0) × (pending ≡ 0) × (prompt ≤ ready) }
+    ensures invalid { (pending ≡ 1) ⊎ (pending ≡ 2) ⊎ (4 < pending) → result ≡ 0 }
+{
+    if active != 0 {
+        return 0;
+    }
+    if pending == 3 || pending == 4 {
+        return pending;
+    }
+    if pending != 0 {
+        return 0;
+    }
+    if ready < prompt { 1 } else { 2 }
+}
+
+/// Zero rejects the reply, 3 and 4 queue a copy with publication withheld,
+/// and 5 passes the prediction to the cancellation and stream gate.
+/// A reply attests quiescence of all device accesses for its ticket.
+#[total]
+pub fn ack(
+    lane: u8, received_lane: u8, ticket: u64, received: u64,
+    stopped: bool, boundary: bool,
+) -> u8
+    ensures fence {
+        (lane ≢ received_lane) ⊎ (ticket ≡ 0) ⊎ (ticket ≢ received) ⊎
+        (lane ≡ 0) ⊎ (4 < lane) → result ≡ 0
+    }
+    ensures accepted {
+        0 < lane → lane ≤ 4 → lane ≡ received_lane → 0 < ticket → ticket ≡ received →
+        (result ≡ 3) ⊎ (result ≡ 4) ⊎ (result ≡ 5)
+    }
+    ensures drain { stopped ≡ true → (result ≡ 0) ⊎ (result ≡ 5) }
+    ensures forward {
+        lane ≡ 1 → received_lane ≡ 1 → 0 < ticket → ticket ≡ received →
+        stopped ≡ false → result ≡ 3
+    }
+    ensures reverse {
+        lane ≡ 2 → received_lane ≡ 2 → 0 < ticket → ticket ≡ received →
+        stopped ≡ false → boundary ≡ true → result ≡ 4
+    }
+    ensures settle {
+        result ≡ 5 → stopped ≡ false →
+        ((lane ≡ 2) × (boundary ≡ false)) ⊎ (lane ≡ 3) ⊎ (lane ≡ 4)
+    }
+    ensures copied { 3 ≤ lane → result ≢ 0 → result ≡ 5 }
+    ensures partial { lane ≡ 2 → boundary ≡ false → result ≢ 0 → result ≡ 5 }
+{
+    if ticket == 0 || ticket != received || lane != received_lane || lane == 0 || lane > 4 {
+        return 0;
+    }
+    if stopped {
+        return 5;
+    }
+    if lane == 1 {
+        return 3;
+    }
+    if lane == 2 && boundary {
+        return 4;
+    }
+    5
+}

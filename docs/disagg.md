@@ -1,5 +1,90 @@
 # Two-GPU Qwen prefill and decode
 
+## Integrated host
+
+Run [the checked Linux binary](build.md) and one replaceable
+[device plugin](../serving/pd_device.py) on an isolated machine.
+The Rattle process owns the same HTTP registry, FIFO, reservations,
+radix tree, streaming limits and cancellation decisions as the
+[aggregate server](reactor.md). The plugin prints four loopback ports.
+Pass them in order. Use `mock` instead of a local Qwen3-0.6B model
+directory for two separate checksum stores.
+
+```sh
+.venv/bin/python -m serving.pd_device --model "$MODEL"
+"$BINARY" --serve-pd 9010 "$P" "$D" "$PD" "$DP"
+```
+
+The four independent links serve prefill on GPU 0, decode on GPU 1,
+copies to GPU 1 and copies to GPU 0. Each can have one outstanding
+batch. The host can admit a new request while another lane is busy.
+The plugin stages exact KV intervals through pinned memory using
+separate transfer streams, with both sides synchronized before replying.
+It captures decode graphs before concurrent service. A device fault
+requires restarting the entire instance with fresh pools.
+
+| Acknowledged operation | Next step for a live request |
+| --- | --- |
+| Prompt chunk | Queue a copy of just the written slots to decode. Hold the prediction. |
+| Forward copy | Commit the prompt span. Only the final chunk can emit the first token. |
+| Decode inside a page | Commit one step. The partial page stays private to decode. |
+| Decode filling a page | Queue a reverse copy of the entire completed page. Hold the prediction. |
+| Reverse copy | Commit the step and make a complete page eligible for prefix reuse on either GPU. |
+
+The [checked decisions](../src/handoff.rt) select the lane and reject
+idle, stale or wrong-lane replies. Every launched copy gets a new ticket.
+The producer is already quiescent when a copy queues. Cancelling before
+dispatch can release the table immediately. Cancelling after dispatch
+stops new output and retains the table until the matching acknowledgement.
+An earlier immutable cache edge may survive. One physical page number
+names the corresponding slots on both devices. An edge becomes shared
+only after both have the complete contents. This conservative rule
+delays first-token delivery until the forward copy has finished.
+
+The caller still supplies the truthful operation identity, prompt and
+boundary, walks the correct tables and preserves disjoint private writes.
+The protocol assumes ordered reliable links within one incarnation,
+fair polling, terminating transfers and truthful device completion.
+These assumptions, PyTorch, transport, the full table invariant and
+whole-server liveness are outside the transition proofs.
+
+```sh
+.venv/bin/python -m tests.pd_reactor --binary "$BINARY"
+.venv/bin/python -m tests.pd_qwen --binary "$BINARY" --model mock --out results/mock.json
+modal run tools/validate.py --mode split --binary "$BINARY" --out results/split
+```
+
+The [controlled test](../tests/pd_reactor.py) withholds each direction,
+injects old replies and cancels both queued and issued copies.
+The [trace test](../tests/pd_qwen.py) compares outputs against private
+recomputation with the recorded forward batch shapes. CUDA events share
+an origin only within each GPU. Overlapping event intervals can include
+launch gaps. The trace alone cannot establish concurrent kernel residency
+or a throughput advantage.
+
+### Two-L4 validation
+
+The checked [host build](../notes/scheduler.md#validation-record) ran
+11 requests with Qwen3-0.6B in `splitLive2`. All published tokens matched
+single-GPU replay using an independent KV allocation per request.
+The warm prompt reused 144 tokens. The continuation reused 160, including
+a page completed on the decode GPU. The final recovery reused 160.
+
+The test withheld the first decode reply for request 10. After Stop the
+stream terminated with one token, while 11 physical pages stayed pinned
+and the host still accounted for 19 committed pages. Releasing the late
+reply allowed retirement. The run ended with zero active or queued
+requests, outstanding tickets, pins and commitments.
+
+The trace recorded 27 prefill batches, 115 decode batches, 27 forward
+copies and 11 reverse copies. On GPU 1, 18 forward H2D intervals intersected
+decode intervals. The longest intersection lasted 1.88 ms. The controlled
+CPU test also checked that two ready prefill replies can feed one copy
+batch. A split lane polls at most eight replies per turn, so an incomplete
+batch or stale traffic cannot monopolize the loop.
+
+## Original single-request reference
+
 [Split](../serving/disagg.py) runs one request at a time on a single host.
 One Qwen3-0.6B executor computes prompt chunks and samples the first greedy
 token. A second executor on another GPU consumes that token and generates
@@ -8,7 +93,7 @@ cache and decode graphs. The [scheduler](../src/main.rt) owns the common
 page numbers. The [handoff protocol](../protocols/pd/src/handoff.rt)
 controls when the second executor can start and when each lease ends.
 
-## Streaming from a serving thread
+### Streaming from a serving thread
 
 Use one serialized owner for the scheduler, protocol and both workers.
 Pass a thread-safe event sink and a persistent stop flag to the owner.
@@ -30,7 +115,7 @@ On cancellation, already delivered tokens stand, the final event has
 `reason="cancelled"`, and `generate` returns `None`. A completed generation
 returns the committed token IDs. Both callbacks are optional.
 
-## Reproduce the GPU check
+### Reproduce the reference GPU check
 
 Use two matching CUDA GPUs, the `lmsysorg/sglang:v0.5.6.post2` image,
 a local Qwen/Qwen3-0.6B snapshot at

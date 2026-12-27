@@ -3,7 +3,7 @@
 The experimental host runs an HTTP/1.1 event loop and the existing scheduler
 in one Rattle executable. It admits a request, assigns KV slots, issues
 chunks, fences cancellation, queues SSE events and retires pages. It calls
-`Scheduler::issue` directly. Only the device batch crosses a worker link.
+`Scheduler::dispatch` directly. Only the device batch crosses a worker link.
 There is no per-step Python scheduler client on this path.
 
 ## Run on Linux
@@ -49,7 +49,8 @@ The [asyncio API](http.md) and [ZeroGPU chat](../demo/README.md) remain separate
 
 - Admission is FIFO with room for 128 requests, 8 rows per batch, 128
   tokens per chunk and 256 pages of 16 tokens. A new batch waits for
-  every ticket of the prior batch. Other sockets continue to make progress
+  every ticket of the prior batch on that lane. The [split host](disagg.md)
+  can issue other lanes independently. Other sockets continue to make progress
   during device work. A stalled device can still block all generation.
 - A connection holds at most eight ordinary output frames and one reserved
   terminal frame. A full queue stops that request. Partial writes and

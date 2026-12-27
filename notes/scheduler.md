@@ -47,6 +47,19 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The [split host](../docs/disagg.md) build
+`33f805863b22fcc89caf94f910cea997057951291eede99df639199a48b8cd6c`
+passed the restored-verdict check after 11 rejected mutations, including
+wrong-lane completion and missing reverse mirroring. In CPU tests,
+prefill, decode and a forward transfer were simultaneously outstanding
+on different requests. Three stale acknowledgements left ownership
+unchanged. An issued copy retained pins after cancellation. A queued
+copy could be cancelled before submission. Two ready prefill replies
+fed a single forward copy batch. All 11 checksum requests
+matched private recomputation with zero final pins or reservations.
+These tests exercise the scheduler glue that supplies the checked
+decisions with the correct fields.
+
 The integrated host now keeps the live ticket through the last release.
 The release function checks it against the reply on every page. Its
 return value updates the distinct-pin counter used by admission. This

@@ -5,6 +5,7 @@ mod admit;
 mod cache;
 mod device;
 mod drain;
+mod handoff;
 mod lifecycle;
 mod pages;
 mod prefix;
@@ -19,6 +20,10 @@ use std::io::{stdin, stdout, BufRead, Read, Write};
 struct Request {
     id: u64,
     tokens: Vec<u32>,
+    prompt: usize,
+    lane: u8,
+    pending: u8,
+    prediction: (u32, bool),
     left: usize,
     demand: usize,
     table: Vec<usize>,
@@ -54,6 +59,7 @@ impl Scheduler {
             return false;
         }
         self.waiting.push(Request {
+            prompt: tokens.len(), lane: 0, pending: 0, prediction: (0, false),
             id, tokens, left, demand, table: Vec::new(), ready: 0, issued: 0,
             ticket: 0, cancelled: false,
         });
@@ -121,12 +127,30 @@ impl Scheduler {
 
     fn issue(&mut self) {
         assert!(self.active.iter().all(|r| r.ticket == 0));
-        let committed = self.admit_fifo();
+        self.admit_fifo();
+        self.dispatch(0);
+    }
+
+    // Lane zero is the aggregate device. Split lanes progress independently.
+    fn dispatch(&mut self, lane: u8) -> usize {
+        let committed = self.committed();
+        let mut count = 0;
         for r in &mut self.active {
-            let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
-            assert!(n > 0);
+            if lane != 0 && handoff::select(r.ticket, r.pending, r.prompt, r.ready) != lane {
+                continue;
+            }
+            assert!(!r.cancelled && r.ticket == 0);
             self.serial += 1;
             r.ticket = self.serial;
+            r.lane = lane;
+            count += 1;
+            if lane >= 3 {
+                assert_eq!(r.pending, lane);
+                r.pending = 0;
+                continue;
+            }
+            let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
+            assert!(n > 0);
             r.issued = r.ready + n;
             while r.table.len() * self.pool.width < r.issued {
                 let next = admit::consume(self.pool.refs.len(), committed, self.pool.pinned)
@@ -136,6 +160,7 @@ impl Scheduler {
             }
             assert!(r.table.len() <= r.demand);
         }
+        count
     }
 
     fn plan(&mut self, out: &mut String) {
@@ -195,20 +220,30 @@ impl Scheduler {
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
-        assert_eq!(mode, "--serve");
+        let split = mode == "--serve-pd";
+        assert!(mode == "--serve" || split);
         let port: u16 = args.next().unwrap().parse().unwrap();
-        let worker: u16 = args.next().unwrap().parse().unwrap();
+        let mut ports = Vec::new();
+        for _ in 0..if split { 4 } else { 1 } {
+            let worker: u16 = args.next().unwrap().parse().unwrap();
+            assert!(worker != 0 && !ports.contains(&worker));
+            ports.push(worker);
+        }
         let events = match args.next() {
             Some(flag) => { assert_eq!(flag, "--kv-events"); true }
             None => false,
         };
-        assert!(args.next().is_none() && worker != 0);
+        assert!(args.next().is_none());
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
             limit: 8, chunk: 128, serial: 0,
         };
-        let device = device::Device::connect(&scheduler, worker);
-        reactor::run(scheduler, port, device, events);
+        let mut devices = Vec::new();
+        for (i, worker) in ports.into_iter().enumerate() {
+            let lane = if split { i as u8 + 1 } else { 0 };
+            devices.push(device::Device::connect(&scheduler, worker, lane));
+        }
+        reactor::run(scheduler, port, devices, events);
         return;
     }
     let mut reader = stdin().lock();

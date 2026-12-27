@@ -43,6 +43,14 @@ check_rejection stale lifecycle \
     '    if current == 0 || current != ticket {' \
     '    if current == 0 || current < ticket {' \
     lifecycle-resolve returns-clause-stale
+check_rejection wrong_lane handoff \
+    '    if ticket == 0 || ticket != received || lane != received_lane || lane == 0 || lane > 4 {' \
+    '    if ticket == 0 || ticket != received || lane == 0 || lane > 4 {' \
+    handoff-ack returns-clause-fence
+check_rejection unmirrored handoff \
+    '    if lane == 2 && boundary {' \
+    '    if lane == 2 && !boundary {' \
+    handoff-ack returns-clause-reverse
 check_rejection publish_after_stop stream_gate \
     '    if cancelled || code == 0 {' \
     '    if code == 0 {' \

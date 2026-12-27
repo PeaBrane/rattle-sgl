@@ -11,6 +11,7 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 pub struct Device {
+    pub lane: u8,
     socket: TcpStream,
     batch: Vec<u8>,
     sent: usize,
@@ -20,10 +21,11 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn connect(s: &Scheduler, port: u16) -> Self {
+    pub fn connect(s: &Scheduler, port: u16, lane: u8) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         socket.set_nodelay(true).unwrap();
-        let layout = [0x53474c32u32, s.pool.refs.len() as u32, s.pool.width as u32, s.limit as u32];
+        let magic = if lane == 0 { 0x53474c32u32 } else { 0x50443000u32 + lane as u32 };
+        let layout = [magic, s.pool.refs.len() as u32, s.pool.width as u32, s.limit as u32];
         for value in layout {
             socket.write_all(&value.to_le_bytes()).unwrap();
         }
@@ -36,32 +38,44 @@ impl Device {
         socket.set_read_timeout(None).unwrap();
         socket.set_nonblocking(true).unwrap();
         Self {
-            socket, batch: Vec::with_capacity(8192), sent: 0,
+            lane, socket, batch: Vec::with_capacity(8192), sent: 0,
             reply: [0; 24], received: 0, issued: Instant::now(),
         }
     }
 
-    pub fn submit(&mut self, s: &Scheduler) {
+    pub fn busy(&self, s: &Scheduler) -> bool {
+        s.active.iter().any(|r| r.lane == self.lane && r.ticket != 0)
+    }
+
+    pub fn submit(&mut self, s: &Scheduler, count: usize) {
         assert_eq!(self.sent, self.batch.len());
         assert!(!s.active.is_empty() && s.active.len() <= s.limit);
         self.batch.clear();
         self.sent = 0;
         self.issued = Instant::now();
         let b = &mut self.batch;
-        b.extend_from_slice(&(s.active.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(count as u32).to_le_bytes());
+        let mut rows = 0;
         for r in &s.active {
+            if r.lane != self.lane || r.ticket == 0 {
+                continue;
+            }
+            rows += 1;
+            // Mirror a newly completed decode page before prefix lookup can hit it.
+            let start = if self.lane == 4 { r.issued - s.pool.width } else { r.ready };
             b.extend_from_slice(&r.id.to_le_bytes());
             b.extend_from_slice(&r.ticket.to_le_bytes());
-            for size in [r.ready, r.table.len(), r.issued - r.ready] {
+            for size in [start, r.table.len(), r.issued - start] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }
             for &page in &r.table {
                 b.extend_from_slice(&(page as u32).to_le_bytes());
             }
-            for token in &r.tokens[r.ready..r.issued] {
+            for token in &r.tokens[start..r.issued] {
                 b.extend_from_slice(&token.to_le_bytes());
             }
         }
+        assert_eq!(rows, count);
     }
 
     pub fn poll(&mut self) -> Option<(u64, u64, u32, bool)> {
