@@ -16,6 +16,7 @@ preserves the earlier interface and commands.
 | Split prefill and decode | [`--serve-pd`](disagg.md) with `sgl-executor --mode pd`. Use `--serve-pd-eager` to opt into eager reverse copies. |
 | GPU and CPU KV | [`--serve-hicache`](hicache.md) with `sgl-executor --mode tier` |
 | Peer KV pulls | [`--serve-peer`](hicache.md#peer-kv-pulls) with `sgl-executor --mode peer` on a trusted private network |
+| Peer KV with separate prefill and decode processes | [`--serve-split-peer`](disagg.md#cross-process-peer-hicache) with `--mode prefill` and `--mode decode` |
 | Greedy speculative batches | [`--serve-spec`](spec-native.md) with `sgl-executor --mode spec` |
 | Route by prefix | [One CRTC index per indexed frontend](local-index.md) |
 

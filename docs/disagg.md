@@ -99,6 +99,73 @@ an origin only within each GPU. Overlapping event intervals can include
 launch gaps. The trace alone cannot establish concurrent kernel residency
 or a throughput advantage.
 
+## Cross-process peer HiCache
+
+Use `--serve-split-peer` for a replica with separate prefill (P) and decode
+(D) executors on one machine. The [frontend](local-index.md#peer-routing)
+routes to one token host. P owns the CPU tier and can fetch from, or
+donate to, ordinary peer replicas and other split replicas. D owns the
+published GPU prefix. One Rattle scheduler grants the same logical page
+numbers in both GPU pools.
+
+Start these processes in order in separate terminals. Use `MODEL=mock`
+for a CPU run. For Qwen3-0.6B use a [GPU worker](device.md#qwen3-06b-on-linux)
+and one immutable model directory. Substitute the two ports printed
+by decode as `D` and `TRANSFER`. Only P connects to `TRANSFER`. The other
+seven variables come from P's banner in order. The example accepts a
+[donor](hicache.md#peer-kv-pulls) at token port 9011 with data port 9211.
+Omit `--peer` to run without a donor.
+
+```sh
+CUDA_VISIBLE_DEVICES=1 "$DEVICE" --mode decode --model "$MODEL"
+CUDA_VISIBLE_DEVICES=0 "$DEVICE" --mode prefill --model "$MODEL" \
+    --decode-port "$TRANSFER" --peer-listen 127.0.0.1:9212 --peer 9011=127.0.0.1:9211
+"$BINARY" --serve-split-peer 9012 "$P" "$PD" "$DP" "$SPILL" "$RESTORE" \
+    "$IMPORT" "$EXPORT" "$D" --route-epoch 1 --peer-domain 7
+```
+
+1. The host checks the local prefix and treats the router's donor range
+   as a hint. A failed peer fetch falls back to local work. As in lazy
+   split serving, a short append may stay on D. A long extension first
+   pulls any missing D-only history back to P.
+2. P restores whole 16-token pages with an exact prefix match. P computes
+   the remaining prompt in page-sized chunks and spills newly completed
+   pages. A restore always leaves at least one token to compute logits.
+3. Each restored or computed span gets a fresh P→D ticket. The scheduler
+   waits for its matching receipt before committing the span. Stop can
+   close the stream immediately. In-flight work keeps its pins until the
+   matching quiescent receipt. D-only completions stay local until needed.
+
+The [Rust link](../native/device/src/split/transfer.rs) carries exact KV
+ranges through pinned host staging and ordered loopback TCP. Both copy
+directions share the link. Each frame is bounded to 64 MiB of payload.
+The two workers check layout and encoding, share a fresh incarnation and
+echo the sequence, direction and exact ranges after the D-side fence.
+The host waits for both sides. Losing the P/D link invalidates the pair.
+Restart with fresh pools. The launcher must ensure identical weights,
+configuration, KV semantics and a trusted network. The incarnation cannot
+authenticate a worker or distinguish two same-shaped checkpoints.
+
+The [checked handover](../src/schedule.rt) and [single-row trace](../src/handoff.rt)
+cover the final P-side ticket, copy selection, late completion and
+retirement on a funded span. They assume an accepted tier receipt,
+no intervening table edits and truthful physical completion. The live
+host still binds the row, span, prefix and residency to those decisions.
+The wire, adapters, CUDA execution and progress of other requests remain
+outside that proof.
+
+Run the [three-executor probe](../tests/split_peer.py) with the CPU mock
+or append `--model "$MODEL"` for real inference on two GPUs. The donor
+shares P's GPU. The probe checks token IDs, which spans ran on each lane,
+Stop during a held P→D acknowledgment, stale fallback and CPU recovery.
+See the [Qwen3-0.6B results](../notes/protocols.md#peer-hicache-through-separate-prefill-and-decode-processes).
+
+```sh
+.venv/bin/python -B -m tests.split_peer "$BINARY" "$DEVICE"
+```
+
+## Single-process results
+
 ### Two-L4 comparison of lazy and eager copies
 
 The [reuse driver](../notes/protocols.md#peer-and-split-reuse-checks)

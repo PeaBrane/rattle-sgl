@@ -133,9 +133,10 @@ remote pooling for a separate reliability target.
 
 The [split host](../docs/disagg.md) now uses decode as the owner of
 published pages. It requests missing history on demand before prefill
-and transfers the computed suffix back. This uses a shared page numbering
-scheme and one scheduler. Independent workers with distinct allocators
-remain a separate step.
+and transfers the computed suffix back. [Cross-process serving](../docs/disagg.md#cross-process-peer-hicache)
+also accepts peer HiCache pages. The two workers share a logical page
+numbering scheme and one scheduler. Independent allocators and multi-host
+P/D transfers remain open.
 
 Fence cross-worker transfers with request and allocation generations. Establish a
 single commit point for ownership and require an acknowledgement before

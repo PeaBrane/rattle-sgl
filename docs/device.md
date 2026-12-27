@@ -19,9 +19,9 @@ DEVICE=native/executor/target/release/sgl-executor
 "$DEVICE" --mode compute --model mock --port 9011
 ```
 
-In another terminal start `"$BINARY" --serve 9010 9011`. For other
-executor modes pass **all** printed worker ports after the HTTP port, in the
-order below. Restart both processes after drain or failure.
+In another terminal start `"$BINARY" --serve 9010 9011`. Pass the host-facing
+ports after the HTTP port in the order below. Restart the host and all
+paired processes after drain or failure.
 
 | Mode | Host flag | Port order | Real model |
 | --- | --- | --- | --- |
@@ -30,6 +30,7 @@ order below. Restart both processes after drain or failure.
 | [spec](spec-native.md) | `--serve-spec` | forward and scrub | One GPU |
 | [pd](disagg.md) | `--serve-pd` (lazy), `--serve-pd-eager` (eager) | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
 | [peer](hicache.md#peer-kv-pulls) | `--serve-peer` with `--route-epoch` and `--peer-domain` | forward, spill, restore, pull, export | One GPU and pinned host memory per replica |
+| [prefill + decode](disagg.md#cross-process-peer-hicache) | `--serve-split-peer` with `--route-epoch` and `--peer-domain` | seven prefill ports, then decode forward | Separate single-GPU processes on one host, with HiCache on prefill |
 
 Peer mode also requires `--peer-listen IP:PORT` on the executor.
 Configure donors with `--peer HOSTPORT=IP:PORT`.

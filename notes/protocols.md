@@ -3,7 +3,8 @@
 Start with the [token server](../docs/reactor.md). The same executable runs
 [split serving](../docs/disagg.md), [HiCache](../docs/hicache.md),
 [speculation](../docs/spec-native.md) and [rank coordination](../docs/tp_native.md)
-as separate modes. Each [Rust frontend](../docs/native.md) can run a
+with distinct worker contracts. The [combined mode](../docs/disagg.md#cross-process-peer-hicache)
+supports peer pulls during split serving. Each [Rust frontend](../docs/native.md) can run a
 [local Rattle index](../docs/local-index.md). Each mode has its own
 worker contract and integration tests.
 
@@ -89,6 +90,52 @@ With real Qwen3-0.6B weights the same host and worker passed
 [two-L4 split reuse](../docs/disagg.md#two-l4-comparison-of-lazy-and-eager-copies).
 The CPU frontend tests cover route selection. The GPU tests supply
 the hint and verify cache use and output separately.
+
+### Peer HiCache through separate prefill and decode processes
+
+The [combined probe](../tests/split_peer.py) ran with the checked Linux
+host `52ba99776f6c`, Rust executor `d91707875f48` and BF16 Qwen3-0.6B
+at `c1899de289a04d12100db370d81485cdf75e47ca` on a two-L4 allocation.
+The donor, prefill and decode executors ran in three processes. The
+reference was the ordinary peer executor with the same weights. Its
+cold run and CPU-restored repeat matched. Five completed requests on the
+split replica matched all 44 reference token IDs. The test supplied the
+peer hint and recorded the worker commands and replies.
+
+| Case | Prompt positions run on P | Positions sent P→D | Positions sent D→P | Generated tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Nine imported pages, 157-token prompt | 13 | 157 | 0 | 12 |
+| Short append on D | 0 | 0 | 0 | 8 |
+| Long append with two D-only pages | 33 | 33 | 32 | 8 |
+| Stop with a held copy receipt | 0 | 16 | 0 | 0 |
+| Stale donor epoch, one local CPU page | 136 | 152 | 0 | 8 |
+| GPU prefix dropped, nine local CPU pages | 8 | 152 | 0 | 8 |
+
+The two staging counters agreed on 58,490,880 bytes forward and
+3,670,016 bytes back. Each position occupies 114,688 bytes across 28
+layers, K and V, eight KV heads and 128 BF16 values per head.
+The host counted 510 acknowledged P→D positions, including 16 that
+reached D before the held acknowledgment. Stop discarded that span. The
+request held one pin and ten committed pages until acknowledgment.
+At drain, pins, commitments, pending copies and stale replies were zero.
+A repeat with distinct GPU UUID masks for P and D reproduced every token,
+span and byte count. The donor shared P's GPU. Device samples confirmed
+activity on both GPUs. The container grouped the processes under one PID
+in those samples, so per-worker attribution uses the launch masks and
+the executors' own receipts.
+
+This checks a serial workload with an instrumented transport. It
+establishes neither a latency advantage nor general numerical parity.
+The [launch instructions](../docs/disagg.md#cross-process-peer-hicache)
+describe the transfer and proof boundaries. Evidence under
+`control/unify13` includes `proofC` for two mutation rejections,
+`replayA/split.json` for CPU checks and the `unifiedL4` and `placedL4`
+directories for token IDs and byte receipts. A separate CPU stress run
+in `replayA.log` checked 588 requests against full checksum recomputation.
+It reached batches of eight and filled the 512-page CPU tier. The
+[routing suite](../tests/peer_cache.py) also checks both directions
+between split replicas, including an unavailable donor and a cancelled
+import. CI runs the mock probes without allocating GPUs.
 
 ## Reproduce the CPU checks
 

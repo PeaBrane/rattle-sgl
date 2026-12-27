@@ -154,6 +154,8 @@ syntax error, wrong goal or unexpected success fails the run.
 
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
+| Skip the handoff after prefill-side work | `schedule-handover` | `returns-clause-queued` |
+| Forward a final restore without a prediction | `schedule-handover` | `returns-clause-no_placeholder` |
 | Publish an imported page after Stop | `peer_gate-settle` | `returns-clause-publication` |
 | Leave a fetched page eligible for another pull | `peer_gate-consume` | `returns-clause-progress` |
 | Prefill locally under decode pressure | `residency-choose` | `returns-then-delta-le16-clause-pressure_veto` |

@@ -61,8 +61,9 @@ modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/
 
 Peer mode runs independent aggregate replicas with HiCache. Each replica
 runs the full request and can pull a retained CPU image from another
-replica. [Split serving](disagg.md) moves a single request between prefill
-and decode pools. Peer TCP sends raw tokens and KV in plaintext and relies
+replica. A [split replica](disagg.md#cross-process-peer-hicache) participates
+in the same protocol through its prefill process. The frontend still routes
+to one token host per replica. Peer TCP sends raw tokens and KV in plaintext and relies
 on network isolation and static trusted workers for access control.
 Configure the same nonzero
 `--peer-domain` only for replicas with identical weights and tokenizer

@@ -91,8 +91,10 @@ for changes from the retired Python server.
 | [Two ranks](docs/tp_native.md) | Coordinated launch and retirement on a synthetic hybrid fixture. |
 
 The [checked dispatch function](src/schedule.rt) selects the next action for
-each row in the shared request loop. Split and peer serving still use
-separate worker layouts. The native worker embeds a Python/PyTorch
+each row in the shared request loop. With [`--serve-split-peer`](docs/disagg.md#cross-process-peer-hicache),
+one scheduler coordinates separate prefill and decode processes. Prefill
+can restore a peer's prefix, compute the suffix and hand the KV to decode.
+The native worker embeds a Python/PyTorch
 model for weights, tensors, CUDA graphs and forward execution. Python device
 adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),
 [MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)

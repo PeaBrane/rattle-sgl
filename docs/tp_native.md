@@ -5,7 +5,7 @@ same local token HTTP API as `--serve`. Both single-use rank listeners must
 exist before startup. Rank 0 is the fixed leader. The host owns the leader's
 decision state and both launch grants. The model workers never own request
 tickets or send HTTP output. This mode uses one TP2 group per scheduler.
-Disaggregation and HiCache remain separate modes.
+The TP2 worker does not support disaggregation or HiCache.
 
 ## What the controller checks
 
