@@ -1,0 +1,50 @@
+{
+  "GLM-4.7": {
+    "model_type": "glm4_moe",
+    "attention_bias": true,
+    "head_dim": 128,
+    "hidden_size": 5120,
+    "max_position_embeddings": 202752,
+    "num_attention_heads": 96,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-05,
+    "rope_theta": 1000000,
+    "partial_rotary_factor": 0.5,
+    "use_qk_norm": true
+  },
+  "MiniMax-M2.5": {
+    "model_type": "minimax_m2",
+    "head_dim": 128,
+    "hidden_size": 3072,
+    "max_position_embeddings": 196608,
+    "num_attention_heads": 48,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 5000000,
+    "qk_norm_type": "per_layer",
+    "rotary_dim": 64,
+    "use_qk_norm": true
+  },
+  "Qwen3-235B-A22B": {
+    "model_type": "qwen3_moe",
+    "attention_bias": false,
+    "head_dim": 128,
+    "hidden_size": 4096,
+    "max_position_embeddings": 40960,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 4,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 1000000.0
+  },
+  "Qwen3-30B-A3B": {
+    "model_type": "qwen3_moe",
+    "attention_bias": false,
+    "head_dim": 128,
+    "hidden_size": 2048,
+    "max_position_embeddings": 40960,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 4,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 1000000.0
+  }
+}
