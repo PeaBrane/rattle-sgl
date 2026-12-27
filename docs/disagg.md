@@ -23,6 +23,12 @@ separate transfer streams, with both sides synchronized before replying.
 It captures decode graphs before concurrent service. A device fault
 requires restarting the entire instance with fresh pools.
 
+Use a matching host and plugin. In the current private wire version
+each lane returns `RDY3` and the same 16-byte worker incarnation.
+Different identities fail startup before the HTTP listener opens.
+This catches accidental mixing of worker ports. It provides no peer
+authentication. Run all processes on trusted loopback.
+
 | Acknowledged operation | Next step for a live request |
 | --- | --- |
 | Prompt chunk | Queue a copy of just the written slots to decode. Hold the prediction. |
@@ -82,6 +88,13 @@ decode intervals. The longest intersection lasted 1.88 ms. The controlled
 CPU test also checked that two ready prefill replies can feed one copy
 batch. A split lane polls at most eight replies per turn, so an incomplete
 batch or stale traffic cannot monopolize the loop.
+
+After adding the shared worker identity check, `comboSplit2` repeated
+the two-L4 test with the [combined host](../notes/scheduler.md#validation-record).
+All 11 requests matched replay, with 464 reused tokens and no pins,
+commitments or pending replies at shutdown. The CPU suite separately
+connected the final lane to a different worker identity and required
+startup to fail before listening.
 
 ## Original single-request reference
 
