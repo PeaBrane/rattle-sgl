@@ -1,6 +1,58 @@
 # Qwen3-0.6B measurements on a single L4
 
-## Native warm-prefix HTTP
+## Eight-token support ticket extraction
+
+**1.29× SGLang's single-client HTTP request rate** on a synthetic
+[order-number extraction workload](../docs/benchmark.md#native-warm-prefix-completions).
+Both engines returned the correct eight digits on all 768 different timed
+messages. Each prompt had 424–436 tokens, including 384 cached tokens.
+The client sent token IDs and read the complete, non-streamed reply.
+
+| Eight output tokens | SGLang 0.5.6.post2 | Rattle | Paired Rattle/SGLang | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Requests/s | 12.58 | 16.25 | 1.293 | 1.279–1.307 |
+| p50 latency, ms | 79.40 | 61.42 | 0.769 | 0.764–0.784 |
+| p95 latency, ms | 80.81 | 63.62 | 0.790 | 0.762–0.796 |
+
+The native Rust frontend, checked Rattle host and PyTorch plugin ran
+alongside SGLang on one L4. Only one arm received requests at a time.
+Each pair used the same prompts, generation settings and cache budget.
+Absolute columns give medians over 12 arms per engine, each with 64
+timed requests after four warmups. Rate uses summed HTTP time, excluding
+between-request checks. Ratios are medians of paired ratios. The intervals
+invert two-sided sign tests across pairs on this machine. The eight
+SGLang/SGLang control pairs had median rate ratio 1.001. Comparison
+medians were 1.298 with SGLang first and 1.292 with Rattle first.
+All pairs counted. This measures short structured output with a warm
+prefix. It does not establish performance for free-form chat, streaming,
+concurrent clients or the split server.
+
+The first extraction run (`retireExtract1`) stopped on a lost connection
+at the first baseline request of pair `ab-05`. The connection had been
+idle 8.71 s, longer than the [server's five-second keep-alive](https://github.com/sgl-project/sglang/blob/v0.5.6.post2/python/sglang/srt/entrypoints/http_server.py#L1440).
+The independent pilot and confirmation (`retireExtract2`) opened a
+connection per arm during warmup on both sides. Every timed call reused
+it. Both workload files matched the first run byte for byte. There were
+no request retries. The historical aggregate host and release frontend
+SHA-256 digests were
+`c0c026809f150f8867d0f7d31656c5b8044ba0cc120d5c9908a874d1e6fc693a`
+and `2f7d73ce4d2a07d5b5272b4641eae8997a082f69969cad5c429d42f2cbcc7b75`.
+
+### Isolated resource measurements
+
+In a separate [four-launch comparison](../docs/benchmark.md#isolated-server-resources)
+on the same workload, Rattle used **154 MiB less L4 framebuffer memory**
+after serving requests. Both orders gave 2,647 vs 2,801 MiB above a 4 MiB
+floor, a 5.5% reduction with the same 4,096-token KV capacity. All four
+launches returned to 4 MiB. This measures warm device occupancy.
+
+The first run (`retireResources1`) failed the host accounting check.
+The SGLang process tree grew from five to thirteen processes during
+the first block of its second launch. No CPU or physical RAM comparison
+is drawn from it. Its device measurements were independent of that
+counter failure.
+
+## One-token microbenchmark
 
 The single-client next-token request rate was 4.38× SGLang's on
 the [native benchmark](../docs/benchmark.md#native-warm-prefix-completions).

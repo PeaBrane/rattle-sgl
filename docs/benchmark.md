@@ -5,7 +5,9 @@
 [The native comparison](../bench/native.py) measures sequential
 `POST /v1/completions` requests to the standalone Rust frontend and
 SGLang. It includes HTTP handling, KV lookup, model execution and response
-serialization. A persistent client sends token IDs, so input tokenization
+serialization. The client opens a fresh connection during each arm's
+untimed warmup and keeps it for all timed requests in that arm.
+It sends token IDs, so input tokenization
 and chat templates are outside the measurement. There is no distributed
 router. See [results and limits](../notes/measurements.md).
 
@@ -68,6 +70,45 @@ control within 20%, control median within 5%, and control median for each
 order within 10%. Both comparison orders must favor Rattle, the 95% lower
 bound for the median paired rate ratio must exceed 1.05, and the median
 paired p95 latency ratio must be at most 1.05. All pairs count.
+
+## Isolated server resources
+
+Use the same checked binary, release frontend and ticket workload as the
+timing run. The [resource launcher](../bench/resource_run.py) starts only
+one engine at a time on the L4, in SGLang, Rattle, Rattle, SGLang order.
+Both servers have 20 seconds after readiness for process startup. Each
+launch gets all twelve confirmation workloads with the same warmups and
+answer checks. Cache and terminal counters bracket a 64-request block.
+There are no per-request metrics probes. Resource runs do not supply
+the request-rate headline.
+
+```sh
+.venv/bin/python -B -m unittest tests.native_bench tests.engine_resources
+modal run tools/validate.py --mode resources --binary "$BINARY" \
+  --frontend "$FRONTEND" --guards "$GUARDS" --out results/resources
+.venv/bin/python -B -m bench.resource_summary results/resources results/native-tickets
+```
+
+The [analyzer](../bench/resource_summary.py) checks the original prompt
+hashes, answers and engine binaries. It reports medians over twelve
+blocks per launch. A reduction must be at least 5% in both orders, with
+the larger repeat median no more than 10% above the smaller per engine.
+These are descriptive controls on one machine.
+
+- Guest CPU time sums user and system ticks for long-lived server
+  processes including descendants. The client and launcher are outside
+  the trees. Calibration checks sleeping, a busy secondary thread and a
+  child. A tree change, missing counter or CPU sample interval over 50 ms
+  longer than the workload invalidates the comparison. A process born
+  and reaped between snapshots is invisible.
+- Memory snapshots are taken outside the CPU interval. Summed RSS can
+  double count. Guest PSS and private mappings can also misstate physical
+  RAM on virtualized hosts, even if the touched-allocation check passes.
+  Treat them as diagnostics.
+- GPU memory measures device-wide used framebuffer after each block
+  minus the pre-launch reading. The device must return to within 16 MiB
+  of the initial floor after each shutdown. It does not measure peak
+  usage, live tensor bytes or maximum context capacity.
 
 ## Earlier streaming comparison
 

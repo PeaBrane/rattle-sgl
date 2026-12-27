@@ -250,6 +250,9 @@ def completion(connection, query, trace, epoch_ns):
 
 def trial(clients, plan, name, sequence, epoch_ns, output_tokens):
     connection = clients["candidate" if name == "candidate" else "base"]
+    # Two intervening arms can exceed the other server's idle timeout.
+    # Establish the next connection during the untimed prime on both sides.
+    connection.close()
     monitor = clients["metrics"]
     tags = {"pair": plan["pair"], "phase": plan["phase"], "arm": name}
     result = {**tags, "arm_position": plan["order"].index(name)}
@@ -372,6 +375,7 @@ def run(tokenizer, model, out, mode, ports=PORTS, *, output_tokens=1, tickets=Fa
         "endpoints": {name: f"http://{HOST}:{port}" for name, port in ports.items()},
         "payload": {**PAYLOAD, "max_tokens": output_tokens},
         "concurrency": 1,
+        "connection_scope": "arm",
         "workload": "support-v1" if tickets else "shelf-v1",
         "prompt_tokens": None if tickets else PREFIX_TOKENS + 1,
         "shared_prefix_tokens": None if tickets else PREFIX_TOKENS,

@@ -39,7 +39,7 @@ def server(name, command, url):
             else:
                 raise RuntimeError(f"{name} failed readiness, exit={proc.poll()}")
             print(name, "ready", flush=True)
-            yield
+            yield proc
             if proc.poll() is not None:
                 raise RuntimeError(f"{name} exited during comparison")
         except BaseException:

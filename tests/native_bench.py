@@ -147,7 +147,10 @@ class NativeBenchmark(unittest.TestCase):
             self.assertEqual([row["text"] for row in first], [row["text"] for row in second])
             self.assertEqual(sum(row["stage"] == "timed" for row in first), 20)
         for burst in fixture.posts.values():
-            self.assertEqual(len({port for port, _ in burst}), 1)
+            for start in range(0, len(burst), 24):
+                self.assertEqual(len({port for port, _ in burst[start:start + 24]}), 1)
+                if start:
+                    self.assertNotEqual(burst[start - 1][0], burst[start][0])
             for _, raw in burst:
                 digest = hashlib.sha256(raw).hexdigest()
                 payload = json.loads(raw)

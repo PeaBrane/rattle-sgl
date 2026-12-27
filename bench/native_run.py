@@ -24,16 +24,20 @@ def measure(model, pilot, output_tokens):
     return json.loads((out / "summary.json").read_text())
 
 
-def main(model, output_tokens):
-    OUT.mkdir(exist_ok=True)
-    inventory("start")
-    subprocess.run(module("unittest", "tests.native_bench"), check=True)
-    base = module("sglang.launch_server", "--model-path", model, "--served-model-name", Path(model).name,
+def baseline(model):
+    return module("sglang.launch_server", "--model-path", model, "--served-model-name", Path(model).name,
                   "--host", "127.0.0.1", "--port", "30000", "--tp", "1",
                   "--dtype", "bfloat16", "--mem-fraction-static", "0.35",
                   "--cuda-graph-max-bs", "8", "--max-running-requests", "8",
                   "--max-total-tokens", "4096", "--page-size", "16", "--chunked-prefill-size", "128",
                   "--context-length", "1152", "--attention-backend", "flashinfer", "--enable-cache-report")
+
+
+def main(model, output_tokens):
+    OUT.mkdir(exist_ok=True)
+    inventory("start")
+    subprocess.run(module("unittest", "tests.native_bench"), check=True)
+    base = baseline(model)
     reactor.TIMEOUT = 500
     with child(*module("serving.compute_worker", "--model", model)) as worker:
         port = reactor.listen_port(worker.stdout, b"DEVICE")
