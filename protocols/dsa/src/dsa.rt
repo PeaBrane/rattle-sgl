@@ -1,0 +1,185 @@
+#![dialect(Rattle)]
+
+//! Ordinary unpadded causal rows only. Epoch identifies the immutable page
+//! table for this dispatch. Forks get a new lineage even at the same length.
+
+ghost { from native.List use get_elem? };
+
+#[derive(Copy, Clone)]
+pub struct Stamp {
+    pub model: u8,
+    pub lineage: u64,
+    pub epoch: u64,
+    pub ticket: u64,
+    pub position: usize,
+    pub layer: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Window {
+    pub start: usize,
+    pub issued: usize,
+    pub kv_end: usize,
+    pub index_end: usize,
+    pub cancelled: bool,
+}
+
+/// Bind each request-local entry to an immutable prefix edge or private suffix.
+#[derive(Copy, Clone)]
+pub struct Link {
+    pub lineage: u64,
+    pub epoch: u64,
+    pub slot: usize,
+    pub edge: u64,
+    pub generation: u64,
+}
+
+/// A view joining the consumer's MLA state and producer's index K + scale.
+/// Extents count contiguous written tokens within one pinned physical page.
+#[derive(Copy, Clone)]
+pub struct Page {
+    pub model: u8,
+    pub ordinal: usize,
+    pub edge: u64,
+    pub generation: u64,
+    pub pins: usize,
+    pub kv_layer: usize,
+    pub index_layer: usize,
+    pub kv: usize,
+    pub index: usize,
+}
+
+/// Profiles 1..5 are DeepSeek V3.2, GLM-5, 5.1, 5.2 and 5.3 respectively.
+/// Only the last two share across layers. Layers are zero based.
+#[total]
+pub fn owner(model: u8, layer: usize, source: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔
+        (((model ≡ 1) × (layer < 61) × (source ≡ layer)) ⊎
+         ((2 ≤ model) × (model ≤ 3) × (layer < 78) × (source ≡ layer)) ⊎
+         ((4 ≤ model) × (model ≤ 5) × (layer < 78) ×
+          (source ≡ layer - ((layer - 2) % 4))))
+    }
+{
+    if model == 1 {
+        return layer < 61 && source == layer;
+    }
+    if model < 2 || model > 5 || layer >= 78 {
+        return false;
+    }
+    if model <= 3 || layer < 2 {
+        return source == layer;
+    }
+    source == layer - (layer - 2) % 4
+}
+
+/// Compare a completed producer row to the live consumer, including retries
+/// of the same position. Watermarks are exclusive and cover every prior key.
+#[total]
+pub fn eligible(q: Stamp, row: Stamp, w: Window) -> bool
+    ensures exact {
+        (result ≡ true) ↔
+        ((w.cancelled ≡ false) × (0 < q.lineage) × (q.lineage ≡ row.lineage) ×
+         (0 < q.epoch) × (q.epoch ≡ row.epoch) × (0 < q.ticket) × (q.ticket ≡ row.ticket) ×
+         (q.model ≡ row.model) × (q.position ≡ row.position) × (w.start ≤ q.position) ×
+         (q.position < w.kv_end) × (w.kv_end ≤ w.issued) ×
+         (q.position < w.index_end) × (w.index_end ≤ w.issued) ×
+         (((q.model ≡ 1) × (q.layer < 61) × (row.layer ≡ q.layer)) ⊎
+          ((2 ≤ q.model) × (q.model ≤ 3) × (q.layer < 78) × (row.layer ≡ q.layer)) ⊎
+          ((4 ≤ q.model) × (q.model ≤ 5) × (q.layer < 78) ×
+           (row.layer ≡ q.layer - ((q.layer - 2) % 4)))))
+    }
+{
+    if w.cancelled || q.lineage == 0 || q.lineage != row.lineage ||
+        q.epoch == 0 || q.epoch != row.epoch || q.ticket == 0 || q.ticket != row.ticket {
+        return false;
+    }
+    if q.model != row.model || q.position != row.position || q.position < w.start ||
+        q.position >= w.kv_end || w.kv_end > w.issued ||
+        q.position >= w.index_end || w.index_end > w.issued {
+        return false;
+    }
+    owner(q.model, q.layer, row.layer)
+}
+
+/// Normalize the row to unpadded logical positions before calling. A single
+/// rejected member invalidates the whole launch. Never shorten the selection.
+#[total]
+pub fn resolve(
+    q: Stamp, row: Stamp, w: Window, picks: &[usize], rank: usize,
+    width: usize, table: &[Link], pool: &[Page],
+) -> Option<(usize, usize)>
+    ensures fenced {
+        result ≢ None → (w.cancelled ≡ false) × (0 < q.ticket) × (q.ticket ≡ row.ticket) ×
+        (0 < q.lineage) × (q.lineage ≡ row.lineage) × (0 < q.epoch) × (q.epoch ≡ row.epoch) ×
+        (q.position ≡ row.position) × (q.model ≡ row.model) × (w.start ≤ q.position) ×
+        (q.position < w.kv_end) × (w.kv_end ≤ w.issued) ×
+        (q.position < w.index_end) × (w.index_end ≤ w.issued) ×
+        (((q.model ≡ 1) × (q.layer < 61) × (row.layer ≡ q.layer)) ⊎
+         ((2 ≤ q.model) × (q.model ≤ 3) × (q.layer < 78) × (row.layer ≡ q.layer)) ⊎
+         ((4 ≤ q.model) × (q.model ≤ 5) × (q.layer < 78) ×
+          (row.layer ≡ q.layer - ((q.layer - 2) % 4))))
+    }
+    ensures slot {
+        (s o : ℕ) → result ≡ Some (s, o) →
+        (0 < width) × (length picks.now ≡ min 2048 (q.position + 1)) ×
+        (rank < length picks.now) × (s < length pool.now) × (o < width) ×
+        ((t : ℕ) → get_elem? picks.now rank ≡ Some t →
+            (t ≤ q.position) × (o ≡ t % width) × (t / width < length table.now) ×
+            ((link : types.dsa-Link) (p : types.dsa-Page) →
+             get_elem? table.now (t / width) ≡ Some link → get_elem? pool.now s ≡ Some p →
+             (link.lineage ≡ q.lineage) × (link.epoch ≡ q.epoch) × (s ≡ link.slot) ×
+             (p.model ≡ q.model) × (p.ordinal ≡ t / width) × (0 < p.pins) ×
+             (0 < p.edge) × (p.edge ≡ link.edge) ×
+             (0 < p.generation) × (p.generation ≡ link.generation) ×
+             (p.kv_layer ≡ q.layer) × (p.index_layer ≡ row.layer) ×
+             (o < p.kv) × (p.kv ≤ width) × (o < p.index) × (p.index ≤ width)))
+    }
+    ensures complete {
+        (t : ℕ) (link : types.dsa-Link) (p : types.dsa-Page) →
+        w.cancelled ≡ false → 0 < q.ticket → q.ticket ≡ row.ticket →
+        0 < q.lineage → q.lineage ≡ row.lineage → 0 < q.epoch → q.epoch ≡ row.epoch →
+        q.position ≡ row.position → q.model ≡ row.model → w.start ≤ q.position →
+        q.position < w.kv_end → w.kv_end ≤ w.issued →
+        q.position < w.index_end → w.index_end ≤ w.issued →
+        ((q.model ≡ 1) × (q.layer < 61) × (row.layer ≡ q.layer)) ⊎
+        ((2 ≤ q.model) × (q.model ≤ 3) × (q.layer < 78) × (row.layer ≡ q.layer)) ⊎
+        ((4 ≤ q.model) × (q.model ≤ 5) × (q.layer < 78) ×
+         (row.layer ≡ q.layer - ((q.layer - 2) % 4))) →
+        0 < width → length picks.now ≡ min 2048 (q.position + 1) →
+        rank < length picks.now → get_elem? picks.now rank ≡ Some t → t ≤ q.position →
+        t / width < length table.now → get_elem? table.now (t / width) ≡ Some link →
+        link.lineage ≡ q.lineage → link.epoch ≡ q.epoch → link.slot < length pool.now →
+        get_elem? pool.now link.slot ≡ Some p → p.model ≡ q.model →
+        p.ordinal ≡ t / width → 0 < p.pins → 0 < p.edge → p.edge ≡ link.edge →
+        0 < p.generation → p.generation ≡ link.generation →
+        p.kv_layer ≡ q.layer → p.index_layer ≡ row.layer →
+        t % width < p.kv → p.kv ≤ width → t % width < p.index → p.index ≤ width →
+        result ≡ Some (link.slot, t % width)
+    }
+{
+    if !eligible(q, row, w) || width == 0 || rank >= picks.len() {
+        return None;
+    }
+    let count = if q.position < 2048 { q.position + 1 } else { 2048 };
+    let t = picks[rank];
+    if picks.len() != count || t > q.position || t / width >= table.len() {
+        return None;
+    }
+    let link = table[t / width];
+    if link.lineage != q.lineage || link.epoch != q.epoch || link.slot >= pool.len() {
+        return None;
+    }
+    let p = pool[link.slot];
+    if p.model != q.model || p.ordinal != t / width || p.pins == 0 ||
+        p.edge == 0 || p.edge != link.edge ||
+        p.generation == 0 || p.generation != link.generation {
+        return None;
+    }
+    let offset = t % width;
+    if p.kv_layer != q.layer || p.index_layer != row.layer ||
+        offset >= p.kv || p.kv > width || offset >= p.index || p.index > width {
+        return None;
+    }
+    Some((link.slot, offset))
+}

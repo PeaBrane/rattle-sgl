@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .compute_worker import COUNT, REPLY, ProtocolError, _read_exact
 from .driver import Mock
-from .pd_device import _Gpu, _lane, _mock_forward, _span, _using
+from .pd_device import _Gpu, _lane, _mock_forward, _qwen, _span, _using
 
 
 LANES = ("compute", "spill", "restore")
@@ -57,7 +57,7 @@ class _Copies:
             return
         import torch
 
-        self.planes = [plane for layer in pool.model.layers for plane in layer.cache]
+        self.planes = pool.page_planes
         kv = self.planes[0]
         self.host = torch.empty(
             (CPU_PAGES, len(self.planes), *kv.shape[1:]),
@@ -125,7 +125,7 @@ def _copy_lane(connection, reader, lane, copies, trace):
             connection.sendall(b"".join(REPLY.pack(r.rid, r.ticket, 0, 0) for r in rows))
 
 
-def serve(model: str, trace_file=None):
+def serve(model: str, trace_file=None, *, factory=_qwen):
     with ExitStack() as stack:
         trace = _Trace(trace_file) if trace_file is not None else None
         listeners = [stack.enter_context(socket.socket()) for _ in LANES]
@@ -154,7 +154,7 @@ def serve(model: str, trace_file=None):
                     pool = Mock(PAGES, WIDTH)
                     forward = partial(_mock_forward, pool)
                 else:
-                    pool = _Gpu(model, 0, *layout, trace is not None)
+                    pool = _Gpu(model, 0, *layout, trace is not None, factory)
                     forward = pool.forward
                 copies = _Copies(pool)
                 jobs.append((_lane, connection, reader, lane, layout, forward, trace))

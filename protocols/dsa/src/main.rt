@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod dsa;
+
+use dsa::{Link, Page, Stamp, Window, resolve};
+use std::fmt::Write as FmtWrite;
+use std::io::{stdin, BufRead};
+
+// Offline test driver for tests/dsa.py. Fixture page lifetimes and completed
+// writes are synthetic. Only dsa::resolve and its callees use Rattle contracts.
+fn replay(line: &str) {
+    let v: Vec<usize> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert!(v.len() >= 7 && v[0] >= 1 && v[0] <= 5 && v[1] > 0 && v[2] > 0);
+    let (start, end, layer, n) = (v[3], v[4], v[5], v[6]);
+    assert!(n <= 41 && 2048 < end && end <= 41 * 64 && start < end);
+    assert!(n == (end + 63) / 64 && v.len() == 7 + n + 2048);
+    let q = Stamp { model: v[0] as u8, lineage: v[1] as u64, epoch: v[2] as u64,
+                    ticket: v[2] as u64, position: end - 1, layer };
+    let mut row = q;
+    row.layer = 2;
+    let w = Window { start, issued: end, kv_end: end, index_end: end, cancelled: false };
+    let mut table = Vec::new();
+    let mut pool = vec![Page { model: q.model, ordinal: 0, edge: 0, generation: 0, pins: 0,
+                              kv_layer: q.layer, index_layer: row.layer, kv: 0, index: 0 }; 41];
+    for j in 0..n {
+        let slot = v[7 + j];
+        assert!(slot < 41 && pool[slot].pins == 0);
+        let extent = (end - 64 * j).min(64);
+        let edge = (j + 1) as u64;
+        let generation = (slot + 1) as u64;
+        table.push(Link { lineage: q.lineage, epoch: q.epoch, slot, edge, generation });
+        pool[slot] = Page { model: q.model, ordinal: j, edge, generation, pins: 1,
+                           kv_layer: layer, index_layer: 2, kv: extent, index: extent };
+    }
+    let mut picks = v[7 + n..].to_vec();
+    let mut seen = vec![false; end];
+    let mut mapped = String::new();
+    for rank in 0..2048 {
+        let (slot, offset) = resolve(q, row, w, &picks, rank, 64, &table, &pool).unwrap();
+        assert!(!seen[picks[rank]]);
+        seen[picks[rank]] = true;
+        if rank > 0 {
+            mapped.push(' ');
+        }
+        write!(&mut mapped, "{}", slot * 64 + offset).unwrap();
+    }
+
+    let mut stale = row;
+    stale.layer = if q.model >= 4 { 3 } else { 1 };
+    assert!(resolve(q, stale, w, &picks, 0, 64, &table, &pool).is_none());
+    stale = row;
+    stale.lineage = if q.lineage == 1 { 2 } else { 1 };
+    assert!(resolve(q, stale, w, &picks, 0, 64, &table, &pool).is_none());
+    stale = row;
+    stale.epoch = if q.epoch == 1 { 2 } else { 1 };
+    assert!(resolve(q, stale, w, &picks, 0, 64, &table, &pool).is_none());
+    stale = row;
+    stale.ticket = if q.ticket == 1 { 2 } else { 1 };
+    assert!(resolve(q, stale, w, &picks, 0, 64, &table, &pool).is_none());
+    stale = row;
+    stale.position -= 1;
+    assert!(resolve(q, stale, w, &picks, 0, 64, &table, &pool).is_none());
+
+    let mut blocked = w;
+    blocked.cancelled = true;
+    assert!(resolve(q, row, blocked, &picks, 0, 64, &table, &pool).is_none());
+    blocked = w;
+    blocked.index_end -= 1;
+    assert!(resolve(q, row, blocked, &picks, 0, 64, &table, &pool).is_none());
+    let slot = table[picks[0] / 64].slot;
+    let saved = pool[slot];
+    pool[slot].generation += 1;
+    assert!(resolve(q, row, w, &picks, 0, 64, &table, &pool).is_none());
+    pool[slot] = saved;
+    pool[slot].index = picks[0] % 64;
+    assert!(resolve(q, row, w, &picks, 0, 64, &table, &pool).is_none());
+    pool[slot] = saved;
+
+    // Keep the consumer's KV layer valid while crossing a producer boundary.
+    let mut next = q;
+    next.layer = if q.model >= 4 { 6 } else { 3 };
+    pool[slot].kv_layer = next.layer;
+    assert!(resolve(next, row, w, &picks, 0, 64, &table, &pool).is_none());
+    pool[slot] = saved;
+    // The final key is already resident, but the preceding query cannot see it.
+    // A key beyond the written extent alone would only test page bounds.
+    if start + 1 < end {
+        picks[0] = end - 1;
+        assert!(resolve(q, row, w, &picks, 0, 64, &table, &pool).is_some());
+        let mut earlier = q;
+        earlier.position -= 1;
+        let mut producer = row;
+        producer.position -= 1;
+        assert!(resolve(earlier, producer, w, &picks, 0, 64, &table, &pool).is_none());
+    }
+    picks[0] = end;
+    assert!(resolve(q, row, w, &picks, 0, 64, &table, &pool).is_none());
+    println!("{}", mapped);
+}
+
+fn main() {
+    for line in stdin().lock().lines() {
+        replay(&line.unwrap());
+    }
+}

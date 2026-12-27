@@ -8,7 +8,7 @@ prepare "$1" "$2"
 shift 2
 targets=()
 for name in "$@"; do
-    case $name in pd|hicache|spec|route|ranks) ;; *) die "unknown protocol: $name";; esac
+    case $name in pd|hicache|spec|route|ranks|delta|dsa) ;; *) die "unknown protocol: $name";; esac
     lane="$workspace/pilot/$name"
     mkdir "$lane"
     cmp "$repo/protocols/$name/BUILD.bazel" "$package/BUILD.bazel"
@@ -29,6 +29,24 @@ for name in "$@"; do
     [[ -x $binary && -s $binary && -s $binary.verdict ]] || die "missing verdict: $name"
     cmp "$binary" "$binary.verdict"
     timeout 15s "$binary" </dev/null > "$out/$name.stdout"
+    if [[ $name == dsa ]]; then
+        # Smoke the row protocol, including one sparse query and a partial page.
+        (
+            cd "$out"
+            awk 'BEGIN {
+                printf "4 9 13 0 2049 5 33"
+                for (j = 32; j >= 0; --j) printf " %d", j
+                for (k = 1; k <= 2048; ++k) {
+                    printf " %d", k
+                    loc = (32 - int(k / 64)) * 64 + k % 64
+                    printf "%d%s", loc, (k == 2048 ? "\n" : " ") > "dsa.expected"
+                }
+                printf "\n"
+            }' > dsa.stdin
+            timeout 15s "$binary" < dsa.stdin > dsa.replay
+            cmp dsa.expected dsa.replay
+        )
+    fi
 done
 for name in "$@"; do
     binary="$workspace/bazel-bin/pilot/$name/sgl"

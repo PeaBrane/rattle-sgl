@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+//! Private single-owner replay fixture. No KV slot may be recycled in this run.
+
+use crate::joint::{self, Checkpoint, Image, Location};
+use crate::page::Page;
+use std::collections::HashMap;
+use std::io::{stdin, stdout, BufRead, Write};
+
+struct Edge {
+    parent: usize,
+    tokens: Vec<u32>,
+    kv: Image,
+    capture: u64,
+}
+
+// A per-terminal logical slot. The completing scheduler ticket versions both bundles.
+fn component(slot: usize, capture: u64, generation: u64) -> Image {
+    Image { slot, page: Page { key: capture, generation, readers: 0, ticket: 0 } }
+}
+
+fn check(
+    edges: &HashMap<usize, Edge>, width: usize, slots: &[usize], prompt: &[u32],
+    conv: u64, state: u64,
+) -> u64 {
+    let mut parent = usize::MAX;
+    let mut kv = Vec::new();
+    let mut paired = Vec::new();
+    let mut capture = 0;
+    for (i, &slot) in slots.iter().enumerate() {
+        let Some(edge) = edges.get(&slot) else { return 0; };
+        let node = slot as u64 + 1;
+        let expected = Location { slot, generation: 1 };
+        kv.push(joint::edge(edge.parent, parent, &edge.tokens, prompt, i * width, width,
+                            node, expected, edge.kv));
+        parent = slot;
+        capture = edge.capture;
+        let bundle = Location { slot, generation: capture };
+        let saved = Checkpoint { lineage: node, capture, conv: bundle, state: bundle };
+        // The observed generations describe only the offered terminal checkpoint.
+        paired.push(i + 1 == slots.len() && joint::checkpoint(
+            node, saved, component(slot, capture, conv), component(slot, capture, state),
+        ));
+    }
+    let (_, depth) = joint::select(&kv, &paired);
+    if depth == slots.len() { capture } else { 0 }
+}
+
+pub fn run(width: usize) {
+    assert!(width > 0);
+    let mut edges: HashMap<usize, Edge> = HashMap::new();
+    let mut last = 0;
+    let mut out = stdout().lock();
+    for line in stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut args = line.split_whitespace();
+        let op = args.next().unwrap();
+        let conv = args.next().unwrap().parse::<u64>().unwrap();
+        let state = args.next().unwrap().parse::<u64>().unwrap();
+        let n = args.next().unwrap().parse::<usize>().unwrap();
+        let slots: Vec<usize> = args.by_ref().take(n).map(|x| x.parse().unwrap()).collect();
+        let tokens: Vec<u32> = args.map(|x| x.parse().unwrap()).collect();
+        assert!(n > 0 && slots.len() == n);
+        let result = if op == "seal" {
+            assert!(conv == state && conv > last && tokens.len() == n * width);
+            let mut parent = usize::MAX;
+            for (&slot, key) in slots.iter().zip(tokens.chunks(width)) {
+                if let Some(edge) = edges.get(&slot) {
+                    assert!(edge.parent == parent && edge.tokens.as_slice() == key);
+                } else {
+                    edges.insert(slot, Edge {
+                        parent, tokens: key.to_vec(), kv: crate::image(slot, slot as u64 + 1), capture: 0,
+                    });
+                }
+                parent = slot;
+            }
+            let terminal = edges.get_mut(&parent).unwrap();
+            assert_eq!(terminal.capture, 0);
+            terminal.capture = conv;
+            last = conv;
+            conv
+        } else {
+            assert_eq!(op, "check");
+            check(&edges, width, &slots, &tokens, conv, state)
+        };
+        writeln!(out, "{}", result).unwrap();
+        out.flush().unwrap();
+    }
+}

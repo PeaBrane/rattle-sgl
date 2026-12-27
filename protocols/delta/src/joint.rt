@@ -1,0 +1,159 @@
+#![dialect(Rattle)]
+
+//! One observation per full page on an exact, parent-first radix walk.
+//! Page keys name immutable images. An incoming HiCache slot has key zero.
+
+use crate::page::Page;
+ghost { from native.List use get_elem? };
+
+#[derive(Copy, Clone)]
+pub struct Location {
+    pub slot: usize,
+    pub generation: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Image {
+    pub slot: usize,
+    pub page: Page,
+}
+
+#[derive(Copy, Clone)]
+pub struct Checkpoint {
+    pub lineage: u64,
+    pub capture: u64,
+    pub conv: Location,
+    pub state: Location,
+}
+
+/// Used for the full-attention edge and separately for each state bundle.
+/// Immutable sources remain readable while an outgoing copy holds a ticket.
+#[total]
+pub fn resident(key: u64, expected: Location, actual: Image) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < key) × (actual.page.key ≡ key) ×
+            (expected.slot ≡ actual.slot) × (0 < expected.generation) ×
+            (expected.generation ≡ actual.page.generation))
+    }
+{
+    key != 0 && actual.page.key == key && expected.slot == actual.slot &&
+        expected.generation != 0 && expected.generation == actual.page.generation
+}
+
+/// The exact edge match also leaves one unconsumed token for logits.
+#[total]
+pub fn edge(
+    parent: usize, wanted: usize, key: &[u32], prompt: &[u32], offset: usize,
+    width: usize, node: u64, location: Location, kv: Image,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((parent ≡ wanted) × (0 < width) × (length key.now ≡ width) ×
+            (offset + width < length prompt.now) × (key.now ≡ take width (drop offset prompt.now)) ×
+            (0 < node) × (kv.page.key ≡ node) × (location.slot ≡ kv.slot) ×
+            (0 < location.generation) × (location.generation ≡ kv.page.generation))
+    }
+{
+    crate::prefix::matches(parent, wanted, key, prompt, offset, width) &&
+        resident(node, location, kv)
+}
+
+/// Both bundles must come from the same immutable capture at this exact node.
+/// The two component pools have independent physical allocation generations.
+#[total]
+pub fn checkpoint(node: u64, saved: Checkpoint, conv: Image, state: Image) -> bool
+    ensures paired {
+        (result ≡ true) ↔ ((0 < node) × (saved.lineage ≡ node) ×
+            (0 < saved.capture) × (conv.page.key ≡ saved.capture) ×
+            (state.page.key ≡ saved.capture) ×
+            (saved.conv.slot ≡ conv.slot) × (saved.state.slot ≡ state.slot) ×
+            (0 < saved.conv.generation) × (0 < saved.state.generation) ×
+            (saved.conv.generation ≡ conv.page.generation) ×
+            (saved.state.generation ≡ state.page.generation))
+    }
+{
+    node != 0 && saved.lineage == node &&
+        resident(saved.capture, saved.conv, conv) &&
+        resident(saved.capture, saved.state, state)
+}
+
+/// Return (contiguous KV depth, deepest usable checkpoint), in pages.
+/// A KV hole stops the walk. A checkpoint hole only rules out its own depth.
+#[total]
+pub fn select(kv: &[bool], paired: &[bool]) -> (usize, usize)
+    ensures bounds { (result.1 ≤ result.0) × (result.0 ≤ length kv.now) }
+    ensures contiguous {
+        (j : ℕ) → j < result.0 → get_elem? kv.now j ≡ Some true
+    }
+    ensures first_gap {
+        result.0 < length kv.now → get_elem? kv.now result.0 ≡ Some false
+    }
+    ensures hit {
+        0 < result.1 → (result.1 ≤ length paired.now) ×
+            (get_elem? paired.now (result.1 - 1) ≡ Some true)
+    }
+    ensures longest {
+        (j : ℕ) → j < result.0 → j < length paired.now →
+            get_elem? paired.now j ≡ Some true → j < result.1
+    }
+    ensures retention {
+        (j gap : ℕ) → j < result.0 → j < length paired.now →
+            get_elem? paired.now j ≡ Some true → result.0 - (j + 1) ≤ gap →
+            result.0 - result.1 ≤ gap
+    }
+{
+    let mut i = 0;
+    let mut best = 0;
+    while i < kv.len() {
+        if !kv[i] {
+            return (i, best);
+        }
+        if i < paired.len() && paired[i] {
+            best = i + 1;
+        }
+        i += 1;
+    }
+    (i, best)
+}
+
+/// The issued descriptor freezes the token budget and remaining replay debt.
+/// Each success consumes a prefix of the debt in a private working copy.
+#[derive(Copy, Clone)]
+pub struct Replay {
+    pub ticket: u64,
+    pub debt: usize,
+    pub budget: usize,
+}
+
+/// Called only after quiescence. Return whether to consume this ticket.
+/// Discard cancelled or failed private copies even when debt is unchanged.
+#[total]
+pub fn settle(r: &mut Replay, received: u64, cancelled: bool, success: bool) -> bool
+    ensures fence { (result ≡ true) ↔ ((0 < r.old.ticket) × (r.old.ticket ≡ received)) }
+    ensures stale { result ≡ false → r.new ≡ r.old }
+    ensures drain { result ≡ true → (r.new.ticket ≡ 0) × (r.new.budget ≡ r.old.budget) }
+    ensures discard {
+        (cancelled ≡ true) ⊎ (success ≡ false) → r.new.debt ≡ r.old.debt
+    }
+    ensures advance {
+        result ≡ true → cancelled ≡ false → success ≡ true →
+            r.new.debt ≡ r.old.debt - min r.old.debt r.old.budget
+    }
+    ensures progress {
+        result ≡ true → cancelled ≡ false → success ≡ true →
+            0 < r.old.debt → 0 < r.old.budget → r.new.debt < r.old.debt
+    }
+{
+    // Replay never reaches the final prompt token and cannot emit output.
+    let (code, _, _, _) = crate::stream_gate::settle(
+        r.ticket, received, cancelled || !success, 0, false, false, false,
+    );
+    if code == 5 {
+        return false;
+    }
+    if code == 0 {
+        let n = crate::lifecycle::chunk(r.debt, r.budget);
+        r.debt -= n;
+    }
+    r.ticket = 0;
+    true
+}

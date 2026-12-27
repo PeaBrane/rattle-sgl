@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod guard;
+mod joint;
+mod lifecycle;
+mod page;
+mod prefix;
+mod stream_gate;
+
+use joint::{Checkpoint, Image, Location, Replay};
+
+fn image(slot: usize, key: u64) -> Image {
+    let mut p = page::vacant();
+    assert!(page::seed(&mut p, key));
+    Image { slot, page: p }
+}
+
+fn location(image: Image) -> Location {
+    Location { slot: image.slot, generation: image.page.generation }
+}
+
+// Independent oracle tries each depth from deepest to root.
+fn oracle(kv: &[bool], paired: &[bool]) -> (usize, usize) {
+    let mut depth = kv.len();
+    while depth > 0 && !kv[..depth].iter().all(|&ok| ok) {
+        depth -= 1;
+    }
+    let mut n = depth;
+    while n > 0 {
+        if n <= paired.len() && paired[n - 1] {
+            return (depth, n);
+        }
+        n -= 1;
+    }
+    (depth, 0)
+}
+
+fn exhaustive() {
+    for n in 0..6usize {
+        for m in 0..6usize {
+            for bits in 0..(1usize << (n + m)) {
+                let kv: Vec<bool> = (0..n).map(|i| bits & (1usize << i) != 0).collect();
+                let paired: Vec<bool> = (n..n + m).map(|i| bits & (1usize << i) != 0).collect();
+                assert_eq!(joint::select(&kv, &paired), oracle(&kv, &paired));
+            }
+        }
+    }
+}
+
+fn forks_and_copies() {
+    let prompt = [1u32, 2, 3, 4, 5, 6, 7];
+    let keys = [[1u32, 2], [3, 4], [5, 6]];
+    let mut kv = [true; 3];
+    for i in 0..3 {
+        let p = image(i, 101 + i as u64);
+        kv[i] = joint::edge(i, i, &keys[i], &prompt, i * 2, 2, 101 + i as u64, location(p), p);
+    }
+    // A matching suffix on a sibling cannot cross the fork.
+    let last = image(2, 103);
+    assert!(!joint::edge(9, 2, &keys[2], &prompt, 4, 2, 103, location(last), last));
+    assert!(!joint::edge(2, 2, &keys[2], &prompt[..6], 4, 2, 103, location(last), last));
+    assert!(!joint::edge(2, 2, &keys[2], &prompt, 4, 2, 103, location(last), image(2, 104)));
+
+    let conv = image(7, 401);
+    let mut state = image(3, 401);
+    let mut saved = Checkpoint {
+        lineage: 103, capture: 401, conv: location(conv), state: location(state),
+    };
+    assert!(joint::checkpoint(103, saved, conv, state));
+    assert!(!joint::checkpoint(104, saved, conv, state));
+    assert!(!joint::checkpoint(103, saved, conv, image(3, 402)));
+    assert!(!joint::checkpoint(103, saved, image(8, 401), state));
+
+    // Reusing an evicted slot for the same logical capture changes generation.
+    assert!(page::evict(&mut state.page, 401));
+    assert!(page::seed(&mut state.page, 401));
+    assert!(!joint::checkpoint(103, saved, conv, state));
+    saved.state = location(state);
+    assert!(joint::checkpoint(103, saved, conv, state));
+
+    let mut conv_src = conv;
+    let mut state_src = state;
+    let mut x = Image { slot: 11, page: page::vacant() };
+    let mut y = Image { slot: 12, page: page::vacant() };
+    let mut serial = 0;
+    let a = page::issue(&mut conv_src.page, &mut x.page, 401, &mut serial);
+    let b = page::issue(&mut state_src.page, &mut y.page, 401, &mut serial);
+    assert!(a > 0 && b > a);
+    assert!(joint::checkpoint(103, saved, conv_src, state_src));
+    saved.conv = location(x);
+    saved.state = location(y);
+    assert!(page::finish(&mut state_src.page, &mut y.page, 401, b, 2, 1, true));
+    let mut paired = [true, false, joint::checkpoint(103, saved, x, y)];
+    assert_eq!(joint::select(&kv, &paired), (3, 1));
+    assert!(page::finish(&mut conv_src.page, &mut x.page, 401, a, 1, 1, false));
+    assert!(!joint::checkpoint(103, saved, x, y));
+    let retry = page::issue(&mut conv_src.page, &mut x.page, 401, &mut serial);
+    assert!(retry > b);
+    assert!(!page::finish(&mut conv_src.page, &mut x.page, 401, a, 1, 1, true));
+    assert!(page::finish(&mut conv_src.page, &mut x.page, 401, retry, 1, 2, true));
+    assert!(!joint::checkpoint(103, saved, x, y));
+    saved.conv = location(x);
+    paired[2] = joint::checkpoint(103, saved, x, y);
+    assert_eq!(joint::select(&kv, &paired), (3, 3));
+    kv[1] = false;
+    assert_eq!(joint::select(&kv, &paired), (1, 1));
+    kv[0] = false;
+    assert_eq!(joint::select(&kv, &paired), (0, 0));
+}
+
+fn chunks() {
+    let mut r = Replay { ticket: 20, debt: 7, budget: 3 };
+    assert!(!joint::settle(&mut r, 19, false, true));
+    assert_eq!((r.ticket, r.debt), (20, 7));
+    assert!(joint::settle(&mut r, 20, false, true));
+    assert_eq!((r.ticket, r.debt), (0, 4));
+    assert!(!joint::settle(&mut r, 20, false, true));
+    r.ticket = 21;
+    let mut stopped = r;
+    let mut failed = r;
+    assert!(joint::settle(&mut stopped, 21, true, true));
+    assert!(joint::settle(&mut failed, 21, false, false));
+    assert_eq!((stopped.ticket, stopped.debt), (0, 4));
+    assert_eq!((failed.ticket, failed.debt), (0, 4));
+    assert!(joint::settle(&mut r, 21, false, true));
+    assert_eq!(r.debt, 1);
+    r.ticket = 22;
+    assert!(joint::settle(&mut r, 22, false, true));
+    assert_eq!((r.ticket, r.debt), (0, 0));
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        assert_eq!(flag, "--guard");
+        let width = args.next().unwrap().parse().unwrap();
+        assert!(args.next().is_none());
+        return guard::run(width);
+    }
+    exhaustive();
+    forks_and_copies();
+    chunks();
+    println!("joint prefix replay passed");
+}

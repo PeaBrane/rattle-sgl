@@ -66,28 +66,44 @@ def _span(marks, pool, stream, stage):
     marks.append((pool, stage, start, end))
 
 
-class _Gpu:
-    def __init__(self, model, device, pages, width, limit, tracing):
-        import torch
+def _qwen(model, pages, width, limit):
+    from .qwen import Qwen
 
-        from .qwen import Qwen
+    worker = Qwen(model, pages, width)
+    # Finish every possible graph capture before starting concurrent work.
+    if pages * width >= 2:
+        worker.forward([Row(1, 1, 0, [0] if width >= 2 else [0, 1], [100, 101])])
+    for size in range(1, min(pages, limit) + 1):
+        batch = [Row(i + 1, i + 1, 0, [i], [100]) for i in range(size)]
+        worker.forward(batch)
+        worker.forward(batch)
+        if worker.decode[size].graph is None:
+            raise RuntimeError("decode capture did not complete")
+    return worker, tuple(plane for layer in worker.layers for plane in layer.cache)
+
+
+class _Gpu:
+    def __init__(self, model, device, pages, width, limit, tracing, factory=_qwen):
+        import torch
 
         self.device = device
         self.width = width
         with torch.cuda.device(device), torch.inference_mode():
-            self.model = Qwen(model, pages, width)
+            self.model, self.page_planes = factory(model, pages, width, limit)
             self.stream = self.model.stream
-            self.planes = [p.flatten(0, 1) for layer in self.model.layers for p in layer.cache]
-            # Qwen captures on the second single-token call of each size.
-            # Finish every possible capture before starting any concurrent work.
-            if pages * width >= 2:
-                self.model.forward([Row(1, 1, 0, [0] if width >= 2 else [0, 1], [100, 101])])
-            for size in range(1, min(pages, limit) + 1):
-                batch = [Row(i + 1, i + 1, 0, [i], [100]) for i in range(size)]
-                self.model.forward(batch)
-                self.model.forward(batch)
-                if self.model.decode[size].graph is None:
-                    raise RuntimeError("decode capture did not complete")
+            if self.stream.device != torch.device("cuda", device):
+                raise ValueError("wrong GPU stream")
+            if not isinstance(self.page_planes, tuple) or not self.page_planes:
+                raise ValueError("expected a tuple of GPU page planes")
+            first = self.page_planes[0]
+            for plane in self.page_planes:
+                if (plane.device != self.stream.device or plane.shape[:2] != (pages, width)
+                        or plane.shape != first.shape or plane.dtype != first.dtype
+                        or plane.ndim < 3 or not plane.is_contiguous()):
+                    raise ValueError("incompatible GPU page plane")
+            # The transfer view must alias the actual cache. MLA exposes one
+            # packed plane per layer, never an iterable over its physical pages.
+            self.planes = tuple(p.view(pages * width, *p.shape[2:]) for p in self.page_planes)
             if tracing:
                 self.origin = torch.cuda.Event(enable_timing=True)
                 self.origin.record(self.stream)
@@ -115,6 +131,9 @@ class _Transfer:
     def __init__(self, source: _Gpu, target: _Gpu):
         import torch
 
+        src, dst = source.page_planes, target.page_planes
+        if len(src) != len(dst) or src[0].shape != dst[0].shape or src[0].dtype != dst[0].dtype:
+            raise ValueError("mismatched PD page layouts")
         self.source = source
         self.target = target
         self.send = torch.cuda.Stream(device=source.device)
@@ -222,7 +241,7 @@ def _connect(stack, listener, index):
     return connection, reader, (pages, width, limit)
 
 
-def serve(model: str, trace: _Trace | None = None):
+def serve(model: str, trace: _Trace | None = None, *, factory=_qwen):
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.socket()) for _ in LANES]
         for listener in listeners:
@@ -244,7 +263,7 @@ def serve(model: str, trace: _Trace | None = None):
                     pool = Mock(*layout[:2])
                     execute = partial(_mock_forward, pool)
                 else:
-                    pool = _Gpu(model, index, *layout, trace is not None)
+                    pool = _Gpu(model, index, *layout, trace is not None, factory)
                     execute = pool.forward
                 pools.append(pool)
             else:

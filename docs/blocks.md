@@ -18,7 +18,14 @@ modal run tools/validate.py --mode gqa --binary "$BINARY" --out results/gqa
 modal run tools/validate.py --mode fp8 --binary "$BINARY" --out results/fp8
 modal run tools/validate.py --mode moe --binary "$BINARY" --controller "$RANKS" --out results/moe
 modal run tools/validate.py --mode ep --binary "$BINARY" --controller "$RANKS" --out results/ep
+modal run tools/validate.py --mode mla-tier --binary "$BINARY" --out results/mla-tier
+modal run tools/validate.py --mode mla-split --binary "$BINARY" --out results/mla-split
+modal run tools/validate.py --mode delta --binary "$BINARY" --controller "$DELTA" --out results/delta
+modal run tools/validate.py --mode dsa --binary "$BINARY" --controller "$DSA" --out results/dsa
 ```
+
+Build the `delta` and `dsa` executables with the [protocol build](build.md).
+The split MLA test also uses two L4s.
 
 ## Projected MLA
 
@@ -44,6 +51,77 @@ tokens including a decode-filled page and two forks. Worst output relative
 L2 was 0.00483, 0.00459 and 0.00399 respectively, rounded up. The limit
 was 0.025. The original MLA and projected MLA commands passed individually.
 The combined job failed in a separate GQA trace.
+
+### Moving packed MLA pages
+
+The [copy test](../tests/mla_copy.py) uses the V3 profile and packs one
+layer's 512 latent and 64 rotary coordinates into a single BF16 plane.
+One 16-token page occupies 18,432 bytes. Both halves share the operation
+ticket, stream completion and page lifetime. The adapter checks tensor
+shape, device, contiguity and dtype. It trusts both pools to use the same
+projection weights, rotary convention and logical model.
+
+On L4, `copyTier3` spilled 22 pages and restored 19 after clearing GPU
+residency. On two L4s, `copySplit3` transferred a page completed on the
+decode GPU back to prefill. Each run exercised a cold prompt, a physical
+overwrite, an append and a warm prompt. Both recovered 160 tokens on the
+append and 144 on the warm prompt, checked each reused component exactly
+and compared outputs with dense cold recomputation. All four streams
+produced eight proxy IDs and drained their pins. Requests were sequential.
+The kernel launch sample is from warmup only.
+
+## Gated DeltaNet and full attention
+
+The [Qwen3.5-0.8B text configuration](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/config.json)
+supplies the dimensions for [five seeded layers](../serving/delta.py).
+Three gated delta layers lead into full attention and another delta layer.
+The test keeps 16 linear heads of width 128, a 6,144-channel convolution,
+FP32 recurrent matrices, gated 8Q/2KV attention of width 256 with 64 rotary
+channels, hidden width 1,024 and a 248,320-entry tied projection.
+
+On one L4, `deltaKernel4` executed ten forwards including 128+30 chunking,
+decode, append at 160 and two forks at 128. The [test](../tests/delta.py)
+checked the chunked and recurrent SGLang kernels, convolution, gating
+and paged FA2 launches. All 13 greedy choices matched the cold reference.
+Maximum row relative L2 was 0.00636 for logits and 0.00997 for recurrent
+state, rounded up. The synthetic tied weights favor copying the last ID.
+
+The [checked selector](../protocols/delta/src/joint.rt) returns the deepest
+paired checkpoint within the contiguous KV walk supplied by its caller.
+The [test adapter](../tests/delta_guard.py) offered one candidate at a time.
+It rejected the convolution from ticket 4 paired with state from ticket 1,
+then accepted the matching pair. The scheduler recorded 416 reused tokens.
+The adapter retains immutable captures without eviction. It trusts tensor
+identity and synchronization and handles partial pages within the same
+request. This leaves multi-rank recovery, evictions, and general serving of
+the full checkpoint untested.
+
+## Sparse attention index selection
+
+The [indexer](../serving/dsa.py) exercises the
+[DeepSeek-V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/config.json),
+[GLM-5](https://huggingface.co/zai-org/GLM-5/blob/c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2/config.json)
+and [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2/blob/cf457fa734ab149ffef225f80893eb38c6ff5cdc/config.json)
+widths. The [test](../tests/dsa.py) runs one layer-2 producer per profile
+on a noncontiguous cache with 64-token pages. Each run has 2,177 prefill
+queries, one cached decode and a 129-query fork at 2,176 tokens.
+
+On one L4, `dsaKernel4` compared all 6,921 rows against a full CPU sort
+of the computed scores. Every selected value matched, with unique causal
+indices. The largest absolute difference against FP64 scoring of the same
+rounded inputs was below 0.00000102. There were no cutoff inversions or ties
+in the sparse rows. For the final query of each plan, the [Rattle guard](../protocols/dsa/src/dsa.rt)
+resolved 2,048 choices, covering 18,432 slot checks. GLM-5.2 allowed
+layers 3–5 to reuse the layer-2 selection and rejected layer 6. The other
+two profiles rejected layer 3.
+
+This is a PyTorch CUDA reference for index selection. The DeepSeek case
+stores E4M3 codes with separate scales and computes scores in FP32 after
+dequantization. The trace covers those reference launches. Production sparse
+kernels, value aggregation, packed FP8 storage, other layers and distributed
+execution are outside the test. The driver supplies synthetic page lifetimes.
+The proof checks eligibility and slot resolution on supplied metadata.
+It does not prove numerical top-k or atomicity with a subsequent GPU read.
 
 ## Grouped-query attention
 

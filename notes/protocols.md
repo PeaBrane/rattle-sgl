@@ -1,10 +1,14 @@
 # Online serving evidence
 
-The checked programs run in the request path. Each protocol directory
-contains the executable Rattle transitions, AnTT obligations and a
-separate test driver. The surrounding Python process owns I/O, GPU work
-and the decision to send a completion. The contracts assume the caller
-reports truthful outcomes for the original request and allocation.
+The first five standalone controllers below use Python drivers for I/O,
+GPU work and completion reporting. The [native token host](../docs/reactor.md)
+now integrates [split serving](../docs/disagg.md), [HiCache](../docs/hicache.md),
+[speculation](../docs/spec-native.md) and [rank coordination](../docs/tp_native.md)
+as separate modes. Each native frontend can run its own [local Rattle
+index](../docs/local-index.md). See the linked checks for each implementation.
+All contracts assume truthful reports about the original request and allocation.
+The [hybrid and sparse guards](../docs/blocks.md) are separate architecture
+fixtures.
 
 ## What the checks establish
 
