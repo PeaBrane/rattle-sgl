@@ -1,7 +1,7 @@
 """Local device adapter. The host owns logical pages and completion tickets."""
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 import socket
 import struct
@@ -15,6 +15,7 @@ from .driver import Mock, Row
 MAGIC = 0x53474C32
 MAX_BATCH = 8
 MAX_CACHE_SLOTS = 1 << 18
+QWEN_EOS = frozenset({151643, 151645})
 CONFIG = struct.Struct("<IIII")
 COUNT = struct.Struct("<I")
 ROW = struct.Struct("<QQIII")
@@ -77,6 +78,25 @@ def _read_batch(stream: BinaryIO, count: int, num_pages: int, page_size: int) ->
     return rows
 
 
+def _read_batches(
+    stream: BinaryIO, num_pages: int, page_size: int, batch_limit: int,
+) -> Iterator[list[Row]]:
+    while header := stream.read(COUNT.size):
+        if len(header) != COUNT.size:
+            raise ProtocolError("truncated device batch count")
+        count, = COUNT.unpack(header)
+        if not 0 < count <= batch_limit:
+            raise ProtocolError("invalid device batch count")
+        yield _read_batch(stream, count, num_pages, page_size)
+
+
+def _pack_replies(rows: list[Row], tokens: list[int], eos: frozenset[int]) -> bytes:
+    return b"".join(
+        REPLY.pack(row.rid, row.ticket, token, int(token in eos))
+        for row, token in zip(rows, tokens, strict=True)
+    )
+
+
 def _load_model(
     model: str, num_pages: int, page_size: int,
 ) -> tuple[Callable[[list[Row]], list[int]], Callable[[], None], frozenset[int]]:
@@ -84,7 +104,7 @@ def _load_model(
         return Mock(num_pages, page_size).forward, lambda: None, frozenset()
 
     qwen, sync = load_qwen(model, num_pages, page_size)
-    return qwen.forward, sync, frozenset({151643, 151645})
+    return qwen.forward, sync, QWEN_EOS
 
 
 def load_qwen(model: str, num_pages: int, page_size: int):
@@ -113,23 +133,13 @@ def serve_connection(connection: socket.socket, model: str) -> None:
         forward, synchronize, eos = _load_model(model, num_pages, page_size)
         print(f"Device ready in {monotonic() - start:.2f}s", flush=True, file=sys.stderr)
         connection.sendall(b"RDY2")
-        while header := stream.read(COUNT.size):
-            if len(header) != COUNT.size:
-                raise ProtocolError("truncated device batch count")
-            count, = COUNT.unpack(header)
-            if not 0 < count <= batch_limit:
-                raise ProtocolError("invalid device batch count")
-            rows = _read_batch(stream, count, num_pages, page_size)
+        for rows in _read_batches(stream, num_pages, page_size, batch_limit):
             try:
                 tokens = forward(rows)
             finally:
                 # A reply authorizes retirement, so every device user must be quiescent.
                 synchronize()
-            replies = b"".join(
-                REPLY.pack(row.rid, row.ticket, token, int(token in eos))
-                for row, token in zip(rows, tokens, strict=True)
-            )
-            connection.sendall(replies)
+            connection.sendall(_pack_replies(rows, tokens, eos))
 
 
 def main() -> None:

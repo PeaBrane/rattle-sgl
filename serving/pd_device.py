@@ -16,14 +16,14 @@ from time import monotonic_ns
 from uuid import uuid4
 
 from .compute_worker import (
-    CONFIG, COUNT, MAX_BATCH, MAX_CACHE_SLOTS, REPLY, ProtocolError, _read_batch, _read_exact,
+    CONFIG, MAX_BATCH, MAX_CACHE_SLOTS, ProtocolError, QWEN_EOS as EOS,
+    _pack_replies, _read_batches, _read_exact,
 )
 from .driver import Mock, Row
 
 
 LANES = ("prefill", "decode", "pd", "dp")
 MAGIC = 0x50443101
-EOS = frozenset({151643, 151645})
 
 
 def _slots(rows: list[Row], width: int):
@@ -202,15 +202,8 @@ class _Trace:
 
 
 def _lane(connection, reader, lane, layout, execute, trace):
-    pages, width, limit = layout
     with connection, reader:
-        while header := reader.read(COUNT.size):
-            if len(header) != COUNT.size:
-                raise ProtocolError("truncated device batch count")
-            count, = COUNT.unpack(header)
-            if not 0 < count <= limit:
-                raise ProtocolError("invalid device batch count")
-            rows = _read_batch(reader, count, pages, width)
+        for rows in _read_batches(reader, *layout):
             if trace is None:
                 tokens = execute(rows, None)
             else:
@@ -218,43 +211,45 @@ def _lane(connection, reader, lane, layout, execute, trace):
                 started = monotonic_ns()
                 tokens = execute(rows, marks)
                 trace.record(lane, rows, started, marks)
-            connection.sendall(b"".join(
-                REPLY.pack(row.rid, row.ticket, token, int(token in EOS))
-                for row, token in zip(rows, tokens, strict=True)
-            ))
+            connection.sendall(_pack_replies(rows, tokens, EOS))
 
 
-def _connect(stack, listener, index):
+def _listen_lanes(stack, count):
+    listeners = [stack.enter_context(socket.socket()) for _ in range(count)]
+    for listener in listeners:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+    print("DEVICE", *(s.getsockname()[1] for s in listeners), flush=True)
+    return listeners
+
+
+def _accept_lane(stack, listener, index):
     if index:
         listener.settimeout(30)
     connection = stack.enter_context(listener.accept()[0])
     listener.close()
     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     connection.settimeout(30)
-    reader = stack.enter_context(connection.makefile("rb"))
-    magic, pages, width, limit = CONFIG.unpack(_read_exact(reader, CONFIG.size))
-    if magic != MAGIC + index:
-        raise ProtocolError("invalid device lane magic")
-    if not 0 < pages * width <= MAX_CACHE_SLOTS or not 0 < limit <= MAX_BATCH:
-        raise ProtocolError("invalid device layout")
-    connection.settimeout(None)
-    return connection, reader, (pages, width, limit)
+    return connection, stack.enter_context(connection.makefile("rb"))
 
 
 def serve(model: str, trace: _Trace | None = None, *, factory=_qwen):
     with ExitStack() as stack:
-        listeners = [stack.enter_context(socket.socket()) for _ in LANES]
-        for listener in listeners:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-        print("DEVICE", *(s.getsockname()[1] for s in listeners), flush=True)
+        listeners = _listen_lanes(stack, len(LANES))
 
         pools = []
         ready = b"RDY3" + uuid4().bytes
         jobs = []
         layout = None
-        for index, lane in enumerate(LANES):
-            connection, reader, config = _connect(stack, listeners[index], index)
+        for index, (lane, listener) in enumerate(zip(LANES, listeners, strict=True)):
+            connection, reader = _accept_lane(stack, listener, index)
+            magic, pages, width, limit = CONFIG.unpack(_read_exact(reader, CONFIG.size))
+            if magic != MAGIC + index:
+                raise ProtocolError("invalid device lane magic")
+            if not 0 < pages * width <= MAX_CACHE_SLOTS or not 0 < limit <= MAX_BATCH:
+                raise ProtocolError("invalid device layout")
+            connection.settimeout(None)
+            config = pages, width, limit
             if layout is not None and layout != config:
                 raise ProtocolError("mismatched device layout")
             layout = config

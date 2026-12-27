@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .compute_worker import COUNT, REPLY, ProtocolError, _read_exact
 from .driver import Mock
-from .pd_device import _Gpu, _lane, _mock_forward, _qwen, _span, _using
+from .pd_device import _Gpu, _accept_lane, _lane, _listen_lanes, _mock_forward, _qwen, _span, _using
 
 
 LANES = ("compute", "spill", "restore")
@@ -128,22 +128,12 @@ def _copy_lane(connection, reader, lane, copies, trace):
 def serve(model: str, trace_file=None, *, factory=_qwen):
     with ExitStack() as stack:
         trace = _Trace(trace_file) if trace_file is not None else None
-        listeners = [stack.enter_context(socket.socket()) for _ in LANES]
-        for listener in listeners:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-        print("DEVICE", *(s.getsockname()[1] for s in listeners), flush=True)
+        listeners = _listen_lanes(stack, len(LANES))
 
         jobs = []
         ready = b"RDY3" + uuid4().bytes
         for i, (lane, listener) in enumerate(zip(LANES, listeners, strict=True)):
-            if i:
-                listener.settimeout(30)
-            connection = stack.enter_context(listener.accept()[0])
-            listener.close()
-            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            connection.settimeout(30)
-            reader = stack.enter_context(connection.makefile("rb"))
+            connection, reader = _accept_lane(stack, listener, i)
             config = CONFIG.unpack(_read_exact(reader, CONFIG.size))
             if config != (MAGIC + i, PAGES, WIDTH, LIMIT, CPU_PAGES):
                 raise ProtocolError("invalid HiCache lane or layout")

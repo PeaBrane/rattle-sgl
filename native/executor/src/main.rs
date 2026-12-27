@@ -4,7 +4,7 @@ mod gpu;
 #[cfg(any(feature = "gpu", test))]
 mod pack;
 
-use sgl_device::{Backend, Mock, Mode};
+use sgl_device::{Mock, Mode};
 use std::process::ExitCode;
 
 const USAGE: &str =
@@ -33,20 +33,18 @@ fn run() -> Result<(), String> {
         }
     }
     let model = model.ok_or(USAGE)?;
-    if model != "mock" {
-        #[cfg(not(feature = "gpu"))]
-        return Err("build with --features gpu to load a model".into());
-        #[cfg(all(feature = "gpu", not(feature = "nixl")))]
+    if model == "mock" {
+        return sgl_device::serve(mode, port, |layout| Ok(Box::new(Mock::new(layout))));
+    }
+    #[cfg(not(feature = "gpu"))]
+    return Err("build with --features gpu to load a model".into());
+    #[cfg(feature = "gpu")]
+    {
+        #[cfg(not(feature = "nixl"))]
         if mode == Mode::Pd {
             return Err("PD requires --features nixl".into());
         }
-    }
-    sgl_device::serve(mode, port, |layout| -> Result<Box<dyn Backend>, String> {
-        if model == "mock" {
-            return Ok(Box::new(Mock::new(layout)));
-        }
-        #[cfg(feature = "gpu")]
-        {
+        sgl_device::serve(mode, port, |layout| {
             // A panic can interrupt the plugin between submission and its
             // fence. No unwinding may release live buffers on another lane.
             let report = std::panic::take_hook();
@@ -55,10 +53,8 @@ fn run() -> Result<(), String> {
                 std::process::abort();
             }));
             gpu::start(&model, mode, layout)
-        }
-        #[cfg(not(feature = "gpu"))]
-        unreachable!()
-    })
+        })
+    }
 }
 
 fn main() -> ExitCode {
