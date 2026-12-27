@@ -6,6 +6,12 @@ unset CDPATH
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
+cleanup_build() {
+    # Bazel seals output directories. Leave symlink targets and hard-linked files alone.
+    find "${scratch:?}" -type d ! -perm -0200 -exec chmod u+w {} +
+    rm -rf -- "$scratch"
+}
+
 prepare() {
     [[ $# == 2 && $1 != -* && $2 != -* ]] || die "usage: $0 RATTLE_CHECKOUT NEW_OUTPUT_DIRECTORY"
     local upstream revision root bazel_path
@@ -18,7 +24,7 @@ prepare() {
     mkdir -- "$2"
     out=$(realpath -- "$2")
     scratch=$(mktemp -d)
-    trap 'rm -rf -- "$scratch"' EXIT
+    trap cleanup_build EXIT
     scratch=$(realpath -- "$scratch")
     workspace=$scratch/upstream/rattle
     package=$workspace/pilot/serving
