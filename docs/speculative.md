@@ -4,8 +4,31 @@
 one GPU. It reuses the [Qwen executor](../serving/qwen.py), the existing
 [page scheduler](../src/main.rt) and a separate
 [Rattle transaction controller](../protocols/spec/src/transaction.rt).
-The [HTTP backend](../serving/spec_backend.py) is opt-in. The public demo
-is unchanged.
+The scheduler now [checks the acceptance count and settles the whole
+round](../src/spec_batch.rt) with one destination grant and one cleanup
+acknowledgement. The [HTTP backend](../serving/spec_backend.py) is opt-in.
+The public demo is unchanged.
+
+## Replay without a GPU
+
+Use the [checked scheduler and verifier](build.md) built together from this
+revision. An older scheduler lacks the speculative commands. With the two
+executables named `./sgl` and `./spec`, run the [scheduler
+replay](../tests/spec_batch.py) and standalone verifier replay.
+
+```bash
+.venv/bin/python -B -m tests.spec_batch ./sgl ./spec
+.venv/bin/python -B -m protocols.spec.replay ./spec
+```
+
+The first replay covers all 682 pairs of binary drafts of length zero
+through four and target vectors one token longer. It permutes a stop,
+receipt, duplicate, busy and stale notification in 120 orders. It checks
+prefix visibility and reservations, rejects an ordinary completion during
+a speculative round, rejects malformed prefix witnesses and partial
+cleanups, and exercises a full 256-token acceptance with 128 new pages.
+These tests supply simulated completion receipts. Physical KV correctness
+requires the GPU check below.
 
 ## Run the GPU check
 
@@ -31,10 +54,20 @@ tensors across a page boundary, including clearing rejected slots, moving
 accepted slots and preserving the committed prefix through cancellation.
 They replay an old completion while a newer ticket owns the pages, reject
 a modified live result, check pin counts and prefix reuse, and exercise
-output limits of one and three. A real greedy ID is designated as a stop
+output limits of one and three. A stop injected after page promotion checks
+that the scratch and destination tensors both drain without publishing a
+prefix. A real greedy ID is designated as a stop
 token to force both proposed and unexpected stops. This test does not
 depend on the model spontaneously terminating. The final JSON reports
 per-round acceptance for automatic proposals separately from forced cases.
+
+On one L4, `comboSpec2` matched all 18 greedy IDs with the combined
+host. The automatic rounds accepted 4, 4, 4 and 2 draft tokens. Forced
+rounds accepted 0, 2 and 4. The late stop after promotion passed. The
+separate HTTP test streamed 18 chunks and recovered from both DELETE
+and disconnect. Of eight requests, six finished and two were cancelled,
+leaving zero pins and commitments. This workload tests correctness on
+a repetitive prompt. It supplies no speed estimate.
 
 ## Use the decoder
 
@@ -68,20 +101,51 @@ be sent to a client. A trial contains tentative target predictions.
    pending input and draft. Projecting the last pending position and
    every draft position gives all greedy predictions, including the
    bonus. Empty drafts take the ordinary single-result path.
-3. After GPU synchronization, the verifier consumes the live ticket.
-   A match of length A keeps the old KV base plus the pending span plus
-   A. The correction or bonus is pending input for the next round unless
-   generation ends. A target stop is filtered by the scheduler.
-4. The host zeros rejected slots before publication. The scheduler's
-   private partial page can hold the start of the draft. Another
-   ceil(width / page size) scratch pages cover any overflow. As the
-   scheduler assigns new pages, the host moves the accepted portion out
-   of scratch and synchronizes before acknowledging those writes.
-   Accepted tokens pass through ordinary scheduler completions without
-   rerunning Qwen.
-5. A stale reply leaves the live trial untouched. A cancellation between
-   staging and commitment clears the entire provisional span, synchronizes
-   and retires the cancelled scheduler row. No output is released.
+3. After GPU synchronization, the verifier consumes its live ticket.
+   A match of length A retains the old KV base plus the pending span plus
+   A. The scheduler checks the match against its stored draft, the
+   target predictions, and the first mismatch if present. It checks the
+   claimed retained extent against its issued row and remaining budget.
+4. The scheduler allocates the accepted span's destination pages in one
+   grant, keeping them pinned and invisible. The host zeros rejected slots,
+   moves the accepted scratch spans to the assigned pages and clears their
+   sources. The original page list stays immutable across these copies.
+   The worker synchronizes the stream once for this group of operations.
+5. The matching cleanup receipt makes the entire accepted prefix eligible
+   for publication. The scheduler appends one correction or bonus unless it
+   is EOS, publishes complete KV pages only up to the retained extent and
+   returns committed IDs. A continuing row has exactly one pending input,
+   the correction or bonus. Neither an early receipt nor a stale or
+   duplicate receipt releases pages.
+6. Cancellation before the grant clears the whole provisional range.
+   A cancellation observed after promotion additionally clears the private
+   pending suffix and promoted destinations, then synchronizes again. The
+   scheduler requires a receipt covering the original base through the
+   provisional end. It retires without publishing any of this round's KV
+   or output. Earlier committed pages remain eligible for reuse.
+
+## Private scheduler commands
+
+The [single-slot pipe](../src/spec_pipe.rt) and [adapter](../protocols/spec/adapter.py)
+use three scheduler exchanges per speculative round, independent of acceptance.
+The ordinary submit, request cancellation, lookup and metrics commands still
+apply. The verifier keeps its own begin, completion and cancellation protocol.
+
+| Command | Success | Refusal |
+| --- | --- | --- |
+| `SP rid n draft... eos...` | Ordinary one-row plan, binding the first n IDs as the draft and remaining IDs as stops | `0` |
+| `SG rid launch accepted keep target...` | Fresh grant ticket, count and all additional destination page IDs | `0` |
+| `SA rid launch grant quiet cleared_from cleared_until` | Status, remaining budget and only the committed IDs | `5` |
+
+For a cancelled launch send no target IDs, zero accepted and the old base
+as keep. Send `quiet=1` only after all staged writes, copies and scrubs
+are complete. The cleanup interval is half open. The normal start is
+the retained KV extent, the cancelled start is the original base, and the
+end is always the original issued extent plus draft length. Acknowledgement
+status 1 means continue, 2 length, 3 cancelled and 4 EOS. The ordinary
+`P` and `D` commands cannot bypass an outstanding speculative grant or
+launch. The worker discards the session on an unexpected refusal. There
+is no retry after an ambiguous transport failure.
 
 ## Serve one HTTP request at a time
 
@@ -107,7 +171,8 @@ buffers tool-enabled turns and validates the entire reply before releasing
 any call. Token events alone never authorize a tool invocation.
 
 Cancellation cannot interrupt a running kernel. The worker polls before
-the next launch, after the synchronized proposal and before each event.
+the next launch, after the synchronized proposal, after promotion and before
+each event.
 It cancels and drains a staged proposal or releases an idle scheduler
 request between rounds. Cancellation during publication suppresses unsent
 IDs from that committed round. The worker checks that scheduler pins and
@@ -130,9 +195,24 @@ idle periods and preserves these totals.
 
 ## Evidence boundary
 
-Rattle contracts cover the transaction arithmetic, prefix decision and
-ticket lifecycle. The Python adapter, subprocess orchestration, page
-copies, GPU computations and fences need runtime tests. After a worker, device or protocol
+The standalone verifier contracts cover transaction arithmetic, the
+longest matching prefix and its ticket lifecycle. In the scheduler the
+additional contracts cover the prefix witness, retained and rejected
+extents, consumption of the destination grant, publication count and
+output budget. [AnTT](../proofs/SpecBatch.antt) connects the first mismatch
+to exclusion of every longer matching prefix. The Rust-dialect pipe still
+binds the correct request, launch, predictions and grant, allocates pages
+and applies the result to the token vector, cache and pin counts. Those
+connections require runtime tests, as do EOS configuration, the Python
+adapter, GPU execution, copies and scrubbing. A truthful matching
+quiescence receipt is a precondition for reuse. A timeout or an interrupted
+worker cannot supply it. An HTTP stop racing the last worker poll can still
+suppress delivery of a committed batch. The scheduler's cancellation
+guarantee starts when it observes cancellation. The [HTTP adapter](http.md)
+drops queued output on Stop. It waits for the executor to finish before
+confirming DELETE. The [cancellation regression](../tests/cancel_fence.py)
+holds the worker after its last stop check and attempts a late publication.
+After a worker, device or protocol
 failure, discard the session. There is no crash recovery across the
 two controllers. This path excludes sampling, tree drafts, recurrent
 state rollback, distributed speculation and concurrent requests. BF16

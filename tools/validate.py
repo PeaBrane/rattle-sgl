@@ -44,15 +44,22 @@ def cpu(files, seeds):
         checks = [("tests.adversarial", ["--binary", "./sgl", "--seeds", str(seeds), "--fork-matrix"]),
                   ("tests.http_smoke", ["--binary", "./sgl"]), ("tests.tool_calls", []),
                   ("tests.chat", ["--binary", "./sgl"]),
-                  ("unittest", ["tests.kv_observation", "tests.test_compute_worker"]),
+                  ("unittest", ["tests.kv_observation", "tests.test_compute_worker", "tests.cancel_fence"]),
                   ("tests.reactor", ["--binary", "./sgl"]),
                   ("tests.reactor_worker", ["--binary", "./sgl"]),
+                  ("tests.tier_reactor", ["--binary", "./sgl"]),
+                  ("tests.tier_pressure", ["--binary", "./sgl"]),
+                  ("tests.tier_qwen", ["--binary", "./sgl", "--model", "mock", "--out", "tier.json",
+                                       "--deadline", "135"]),
                   ("tests.pd_reactor", ["--binary", "./sgl"]),
                   ("tests.pd_qwen", ["--binary", "./sgl", "--model", "mock", "--out", "pd.json",
                                      "--deadline", "135"])]
         if "route" in files:
             (root / "route").chmod(0o700)
             checks = [("protocols.route.test_index", ["./route"]), ("tests.routing", ["./sgl", "./route"])]
+        if "spec" in files:
+            (root / "spec").chmod(0o700)
+            checks.append(("tests.spec_batch", ["./sgl", "./spec"]))
         for name, args in checks:
             result = subprocess.run([sys.executable, "-m", name, *args], cwd=d, timeout=180)
             if result.returncode:
@@ -92,6 +99,9 @@ def gpu(files, mode):
                 cmd = ["bench.resource_run", model]
         if mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
+        if mode == "tier-native":
+            cmd = ["tests.tier_qwen", "--binary", "./sgl", "--model", model,
+                   "--out", "results/tier.json", "--deadline", "510"]
         if mode in BLOCKS:
             _, test = BLOCKS[mode]
             cmd = ["tests." + test, "--binary", "./sgl", "--out", f"results/{test}.json"]
@@ -209,6 +219,16 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         files["front"] = Path(frontend).read_bytes()
     if mode == "cpu":
         files["protocols/route/index.py"] = (root / "protocols/route/index.py").read_bytes()
+        if controller:
+            files["protocols/spec/adapter.py"] = (root / "protocols/spec/adapter.py").read_bytes()
+            files["spec"] = checked(Path(controller))
+    if mode == "tier-native":
+        files = {name: files[name] for name in (
+            "sgl", "serving/__init__.py", "serving/compute_worker.py", "serving/driver.py",
+            "serving/qwen.py", "serving/pd_device.py", "serving/tier_device.py",
+            "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py",
+            "tests/pd_qwen.py", "tests/tier_qwen.py",
+        )}
     if mode == "reactor":
         files = {name: files[name] for name in (
             "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py",

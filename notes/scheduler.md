@@ -47,6 +47,24 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The asynchronous HiCache and speculative settlement build in `comboPins2`
+has SHA-256
+`d717400c4b965551039a45f7e78f951aae8a5ffda5eed524615e0aaa2c33e59b`.
+The binary matched its Rattle verdict. The checker rejected all 13
+[mutations](../docs/build.md) at their designated proof goals, including
+a crossed copy reply and settlement without quiescence. Restoring the
+sources reproduced the binary. The separate speculative verifier had
+SHA-256 `b43bcaa213d1da599fab50a8ac07e8dd3bf5ee9ecad45d06ab53a3a555397e7b`.
+
+`comboCPU4` passed 432 bounded fork histories and seeds 0–255, mixed
+worker startup rejection, CPU cache pressure, 682 speculative draft and
+target pairs and 120 event orders. A previous fixture assumed one timed
+socket read would return a full header. The corrected fixture reads the
+entire frame. The same host ran the [tier](../docs/hicache.md),
+[split](../docs/disagg.md) and [speculative](../docs/speculative.md)
+device checks. The worker, wire adapter and host application of verified
+decisions remain trusted.
+
 The [split host](../docs/disagg.md) build
 `33f805863b22fcc89caf94f910cea997057951291eede99df639199a48b8cd6c`
 passed the restored-verdict check after 11 rejected mutations, including

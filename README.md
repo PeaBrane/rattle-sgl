@@ -54,9 +54,10 @@ For a Dynamo deployment, the [Rust worker](docs/dynamo.md) registers the
 same token host and publishes its acknowledged cache pages. Both builds
 use the [same Rust client](native/host/client.rs) for generation and
 cancellation. The [split host](docs/disagg.md) runs the same Rattle
-registry and scheduler across two GPUs. Python runs the model and
-physical copy operations. The original single-slot workers remain
-separate reference configurations.
+registry and scheduler across two GPUs. The [HiCache host](docs/hicache.md)
+can schedule unrelated requests while GPU and host memory exchange KV
+pages. Python runs the model and physical copy operations. The original
+single-slot workers remain separate reference configurations.
 
 | Serving path | What it exercises |
 | --- | --- |
@@ -65,6 +66,7 @@ separate reference configurations.
 | [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
 | [Concurrent prefill and decode](docs/disagg.md) | Rattle dispatches four independent lanes, orders copies, fences cancellation and gates shared page publication. |
+| [Asynchronous HiCache](docs/hicache.md) | The token host schedules compute, spill and restore separately. Cancelled copies retain both endpoints until completion. |
 | [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
 | [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, plus [expert dispatch and combine](docs/blocks.md#expert-parallel-dispatch-and-combine) with cancellation |
 

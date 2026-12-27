@@ -104,7 +104,12 @@ class Backend:
                 self._counts["proposed"] += len(trial.draft)
                 if stopped():
                     break
-                result = decoder.finish(trial)
+                result = decoder.finish(trial, stopped=stopped)
+                if result is not None and result.reason == "cancelled":
+                    if result.tokens or decoder.remaining or not stopped():
+                        raise RuntimeError("invalid late cancellation")
+                    self._counts["cancelled_rounds"] += 1
+                    break
                 if (
                     result is None or result.reason not in ("", "length", "stop")
                     or bool(result.reason) != (decoder.remaining == 0)

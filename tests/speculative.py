@@ -98,6 +98,35 @@ def check_rollback(decoder, prompt, ref):
     drained(decoder)
 
 
+def check_late_cancel(decoder, prompt, ref):
+    model = decoder.model
+    assert decoder.driver.flush()
+    decoder.start(prompt, 6)
+    trial = decoder.stage(ref[:4])
+    assert trial.base == 0 and trial.target == tuple(ref[:5])
+    staged = snapshot(model, trial, 32, 35)
+    assert staged.count_nonzero().item()
+    # The pool is exactly three pages. Two belong to the prompt, leaving
+    # only one possible destination when the accepted span crosses page two.
+    destination, = set(range(decoder.pool)) - set(trial.pages)
+    promoted = replace(trial, pages=(*trial.pages[:-1], destination))
+
+    def stop_after_promotion():
+        assert decoder.driver.stats()["pinned"] == 3
+        assert decoder.driver.lookup(prompt + ref) == 0
+        assert not snapshot(model, trial, 32, 35).count_nonzero().item()
+        assert torch.equal(snapshot(model, promoted, 32, 35), staged)
+        return True
+
+    result = decoder.finish(trial, stopped=stop_after_promotion)
+    assert result.reason == "cancelled" and not result.tokens and not result.keep
+    assert not snapshot(model, promoted, 0, 35).count_nonzero().item()
+    assert not snapshot(model, trial, 32, 35).count_nonzero().item()
+    assert decoder.finish(trial) is None
+    assert decoder.driver.lookup(prompt + ref) == 0
+    assert drained(decoder)["cached"] == 0
+
+
 def check_limits(decoder, prompt, ref):
     for budget in (1, 3):
         decoder.start(prompt, budget)
@@ -147,6 +176,7 @@ def check(model_dir, scheduler, spec):
     ref = greedy(model, scheduler, prompt, 18)
     with open_decoder(model, scheduler, spec) as decoder:
         check_rollback(decoder, prompt, ref)
+        check_late_cancel(decoder, prompt, ref)
         check_limits(decoder, prompt, ref)
         rounds = check_ngram(decoder, prompt, ref)
     torch.cuda.synchronize()
@@ -160,6 +190,7 @@ def check(model_dir, scheduler, spec):
         "stop_cases": 2,
         "stale_cancel_recovery": True,
         "physical_kv_checked": True,
+        "cancel_after_promotion": True,
     }), flush=True)
 
 

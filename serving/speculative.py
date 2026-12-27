@@ -1,13 +1,13 @@
 """Serial greedy Qwen verification with a private speculative KV window."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 
 import torch
 
-from protocols.spec.adapter import Decision, Verifier
-from serving.driver import Driver, Row
+from protocols.spec.adapter import Grant, SpecDriver, Verifier
+from serving.driver import Row
 from serving.qwen import Qwen
 
 
@@ -59,7 +59,7 @@ def _verify(model: Qwen, row: Row, draft: list[int]) -> tuple[int, ...]:
 class Decoder:
     """One owner, one request at a time. Use open_decoder to reserve scratch pages."""
 
-    def __init__(self, model: Qwen, driver: Driver, verifier: Verifier, width: int):
+    def __init__(self, model: Qwen, driver: SpecDriver, verifier: Verifier, width: int):
         self.model = model
         self.driver = driver
         self.verifier = verifier
@@ -93,7 +93,7 @@ class Decoder:
                 break
             draft.append(token)
 
-        row, = self.driver.plan()
+        row = self.driver.issue(self.rid, draft)
         if row.rid != self.rid or self.history[row.start:] != row.tokens:
             raise RuntimeError("expected the entire pending suffix")
         if not self.verifier.begin(row.ticket, row.start, len(row.tokens), self.remaining, draft):
@@ -116,63 +116,40 @@ class Decoder:
             raise RuntimeError("scheduler rejected live cancellation")
         return True
 
-    def _clear(self, trial: Trial, start: int) -> None:
+    def _clear(self, pages: tuple[int, ...], start: int, end: int) -> None:
         width = self.model.page_size
-        end = len(self.history) + len(trial.draft)
         while start < end:
             index, offset = divmod(start, width)
             count = min(end - start, width - offset)
             for layer in self.model.layers:
                 for cache in layer.cache:
-                    cache[trial.pages[index], offset:offset + count].zero_()
+                    cache[pages[index], offset:offset + count].zero_()
             start += count
-        self.model.stream.synchronize()
 
-    def _promote(self, trial: Trial, row: Row, keep: int) -> None:
+    def _promote(self, trial: Trial, grant: Grant, keep: int) -> None:
         width = self.model.page_size
-        index, offset = divmod(row.start, width)
-        src, dst = trial.pages[index], row.pages[index]
-        if src == dst or offset:
-            return
-        if src < self.pool or dst >= self.pool:
-            raise RuntimeError("invalid speculative page transfer")
-        # The first accepted token in a new page obtains its destination
-        # from sgl. Move only the accepted span before acknowledging it.
-        count = min(width, keep - row.start)
-        for layer in self.model.layers:
-            for cache in layer.cache:
-                cache[dst, :count].copy_(cache[src, :count])
-                cache[src, :count].zero_()
-        self.model.stream.synchronize()
-
-    def _commit(self, trial: Trial, decision: Decision) -> Result:
+        first = len(self.row.pages)
+        needed = max(0, (keep + width - 1) // width - first)
+        pages = grant.destinations
         if (
-            decision.keep != len(self.history) + decision.accepted
-            or decision.accepted > len(trial.draft)
-            or decision.emitted != trial.target[:decision.accepted + 1]
+            len(pages) != needed or len(set(pages)) != needed
+            or not set(pages).isdisjoint(self.row.pages)
+            or any(not 0 <= page < self.pool for page in pages)
         ):
-            raise RuntimeError("inconsistent verifier commit")
-        self._clear(trial, decision.keep)
-        row = self.row
-        tokens = []
-        for i, token in enumerate(decision.emitted):
-            if i:
-                row, = self.driver.plan()
-                if row.start != len(self.history) + i - 1 or row.tokens != [trial.draft[i - 1]]:
-                    raise RuntimeError("scheduler and speculative prefix diverged")
-                self._promote(trial, row, decision.keep)
-            event, = self.driver.complete([row], [token])
-            if event.reason in ("cancelled", "stale") or (event.finished and i < decision.accepted):
-                raise RuntimeError("unexpected scheduler retirement")
-            if event.token is not None:
-                tokens.append(event.token)
-        self.history.extend(tokens)
-        self.remaining = 0 if event.finished else self.remaining - len(tokens)
-        return Result(tuple(tokens), decision.accepted, decision.keep, event.reason)
+            raise RuntimeError("invalid speculative destination pages")
+        for index, dst in enumerate(pages, first):
+            src = trial.pages[index]
+            if src < self.pool:
+                raise RuntimeError("invalid speculative scratch source")
+            count = min(width, keep - index * width)
+            for layer in self.model.layers:
+                for cache in layer.cache:
+                    cache[dst, :count].copy_(cache[src, :count])
+                    cache[src, :count].zero_()
 
     @torch.inference_mode()
-    def finish(self, trial: Trial) -> Result | None:
-        """Ignore stale replies. Release tokens only after both controllers agree."""
+    def finish(self, trial: Trial, *, stopped: Callable[[], bool] | None = None) -> Result | None:
+        """Expose only a settled batch. Stale replies cannot touch physical KV."""
         if self.current and trial.ticket == self.current.ticket and trial is not self.current:
             raise ValueError("unrecognized trial for live ticket")
         decision = self.verifier.done(trial.ticket, trial.target)
@@ -180,20 +157,44 @@ class Decoder:
             return None
         if trial is not self.current:
             raise RuntimeError("verifier accepted a stale ticket")
+
+        grant = self.driver.prepare(self.row, decision, trial.target)
+        end = len(self.history) + len(trial.draft)
+        keep, accepted = decision.keep, decision.accepted
+        cancelled = decision.status == "cancel"
         with torch.cuda.stream(self.model.stream):
-            if decision.status == "commit":
-                result = self._commit(trial, decision)
-            elif decision.status == "cancel" and decision.keep == trial.base:
-                self._clear(trial, decision.keep)
-                event, = self.driver.complete([self.row], [0])
-                if event.reason != "cancelled":
-                    raise RuntimeError("cancellation did not retire")
-                self.remaining = 0
-                result = Result((), 0, decision.keep, event.reason)
-            else:
-                raise RuntimeError(f"invalid verifier result: {decision.status}")
+            self._clear(trial.pages, keep, end)
+            self._promote(trial, grant, keep)
+            self.model.stream.synchronize()
+            if not cancelled and stopped is not None and stopped():
+                if not self.driver.cancel(self.rid):
+                    raise RuntimeError("late speculative cancellation refused")
+                # The source scratch range is clean. Wipe the private pending
+                # suffix and any promoted destinations before dropping pins.
+                destinations = (*self.row.pages, *grant.destinations)
+                self._clear(destinations, trial.base, keep)
+                self.model.stream.synchronize()
+                keep, accepted, cancelled = trial.base, 0, True
+
+        reason, left, tokens = self.driver.acknowledge(
+            self.row, grant, cleared=keep, end=end, quiescent=True,
+        )
+        expected = decision.emitted
+        if cancelled:
+            expected, terminal = (), "cancelled"
+        elif expected[-1] in self.driver.eos:
+            expected, terminal = expected[:-1], "stop"
+        else:
+            terminal = "length" if len(expected) == self.remaining else ""
+        if (
+            reason != terminal or expected != tokens
+            or left != (0 if terminal else self.remaining - len(expected))
+        ):
+            raise RuntimeError("scheduler and verifier diverged")
+        self.history.extend(tokens)
+        self.remaining = left
         self.current = None
-        return result
+        return Result(tokens, accepted, keep, reason)
 
 
 @contextmanager
@@ -201,6 +202,6 @@ def open_decoder(model: Qwen, scheduler: str, spec: str, width: int = 4) -> Iter
     if not 1 <= width <= 256:
         raise ValueError("draft width must be between 1 and 256")
     pool = model.num_pages - (width + model.page_size - 1) // model.page_size
-    with closing(Driver(scheduler, pool, model.page_size, 1, model.max_context)) as driver:
+    with closing(SpecDriver(scheduler, pool, model.page_size, 1, model.max_context)) as driver:
         with Verifier(spec) as verifier:
             yield Decoder(model, driver, verifier, width)
