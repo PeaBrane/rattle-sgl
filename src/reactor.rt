@@ -4,7 +4,7 @@ use crate::device::Device;
 use crate::spec_native::Event;
 use crate::wire::Input;
 use crate::{Scheduler, cache, handoff, wire};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{stdout, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -176,7 +176,7 @@ impl Registry {
 
     // One event-loop turn captures both tiers and pressure. Every poll is a
     // complete snapshot, so sequence gaps between independent readers are fine.
-    fn routing(&mut self, s: &Scheduler) -> Vec<u8> {
+    fn routing(&mut self, s: &Scheduler, version: u8) -> Vec<u8> {
         if self.route_epoch == 0 {
             return wire::response(404, "{}");
         }
@@ -185,10 +185,13 @@ impl Registry {
         }
         self.route_seq += 1;
         let gpu = s.pool.hints();
-        let cpu = s.tier.as_ref().map_or_else(HashSet::new, |tier| tier.hints(&gpu));
-        let mut body = format!("[1,{},{},{},{},{},{}", s.pool.width, self.route_epoch,
+        let cpu = s.tier.as_ref().map_or_else(HashMap::new, |tier| tier.hints(&gpu));
+        let mut body = format!("[{version},{},{},{},{},{},{}", s.pool.width, self.route_epoch,
                                self.route_seq, s.active.len() + s.waiting.len(), gpu.len(), cpu.len());
-        for key in gpu.iter().chain(cpu.iter()) {
+        for (key, parent) in gpu.iter().chain(cpu.iter()) {
+            if version == 2 {
+                write!(body, ",{parent}").unwrap();
+            }
             write!(body, ",{key}").unwrap();
         }
         body.push(']');
@@ -312,7 +315,7 @@ impl Registry {
             Input::More => return,
             Input::Bad => wire::response(400, "{}"),
             Input::Ready => wire::response(if self.admission_closed() { 503 } else { 204 }, "{}"),
-            Input::Routing => self.routing(s),
+            Input::Routing(version) => self.routing(s, version),
             Input::Cache => {
                 if self.events {
                     wire::response(200, &s.pool.snapshot())

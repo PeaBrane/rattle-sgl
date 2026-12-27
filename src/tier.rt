@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{cache, page, pages, tier_gate, Request};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub const COMPUTE: u8 = 5;
 pub const SPILL: u8 = 6;
@@ -22,7 +22,7 @@ pub struct HiCache {
     gpu: Vec<page::Page>,
     cpu: Vec<page::Page>,
     index: HashMap<Vec<u32>, usize>,
-    hints: Vec<u64>,
+    hints: Vec<(u64, u64)>, // (key, parent) at publication, even if the parent is later evicted
     ages: Vec<u64>,
     flights: HashMap<u64, Flight>,
     spills: usize,
@@ -33,7 +33,7 @@ impl HiCache {
     pub fn new(gpu: usize, cpu: usize, routing: bool) -> Self {
         Self {
             gpu: vec![page::vacant(); gpu], cpu: vec![page::vacant(); cpu],
-            index: HashMap::new(), hints: if routing { vec![0; cpu] } else { Vec::new() },
+            index: HashMap::new(), hints: if routing { vec![(0, 0); cpu] } else { Vec::new() },
             ages: vec![0; cpu], flights: HashMap::new(),
             spills: 0, restores: 0,
         }
@@ -44,8 +44,9 @@ impl HiCache {
     }
 
     // The exact index decides membership, never the lifetime of a cached fingerprint.
-    pub fn hints(&self, gpu: &HashSet<u64>) -> HashSet<u64> {
-        self.index.values().map(|&slot| self.hints[slot]).filter(|k| !gpu.contains(k)).collect()
+    pub fn hints(&self, gpu: &HashMap<u64, u64>) -> HashMap<u64, u64> {
+        self.index.values().map(|&slot| self.hints[slot])
+            .filter(|(key, _)| !gpu.contains_key(key)).collect()
     }
 
     pub fn metrics(&self) -> String {
@@ -181,7 +182,9 @@ impl HiCache {
             } else {
                 self.spills += 1;
                 if !self.hints.is_empty() {
-                    self.hints[f.cpu] = cache::extend_hint(cache::ROOT_HINT, prefix);
+                    let (prior, page) = prefix.split_at(prefix.len() - width);
+                    let parent = cache::extend_hint(cache::ROOT_HINT, prior);
+                    self.hints[f.cpu] = (cache::extend_hint(parent, page), parent);
                 }
                 assert!(self.index.insert(prefix.to_vec(), f.cpu).is_none());
             }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and exercise the checked scheduler on an x86-64 Linux runner.
+# Build and exercise the checked scheduler and routing index on an x86-64 Linux runner.
 set -euo pipefail
 umask 077
 unset CDPATH PYTHONOPTIMIZE
@@ -19,6 +19,7 @@ out=$(realpath -- "$1")
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rattle-ci.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" GIT_TERMINAL_PROMPT=0
+export RATTLE_CACHE_DIR="${RATTLE_CACHE_DIR:-$scratch/bazel-cache}"
 cd "$root"
 
 # The source and toolchain pins are documented in docs/build.md.
@@ -60,6 +61,15 @@ fi
 (cd "$out/checked" && sha256sum --check outputs.sha256)
 binary=$out/checked/sgl
 
+if ! RATTLE_ROUTE_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" route; then
+    for log in "$out/protocols/"*.log; do
+        if [[ -f $log ]]; then tail -n 80 "$log" >&2; fi
+    done
+    exit 1
+fi
+(cd "$out/protocols" && sha256sum --check protocols.sha256)
+route=$out/protocols/route
+
 cargo build --locked --release --no-default-features --target-dir "$scratch/native" \
     --manifest-path native/executor/Cargo.toml 2>&1 | tee "$out/native-build.log"
 worker=$scratch/native/release/sgl-executor
@@ -78,6 +88,9 @@ run_case() {
 }
 
 run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources tests.scale
+run_case route-index -m protocols.route.test_index "$route"
+run_case local-index -m tests.local_index "$binary" "$route"
+run_case crtc -m tests.crtc "$route"
 run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
 for suite in peer_interleave reactor reactor_worker pd_reactor tier_reactor tier_pressure tp_reactor modes_ledger; do
     run_case "$suite" -m "tests.$suite" --binary "$binary"

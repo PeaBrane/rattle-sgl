@@ -1,7 +1,10 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod coherence;
+mod crtc;
 mod live;
+mod radix;
 mod policy;
 
 use std::collections::HashMap;
@@ -91,8 +94,8 @@ fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) -> Option<(
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(op) = args.next() {
-        assert_eq!(op, "--live");
-        live::run(args);
+        assert!(op == "--live" || op == "--crtc");
+        live::run(args, op == "--crtc");
         return;
     }
     let mut reader = stdin().lock();

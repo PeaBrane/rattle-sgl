@@ -54,3 +54,13 @@ for name in "$@"; do
     cp "$binary.verdict" "$out/$name.verdict"
     (cd "$out" && sha256sum "$name" "$name.verdict") >> "$out/protocols.sha256"
 done
+
+# Verify that the proof, specifically, catches a broken delayed-delete fence.
+if [[ ${RATTLE_ROUTE_CONTROL:-0} == 1 ]]; then
+    package="$workspace/pilot/route"
+    check_rejection stale_cleanup coherence \
+        '    !active && epoch == retired_epoch && seq == retired_seq' \
+        '    !active && epoch == retired_epoch' \
+        coherence-reclaim returns-clause-exact '' '' //pilot/route:sgl
+    (cd "$package" && sha256sum --check --quiet "$out/route.inputs.sha256")
+fi

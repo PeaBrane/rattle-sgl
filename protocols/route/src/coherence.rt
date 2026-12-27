@@ -1,0 +1,80 @@
+#![dialect(Rattle)]
+
+//! Routing hints may lag the worker. Credit only one coherent snapshot.
+
+/// Only replacement renews the lease. Invalidation keeps the watermark.
+#[total]
+pub fn publish(epoch: u64, seq: u64, incoming: u64, id: u64) -> u8
+    ensures replace {
+        (result ≡ 2) ↔ ((epoch < incoming) ⊎ ((epoch ≡ incoming) × (seq < id)))
+    }
+    ensures duplicate { (result ≡ 1) ↔ ((epoch ≡ incoming) × (seq ≡ id)) }
+    ensures invalidate {
+        (result ≡ 0) ↔ ((incoming < epoch) ⊎ ((incoming ≡ epoch) × (id < seq)))
+    }
+{
+    if incoming > epoch || (incoming == epoch && id > seq) {
+        return 2;
+    }
+    if incoming == epoch && id == seq { 1 } else { 0 }
+}
+
+/// Delayed cleanup cannot erase a replacement or a still-active owner.
+#[total]
+pub fn reclaim(
+    epoch: u64, seq: u64, retired_epoch: u64, retired_seq: u64, active: bool,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((active ≡ false) × (epoch ≡ retired_epoch) × (seq ≡ retired_seq))
+    }
+{
+    !active && epoch == retired_epoch && seq == retired_seq
+}
+
+/// Splitting an edge preserves all covered pages at or before the fork.
+/// Only owners extending past it may be installed in the suffix.
+#[total]
+pub fn split(gpu: u32, end: u32, fork: u32) -> (u32, u32, bool)
+    ensures prefix { (result.0 ≡ min gpu fork) × (result.1 ≡ min end fork) }
+    ensures suffix { (result.2 ≡ true) ↔ (fork < end) }
+    ensures tiers { gpu ≤ end → (result.0 ≤ result.1) × (result.1 ≤ fork) }
+{
+    let device = if gpu < fork { gpu } else { fork };
+    if end > fork { (device, fork, true) } else { (device, end, false) }
+}
+
+/// Clip the matched prefix at the owner's endpoint, then split it at the
+/// GPU boundary. A fresh zero-page hit is a valid candidate for routing.
+#[total]
+pub fn credit(
+    epoch: u64, seq: u64, owner_epoch: u64, owner_seq: u64, active: bool,
+    age_ms: u64, pages: u32, matched: u32, gpu_end: u32, end: u32,
+) -> Option<(u32, u32)>
+    ensures eligible {
+        (result ≢ None) ↔ ((epoch ≡ owner_epoch) × (seq ≡ owner_seq) ×
+            (active ≡ true) × (age_ms < 3000) × (gpu_end ≤ end) × (end ≤ 63) ×
+            (matched ≤ pages) × (pages ≤ 63))
+    }
+    ensures mismatch { ((epoch ≢ owner_epoch) ⊎ (seq ≢ owner_seq)) → result ≡ None }
+    ensures clipped {
+        (p : ℕ × ℕ) → result ≡ Some p →
+        (p.0 + p.1 ≡ min matched end) × (p.0 ≡ min (min matched end) gpu_end)
+    }
+    ensures tiers {
+        (p : ℕ × ℕ) → result ≡ Some p →
+        (p.0 + p.1 ≤ pages) × (p.0 + p.1 ≤ end) × (p.0 ≤ gpu_end) ×
+        (0 < p.1 → p.0 ≡ gpu_end)
+    }
+{
+    if epoch != owner_epoch || seq != owner_seq || !active || age_ms >= 3000 {
+        return None;
+    }
+    if gpu_end > end || end > 63 || matched > pages || pages > 63 {
+        return None;
+    }
+    let hit = if matched < end { matched } else { end };
+    if hit <= gpu_end {
+        return Some((hit, 0));
+    }
+    Some((gpu_end, hit - gpu_end))
+}

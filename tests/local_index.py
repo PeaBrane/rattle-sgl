@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import select
+import shlex
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -29,18 +30,22 @@ class Choice(NamedTuple):
 
 
 class Index:
-    def __init__(self, stack, binary, instance, ports, interval=0):
+    def __init__(self, stack, binary, instance, ports, interval=0, *, crtc=False):
         self.instance = instance
         self.serial = 0
         self.proc = stack.enter_context(subprocess.Popen(
-            [binary, "--live", str(instance), str(interval), *map(str, ports)],
+            [binary, "--crtc" if crtc else "--live", str(instance), str(interval), *map(str, ports)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ))
         stack.callback(self.close)
 
     def close(self):
         self.proc.stdin.close()
-        assert self.proc.wait(timeout=TIMEOUT) == 0
+        try:
+            assert self.proc.wait(timeout=TIMEOUT) == 0
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise
 
     def receive(self):
         assert select.select([self.proc.stdout], [], [], TIMEOUT)[0], "index stalled"
@@ -108,12 +113,12 @@ def aggregate(port, worker, rid, prompt, start):
     wait_metrics(port, **IDLE)
 
 
-def replicas(binary, route):
+def replicas(binary, route, crtc):
     prompt = list(range(1000, 1033))
     with ExitStack() as stack:
         hosts = [stack.enter_context(host(binary, 10, tier=True)) for _ in range(2)]
         ports = [port for port, _ in hosts]
-        a, b = (Index(stack, route, instance, ports) for instance in (1, 2))
+        a, b = (Index(stack, route, instance, ports, crtc=crtc) for instance in (1, 2))
         assert a.choose(prompt) is None
         a.sync()
         b.sync()
@@ -163,7 +168,7 @@ def replicas(binary, route):
             local.sync()
             result = local.choose(prompt)
             assert (result.slot, result.gpu, result.cpu) == (warm, 2, 0)
-        auto = Index(stack, route, 3, ports, interval=50)
+        auto = Index(stack, route, 3, ports, interval=50, crtc=crtc)
         deadline = monotonic() + TIMEOUT
         while True:
             choice = auto.choose(prompt)
@@ -173,13 +178,13 @@ def replicas(binary, route):
             sleep(0.01)
 
 
-def restart(binary, route):
+def restart(binary, route, crtc):
     prompt = list(range(100, 117))
     with ExitStack() as stack:
         with host(binary, 0) as (disabled, _):
-            assert request_json(disabled, "GET", "/routing", status=404) == {}
+            assert request_json(disabled, "GET", "/routing/v2" if crtc else "/routing", status=404) == {}
         with host(binary, 11) as (port, worker):
-            index = Index(stack, route, 4, [port])
+            index = Index(stack, route, 4, [port], crtc=crtc)
             aggregate(port, worker, 1, prompt, 0)
             index.sync()
             hit = index.choose(prompt)
@@ -252,15 +257,23 @@ def wait_for_polls(port):
 
 
 @contextmanager
-def indexed(frontend, route, assets, ports, instance, *, tools=False):
+def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False):
     from tests.native_frontend import process
 
     with socket.socket() as reserved:
         reserved.bind((HOST, 0))
         client = reserved.getsockname()[1]
     flags = ["--qwen3-tools"] if tools else []
+    if crtc:
+        flags.append("--crtc")
+    launcher = Path(assets) / f"route-{instance}"
+    mode = "--crtc" if crtc else "--live"
+    launcher.write_text(
+        f'#!/bin/sh\n[ "$1" = "{mode}" ] || exit 64\nexec {shlex.quote(str(route))} "$@"\n'
+    )
+    launcher.chmod(0o700)
     with process(frontend, ",".join(map(str, ports)), str(client), "mock", assets,
-                 route, str(instance), *flags) as proc:
+                 launcher, str(instance), *flags) as proc:
         deadline = monotonic() + TIMEOUT
         while True:
             try:
@@ -290,7 +303,7 @@ def native(binary, route, frontend):
         warm = 1 - cold.choose(prompt).slot
         port, worker = hosts[warm]
         aggregate(port, worker, 1, prompt, 0)
-        with indexed(frontend, route, assets, ports, 80) as client:
+        with indexed(frontend, route, assets, ports, 80, crtc=True) as client:
             with start_client(client, prompt=prompt, max_tokens=16, stream=True) as conn:
                 row, = worker.batch().values()
                 assert row.rid == (80 << 32) + 1 and row.start == WIDTH and row.tokens == prompt[WIDTH:]
@@ -316,7 +329,7 @@ def native(binary, route, frontend):
         # Break an accepted stream after one visible token. A second healthy
         # replica must never receive a retry of this partially served request.
         with (host(binary, 9, lose_device=True) as (broken, device),
-              indexed(frontend, route, assets, [broken, spare], 82) as client,
+              indexed(frontend, route, assets, [broken, spare], 82, crtc=True) as client,
               start_client(client, prompt=[66], max_tokens=2, stream=True) as conn):
             first, = device.batch().values()
             assert first.rid >> 32 == 82 and first.tokens == [66], first
@@ -338,8 +351,9 @@ if __name__ == "__main__":
     parser.add_argument("route")
     parser.add_argument("--frontend")
     args = parser.parse_args()
-    replicas(args.host, args.route)
-    restart(args.host, args.route)
+    for compressed in (False, True):
+        replicas(args.host, args.route, compressed)
+        restart(args.host, args.route, compressed)
     replay(args.route)
     print("local route snapshots passed: isolated views, pressure, GPU/CPU, restart, replay")
     if args.frontend:

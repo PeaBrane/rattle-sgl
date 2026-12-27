@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+//! A frontend owns a single published view. Writers serialize, but neither
+//! reconciliation nor reclamation holds the publication lock during a walk.
+
+use crate::{coherence, live::Choice, policy, radix};
+use radix::{Cut, Forest, Pages};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+#[derive(Clone, Default)]
+struct Worker {
+    epoch: u64,
+    seq: u64,
+    queue: u32,
+    seen: Option<Instant>,
+    // Epoch and first sequence of this exact topology. Pressure-only updates
+    // can share it, but even an identical tree must be rebound on restart.
+    owner: Cut,
+    pages: Arc<Pages>,
+}
+
+#[derive(Clone)]
+struct View {
+    roots: Arc<Forest>,
+    workers: Vec<Worker>,
+    retired: Option<(usize, u64, u64)>,
+}
+
+impl View {
+    fn sweep(&mut self, (slot, epoch, seq): (usize, u64, u64)) {
+        let w = &mut self.workers[slot];
+        if coherence::reclaim(w.epoch, w.seq, epoch, seq, w.seen.is_some()) {
+            radix::remove(Arc::make_mut(&mut self.roots), slot, &w.pages);
+            w.pages = Arc::default();
+        }
+    }
+
+    fn apply(&mut self, slot: usize, frame: Option<(&[u64], Pages)>, now: Instant) {
+        let w = &mut self.workers[slot];
+        if let Some((header, pages)) = frame {
+            let (epoch, seq) = (header[2], header[3]);
+            match coherence::publish(w.epoch, w.seq, epoch, seq) {
+                1 => return,
+                2 => {
+                    if epoch != w.epoch || *w.pages != pages {
+                        let roots = Arc::make_mut(&mut self.roots);
+                        radix::remove(roots, slot, &w.pages);
+                        w.owner = Cut { epoch, seq, ..Cut::default() };
+                        radix::install(roots, slot, &pages, w.owner);
+                        w.pages = Arc::new(pages);
+                    }
+                    w.epoch = epoch;
+                    w.seq = seq;
+                    w.queue = header[4] as u32;
+                    w.seen = Some(now);
+                    return;
+                }
+                _ => (),
+            }
+        }
+        // One retirement at most per poll. Sweep on subsequent polls, even
+        // failed ones. The high watermark outlives both lease and topology.
+        if w.seen.take().is_some() {
+            self.retired = Some((slot, w.epoch, w.seq));
+        }
+    }
+
+    fn select(&self, start: usize, keys: &[u64], now: Instant) -> Option<Choice> {
+        let mut cuts = [Cut::default(); 32];
+        let matched = radix::lookup(&self.roots, keys, &mut cuts);
+        let pages = keys.len() as u32;
+        let mut winner = None;
+        let mut best = 0;
+        for offset in 0..self.workers.len() {
+            let i = (start + offset) % self.workers.len();
+            let w = &self.workers[i];
+            let age = w.seen.map_or(u64::MAX, |seen| {
+                now.saturating_duration_since(seen).as_millis().min(u64::MAX as u128) as u64
+            });
+            let cut = if cuts[i].end == 0 { w.owner } else { cuts[i] };
+            let Some((gpu, cpu)) = coherence::credit(
+                w.owner.epoch, w.owner.seq, cut.epoch, cut.seq, w.seen.is_some(),
+                age, pages, matched, cut.gpu, cut.end,
+            ) else { continue; };
+            let price = policy::cost(w.queue, pages, gpu, cpu).unwrap();
+            if policy::prefer(true, price, winner.is_some(), best) {
+                winner = Some((i, w.epoch, w.seq, gpu, cpu, w.queue));
+                best = price;
+            }
+        }
+        winner
+    }
+}
+
+pub struct Index {
+    writer: Mutex<()>,
+    current: RwLock<Arc<View>>,
+}
+
+impl Index {
+    pub fn new(n: usize) -> Self {
+        let view = View {
+            roots: Arc::default(), workers: vec![Worker::default(); n], retired: None,
+        };
+        Self { writer: Mutex::new(()), current: RwLock::new(Arc::new(view)) }
+    }
+
+    pub fn apply(&self, slot: usize, fields: Option<Vec<u64>>) {
+        let now = Instant::now();
+        let frame = fields.as_deref().and_then(|f| {
+            Some((f, radix::decode(f[5] as usize, &f[7..])?))
+        });
+        let _writer = self.writer.lock().unwrap();
+        let old = Arc::clone(&self.current.read().unwrap());
+        let mut next = (*old).clone();
+        let retired = next.retired.take();
+        next.apply(slot, frame, now);
+        if let Some(ticket) = retired { next.sweep(ticket); }
+        *self.current.write().unwrap() = Arc::new(next);
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let view = Arc::clone(&self.current.read().unwrap());
+        radix::stats(&view.roots)
+    }
+
+    pub fn select(&self, start: usize, keys: &[u64]) -> Option<Choice> {
+        let view = Arc::clone(&self.current.read().unwrap());
+        view.select(start, keys, Instant::now())
+    }
+}

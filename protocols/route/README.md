@@ -17,7 +17,7 @@ tools/build_protocols.sh "$RATTLE" "$run/bin" route
 .venv/bin/python -B -m protocols.route.test_index "$run/bin/route"
 ```
 
-## Producer contract
+## Delta replay producer contract
 
 - Increment the worker's unsigned 64-bit epoch at replacement. Give every
   change to pressure or residency a new, contiguous unsigned 64-bit sequence
@@ -59,8 +59,10 @@ estimates a dense KV prefix and has no recurrent-state checkpoint feed.
 
 ## Verification scope
 
-[policy.rt](src/policy.rt) contains the total Rattle functions executed on
-every update and decision. AnTT checks the following contracts.
+[policy.rt](src/policy.rt) and [coherence.rt](src/coherence.rt) define the
+total Rattle functions. The map uses `advance` and `extend`. The CRTC uses
+`publish`, `split`, `credit` and `reclaim`. Both use `cost` and `prefer`.
+The AnTT contracts cover these decisions given the inputs supplied.
 
 | Function | Checked property |
 | --- | --- |
@@ -68,8 +70,13 @@ every update and decision. AnTT checks the following contracts.
 | `extend` | Eligible tier and observation order, one more page of credit within bounds, rejection of stale descendants |
 | `cost` | Invalid-count rejection, exact charge and credit, arithmetic safety for all u32 inputs |
 | `prefer` | Strict improvement among ready rows, readiness priority and stable ties |
+| `publish` | Strictly newer snapshot replaces, duplicate retains, rollback invalidates |
+| `split` | Clip both tier boundaries at the fork and preserve suffix membership exactly for longer owners |
+| `credit` | Require matching topology stamps, eligibility, age below three seconds and bounded endpoints. Clip GPU and total credit to the matched prefix |
+| `reclaim` | Delete only an inactive worker with the exact retired epoch and sequence |
 
-The Rust-dialect [map, scan and pipe](src/main.rt), Python transport,
+The Rust-dialect [map, scan and pipe](src/main.rt), [tree](src/radix.rt),
+[concurrent view](src/crtc.rt), Python replay transport,
 publication, eventual delivery and worker behavior are outside these
 proofs. [The replay](test_index.py) records complete publisher histories
 independently of delta application. It compares two isolated index
@@ -78,6 +85,12 @@ events, replacements and snapshots. Directed checks cover detached
 children, tier changes, exclusions, full capacity and integer boundaries.
 
 ## Design references
+
+[Dynamo CRTC](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/lib/router/kv-indexer/src/concurrent_radix_tree_compressed/README.md)
+informs the compressed runs, partial coverage and deferred cleanup.
+Our implementation publishes one immutable root with exact worker cutoffs.
+It trades extra work on changed snapshots for coherent reads across splits.
+Stock Dynamo uses its own index.
 
 [Dynamo's recovery cursor](https://github.com/ai-dynamo/dynamo/blob/cd28951461be19b7e391188499ccd7318649d023/lib/router/state-sync/src/indexer/recovery/worker_query_state.rs#L66-L137)
 tracks live events during repair. This smaller protocol keeps only a

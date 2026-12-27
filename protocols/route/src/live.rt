@@ -2,7 +2,7 @@
 
 //! One private index per native frontend. No shared view, retries or KV grants.
 
-use crate::{Row, choose};
+use crate::{Row, choose, crtc, radix};
 use std::collections::HashSet;
 use std::io::{stdin, stdout, BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const WIDTH: usize = 16;
 
-fn parse(bytes: &[u8]) -> Option<Vec<u64>> {
+fn parse(bytes: &[u8], version: u64) -> Option<Vec<u64>> {
     let (head, body) = std::str::from_utf8(bytes).ok()?.split_once("\r\n\r\n")?;
     let mut lines = head.split("\r\n");
     if lines.next()? != "HTTP/1.1 200 OK" { return None; }
@@ -26,41 +26,50 @@ fn parse(bytes: &[u8]) -> Option<Vec<u64>> {
     }
     if length? != body.len() { return None; }
     let data = body.strip_prefix('[')?.strip_suffix(']')?;
-    let fields: Vec<u64> = data.split(',').map(|s| s.parse::<u64>().ok()).collect::<Option<_>>()?;
-    let [1, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else { return None; };
-    if *width != WIDTH as u64 || *epoch == 0 || *seq == 0 || *queue > 128 ||
-        *gpu > 256 || *cpu > 512 || *gpu + *cpu != keys.len() as u64 ||
-        keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+    let fields: Vec<u64> = data.split(',').map(|s| {
+        if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) { return None; }
+        s.parse::<u64>().ok()
+    }).collect::<Option<_>>()?;
+    let [wire, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else { return None; };
+    if *wire != version || *width != WIDTH as u64 || *epoch == 0 || *seq == 0 || *queue > 128 ||
+        *gpu > 256 || *cpu > 512 || (*gpu + *cpu) * version != keys.len() as u64 ||
+        version == 1 && keys.iter().collect::<HashSet<_>>().len() != keys.len() {
         return None;
     }
     Some(fields)
 }
 
-fn fetch(port: u16) -> Option<Vec<u64>> {
+fn fetch(port: u16, version: u64) -> Option<Vec<u64>> {
     let deadline = Duration::from_millis(750);
     let start = Instant::now();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut socket = TcpStream::connect_timeout(&addr, deadline).ok()?;
     socket.set_write_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
-    socket.write_all(b"GET /routing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
-    // At most 768 decimal u64 keys plus fixed header and counters.
-    let mut bytes = [0u8; 17 * 1024];
+    let request: &[u8] = if version == 1 {
+        b"GET /routing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    } else {
+        b"GET /routing/v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    };
+    socket.write_all(request).ok()?;
+    // At most 768 decimal u64 pairs plus fixed header and counters.
+    let mut buf = [0u8; 33 * 1024];
+    let bytes = if version == 1 { &mut buf[..17 * 1024] } else { &mut buf[..] };
     let mut n = 0;
     while n < bytes.len() {
         socket.set_read_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
         let count = socket.read(&mut bytes[n..]).ok()?;
-        if count == 0 { return parse(&bytes[..n]); }
+        if count == 0 { return parse(&bytes[..n], version); }
         n += count;
     }
     None
 }
 
-struct Index {
+struct Map {
     rows: Vec<Row>,
     fresh: Vec<Option<Instant>>,
 }
 
-impl Index {
+impl Map {
     fn apply(&mut self, i: usize, fields: Option<Vec<u64>>) {
         let Some(fields) = fields else {
             self.fresh[i] = None;
@@ -74,10 +83,42 @@ impl Index {
         self.fresh[i] = (row.update(true, args) == "applied").then(Instant::now);
     }
 
-    fn select(&self, tokens: &[u32]) -> Option<(usize, u32, u32)> {
+    fn select(&self, start: usize, keys: &[u64]) -> Option<Choice> {
+        let mut exclude = Vec::new();
+        for (i, seen) in self.fresh.iter().enumerate() {
+            if !seen.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                exclude.push(i as u64);
+            }
+        }
+        let (i, gpu, cpu) = choose(&self.rows, start, &exclude, keys)?;
+        let row = &self.rows[i];
+        Some((i, row.epoch, row.seq, gpu, cpu, row.queue))
+    }
+}
+
+// Keep selection and the metadata from its pinned view together.
+pub type Choice = (usize, u64, u64, u32, u32, u32);
+
+enum Index {
+    Map(Mutex<Map>),
+    Radix(crtc::Index),
+}
+
+impl Index {
+    fn poll(&self, i: usize, port: u16) {
+        match self {
+            Self::Map(map) => {
+                let frame = fetch(port, 1);
+                map.lock().unwrap().apply(i, frame);
+            }
+            Self::Radix(tree) => tree.apply(i, fetch(port, 2)),
+        }
+    }
+
+    fn select(&self, n: usize, tokens: &[u32]) -> Option<Choice> {
         let mut keys = Vec::new();
-        let mut key = 0xcbf29ce484222325u64;
-        // Same private route-v1 encoding as cache::extend_hint. Keep one token for logits.
+        let mut key = radix::ROOT;
+        // Same private routing encoding as cache::extend_hint. Keep one token for logits.
         for page in tokens[..tokens.len() - 1].chunks_exact(WIDTH) {
             for &t in page {
                 key = (key ^ u64::from(t)).wrapping_mul(0x100000001b3);
@@ -85,34 +126,34 @@ impl Index {
             keys.push(key);
         }
         let sticky = keys.first().copied().unwrap_or(u64::from(tokens[0]));
-        let start = (sticky % self.rows.len() as u64) as usize;
-        let mut exclude = Vec::new();
-        for (i, seen) in self.fresh.iter().enumerate() {
-            if !seen.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-                exclude.push(i as u64);
-            }
+        let start = (sticky % n as u64) as usize;
+        match self {
+            Self::Map(map) => map.lock().unwrap().select(start, &keys),
+            Self::Radix(tree) => tree.select(start, &keys),
         }
-        choose(&self.rows, start, &exclude, &keys)
     }
 }
 
-pub fn run(mut args: impl Iterator<Item = String>) {
+pub fn run(mut args: impl Iterator<Item = String>, compressed: bool) {
     let instance: u32 = args.next().unwrap().parse().unwrap();
     let interval: u64 = args.next().unwrap().parse().unwrap();
     assert!(instance != 0 && (interval == 0 || (50..=1000).contains(&interval)));
     let ports: Vec<u16> = args.map(|p| p.parse().unwrap()).collect();
     assert!(!ports.is_empty() && ports.len() <= 32 && !ports.contains(&0));
     assert_eq!(ports.len(), ports.iter().collect::<HashSet<_>>().len());
-    let index = Arc::new(Mutex::new(Index {
-        rows: ports.iter().map(|_| Row::new()).collect(),
-        fresh: vec![None; ports.len()],
-    }));
+    let index = Arc::new(if compressed {
+        Index::Radix(crtc::Index::new(ports.len()))
+    } else {
+        Index::Map(Mutex::new(Map {
+            rows: ports.iter().map(|_| Row::new()).collect(),
+            fresh: vec![None; ports.len()],
+        }))
+    });
     if interval != 0 {
         for (i, &port) in ports.iter().enumerate() {
             let local = Arc::clone(&index);
             std::thread::spawn(move || loop {
-                let snapshot = fetch(port);
-                local.lock().unwrap().apply(i, snapshot);
+                local.poll(i, port);
                 std::thread::sleep(Duration::from_millis(interval));
             });
         }
@@ -123,25 +164,29 @@ pub fn run(mut args: impl Iterator<Item = String>) {
         if interval == 0 && line == "R" {
             // Deterministic reconciliation barrier for tests.
             for (i, &port) in ports.iter().enumerate() {
-                let snapshot = fetch(port);
-                index.lock().unwrap().apply(i, snapshot);
+                index.poll(i, port);
             }
             println!("ok");
+        } else if interval == 0 && line == "stats" {
+            // Manual diagnostics only. No tree scans on the serving path.
+            let Index::Radix(tree) = &*index else { panic!("radix diagnostics only"); };
+            let (runs, pages, owners) = tree.stats();
+            println!("{runs} {pages} {owners}");
         } else if line == "?" {
             // Health probes must not consume request IDs.
-            match index.lock().unwrap().select(&[0]) {
-                Some((i, _, _)) if serial < u32::MAX => println!("ready {}", i),
+            match index.select(ports.len(), &[0]) {
+                Some((i, ..)) if serial < u32::MAX => println!("ready {}", i),
                 _ => println!("unavailable"),
             }
         } else {
             let tokens: Vec<u32> = line.split_ascii_whitespace().map(|t| t.parse().unwrap()).collect();
             assert!(!tokens.is_empty() && tokens.len() <= 1024 && tokens.iter().all(|&t| t < 151936));
-            let local = index.lock().unwrap();
-            if let (Some((i, gpu, cpu)), Some(next)) = (local.select(&tokens), serial.checked_add(1)) {
+            if let (Some((i, epoch, seq, gpu, cpu, queue)), Some(next)) =
+                (index.select(ports.len(), &tokens), serial.checked_add(1))
+            {
                 serial = next;
                 let id = (u64::from(instance) << 32) | u64::from(serial);
-                let row = &local.rows[i];
-                println!("{} {} {} {} {} {} {}", i, id, row.epoch, row.seq, gpu, cpu, row.queue);
+                println!("{i} {id} {epoch} {seq} {gpu} {cpu} {queue}");
             } else {
                 println!("unavailable");
             }

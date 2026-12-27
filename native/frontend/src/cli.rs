@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE] [--qwen3-tools]";
+pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE [--crtc]] [--qwen3-tools]";
 
 #[derive(Debug, PartialEq)]
 pub enum Target<'a> {
@@ -9,6 +9,7 @@ pub enum Target<'a> {
         binary: &'a str,
         instance: u32,
         ports: Vec<u16>,
+        crtc: bool,
     },
 }
 
@@ -24,11 +25,21 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
     let [hosts, http, model, assets, tail @ ..] = args else {
         return None;
     };
-    let (tools, route) = match tail {
-        [flag, rest @ ..] if flag == "--qwen3-tools" => (true, rest),
-        [rest @ .., flag] if flag == "--qwen3-tools" => (true, rest),
-        _ => (false, tail),
-    };
+    let mut route = tail;
+    let (mut tools, mut crtc) = (false, false);
+    loop {
+        let (flag, rest) = match route {
+            [flag, rest @ ..] if flag.starts_with("--") => (flag, rest),
+            [rest @ .., flag] if flag.starts_with("--") => (flag, rest),
+            _ => break,
+        };
+        match flag.as_str() {
+            "--qwen3-tools" if !tools => tools = true,
+            "--crtc" if !crtc => crtc = true,
+            _ => return None,
+        }
+        route = rest;
+    }
     let ports = hosts
         .split(',')
         .map(|port| port.parse::<u16>().ok())
@@ -40,13 +51,14 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
         return None;
     }
     let target = match route {
-        [] if ports.len() == 1 => Target::Direct(ports[0]),
-        [binary, instance] if !binary.is_empty() && !binary.starts_with("--") => {
+        [] if ports.len() == 1 && !crtc => Target::Direct(ports[0]),
+        [binary, instance] if !binary.is_empty() => {
             let instance = instance.parse::<u32>().ok().filter(|&i| i > 0)?;
             Target::Indexed {
                 binary,
                 instance,
                 ports,
+                crtc,
             }
         }
         _ => return None,
@@ -93,6 +105,7 @@ mod tests {
                     binary: "route",
                     instance: 11,
                     ports: vec![9011, 9012],
+                    crtc: false,
                 }
             );
             assert_eq!(cfg.tools, tail.contains("--qwen3-tools"));
@@ -100,6 +113,37 @@ mod tests {
                 (cfg.http_port, cfg.model, cfg.assets),
                 (9021, "model", "tokenizer path")
             );
+        }
+    }
+
+    #[test]
+    fn crtc_requires_an_index_and_combines_with_tools() {
+        for tail in [
+            "route 11 --crtc",
+            "--crtc route 11",
+            "--qwen3-tools --crtc route 11",
+            "--crtc --qwen3-tools route 11",
+            "--qwen3-tools route 11 --crtc",
+            "--crtc route 11 --qwen3-tools",
+            "route 11 --crtc --qwen3-tools",
+            "route 11 --qwen3-tools --crtc",
+        ] {
+            let argv = args("9011,9012", tail);
+            let cfg = parse(&argv).unwrap();
+            assert_eq!(
+                cfg.target,
+                Target::Indexed {
+                    binary: "route",
+                    instance: 11,
+                    ports: vec![9011, 9012],
+                    crtc: true,
+                },
+                "{tail}"
+            );
+            assert_eq!(cfg.tools, tail.contains("--qwen3-tools"), "{tail}");
+        }
+        for tail in ["--crtc", "--qwen3-tools --crtc", "--crtc --qwen3-tools"] {
+            assert!(parse(&args("9011", tail)).is_none(), "{tail}");
         }
     }
 
@@ -113,6 +157,10 @@ mod tests {
             "route 4294967296",
             "--qwen3-tools --qwen3-tools 1",
             "route 11 --qwen3-tools --qwen3-tools",
+            "--qwen3-tools route 11 --crtc --qwen3-tools",
+            "route 11 --crtc --crtc",
+            "--crtc route 11 --qwen3-tools --crtc",
+            "route --crtc 11",
             "--unknown 1",
         ] {
             assert!(parse(&args("9011,9012", tail)).is_none(), "{tail}");

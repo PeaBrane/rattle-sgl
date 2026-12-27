@@ -26,7 +26,7 @@ class Namespaced:
 def run(binary, route, frontend):
     with TemporaryDirectory() as tmp, host(binary, 1) as (token_port, device):
         fixture(Path(tmp), tools=True)
-        with indexed(frontend, route, tmp, [token_port], INSTANCE, tools=True) as http_port:
+        with indexed(frontend, route, tmp, [token_port], INSTANCE, tools=True, crtc=True) as http_port:
             worker = Namespaced(device)
             # Existing fixtures check cumulative terminal and cancellation counters.
             verify(http_port, token_port, worker)

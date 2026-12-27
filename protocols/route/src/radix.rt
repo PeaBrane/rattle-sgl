@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+
+//! Persistent compressed radix tree. Writers copy changed branches. Every
+//! child continues its parent's full edge, even if some owners end earlier.
+
+use crate::coherence;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+pub const ROOT: u64 = 0xcbf29ce484222325;
+const MAX: usize = 63; // (1024 - 1) / 16, with one token left for logits
+pub type Pages = HashMap<u64, (u64, bool)>;
+
+// Validate the entire forest, including disconnected cycles. Host pages may
+// outlive an evicted parent. They stay unreachable until a full reconciliation.
+pub fn decode(gpu: usize, pairs: &[u64]) -> Option<Pages> {
+    let mut pages = HashMap::with_capacity(pairs.len() / 2);
+    for (i, pair) in pairs.chunks_exact(2).enumerate() {
+        let (parent, key) = (pair[0], pair[1]);
+        if key == ROOT || pages.insert(key, (parent, i < gpu)).is_some() {
+            return None;
+        }
+    }
+    let mut done = HashSet::new();
+    let mut pending = Vec::new();
+    for &start in pages.keys() {
+        let mut key = start;
+        while key != ROOT && !done.contains(&key) {
+            let Some(&(parent, gpu)) = pages.get(&key) else { break; };
+            if gpu && parent != ROOT && !pages.contains_key(&parent) { return None; }
+            pending.push(key);
+            if pending.len() > pages.len() { return None; }
+            key = parent;
+        }
+        done.extend(pending.drain(..));
+    }
+    Some(pages)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Cut {
+    pub epoch: u64,
+    pub seq: u64,
+    pub gpu: u32,
+    pub end: u32,
+}
+
+impl Cut {
+    fn split(self, depth: u32) -> (Self, bool) {
+        let (gpu, end, suffix) = coherence::split(self.gpu, self.end, depth);
+        (Self { gpu, end, ..self }, suffix)
+    }
+}
+
+pub type Forest = HashMap<u64, Arc<Edge>>;
+
+#[derive(Clone)]
+pub struct Edge {
+    keys: Vec<u64>,
+    // Absolute depths. A worker may stop or spill inside a compressed run.
+    owners: Vec<(usize, Cut)>,
+    children: Forest,
+}
+
+impl Edge {
+    fn cover(&mut self, slot: usize, cut: Cut) {
+        for (i, prev) in &mut self.owners {
+            if *i == slot {
+                if cut.end > prev.end { *prev = cut; }
+                return;
+            }
+        }
+        self.owners.push((slot, cut));
+    }
+
+    fn insert(tree: &mut Forest, keys: &[u64], depth: u32, slot: usize, cut: Cut) {
+        let Some(old) = tree.get_mut(&keys[0]) else {
+            tree.insert(keys[0], Arc::new(Edge {
+                keys: keys.to_vec(), owners: vec![(slot, cut)], children: Forest::new(),
+            }));
+            return;
+        };
+        let edge = Arc::make_mut(old);
+        let common = edge.keys.iter().zip(keys).take_while(|(a, b)| a == b).count();
+        let fork = depth + common as u32;
+        if common == keys.len() {
+            edge.cover(slot, cut);
+            return;
+        }
+        if common < edge.keys.len() {
+            let mut owners = Vec::new();
+            for (i, c) in &mut edge.owners {
+                let (prefix, continues) = c.split(fork);
+                if continues { owners.push((*i, *c)); }
+                *c = prefix;
+            }
+            let suffix = Edge {
+                keys: edge.keys.split_off(common),
+                owners,
+                children: std::mem::take(&mut edge.children),
+            };
+            edge.children.insert(suffix.keys[0], Arc::new(suffix));
+        } else if edge.children.is_empty() {
+            edge.keys.extend_from_slice(&keys[common..]);
+            edge.cover(slot, cut);
+            return;
+        }
+        edge.cover(slot, cut.split(fork).0);
+        Self::insert(&mut edge.children, &keys[common..], fork, slot, cut);
+    }
+
+    // Return false when the caller should unlink the entire subtree.
+    fn remove(node: &mut Arc<Edge>, slot: usize, depth: u32) -> bool {
+        let Some(i) = node.owners.iter().position(|(s, _)| *s == slot) else { return true; };
+        if node.owners.len() == 1 { return false; }
+        let edge = Arc::make_mut(node);
+        edge.owners.swap_remove(i);
+        let next = depth + edge.keys.len() as u32;
+        edge.children.retain(|_, child| Self::remove(child, slot, next));
+        if edge.children.len() == 1 {
+            let (_, only) = edge.children.drain().next().unwrap();
+            let child = Arc::unwrap_or_clone(only);
+            edge.keys.extend(child.keys);
+            for (s, c) in child.owners { edge.cover(s, c); }
+            edge.children = child.children;
+        }
+        // Removing the longest owner can leave an uncovered suffix.
+        let end = edge.owners.iter().map(|(_, c)| c.end).max().unwrap();
+        edge.keys.truncate((end - depth) as usize);
+        true
+    }
+}
+
+pub fn remove(tree: &mut Forest, slot: usize, pages: &Pages) {
+    for (&key, &(parent, _)) in pages {
+        if parent != ROOT { continue; }
+        if let Some(edge) = tree.get_mut(&key) {
+            if !Edge::remove(edge, slot, 0) { tree.remove(&key); }
+        }
+    }
+}
+
+// Insert each maximal reachable path once. Stop on a missing ancestor, a
+// device page below a host page, or the last page any query can reuse.
+pub fn install(tree: &mut Forest, slot: usize, pages: &Pages, owner: Cut) {
+    let mut children: HashMap<u64, Vec<(u64, bool)>> = HashMap::new();
+    for (&key, &(parent, device)) in pages {
+        children.entry(parent).or_default().push((key, device));
+    }
+    let mut path = Vec::new();
+    let mut todo = vec![(ROOT, 0usize, 0u32)];
+    while let Some((key, depth, gpu)) = todo.pop() {
+        if depth != 0 {
+            path.truncate(depth - 1);
+            path.push(key);
+        }
+        let before = todo.len();
+        if depth < MAX {
+            if let Some(next) = children.get(&key) {
+                for &(child, device) in next {
+                    if device && gpu != depth as u32 { continue; }
+                    todo.push((child, depth + 1, gpu + u32::from(device)));
+                }
+            }
+        }
+        if depth != 0 && todo.len() == before {
+            let cut = Cut { gpu, end: depth as u32, ..owner };
+            Edge::insert(tree, &path, 0, slot, cut);
+        }
+    }
+}
+
+pub fn lookup(mut tree: &Forest, keys: &[u64], cuts: &mut [Cut; 32]) -> u32 {
+    let mut depth = 0;
+    while depth < keys.len() {
+        let Some(edge) = tree.get(&keys[depth]) else { break; };
+        for &(slot, cut) in &edge.owners { cuts[slot] = cut; }
+        let common = edge.keys.iter().zip(&keys[depth..]).take_while(|(a, b)| a == b).count();
+        depth += common;
+        if common < edge.keys.len() { break; }
+        tree = &edge.children;
+    }
+    depth as u32
+}
+
+pub fn stats(tree: &Forest) -> (usize, usize, usize) {
+    let (mut runs, mut pages, mut owners) = (0, 0, 0);
+    for edge in tree.values() {
+        let (r, p, o) = stats(&edge.children);
+        runs += 1 + r;
+        pages += edge.keys.len() + p;
+        owners += edge.owners.len() + o;
+    }
+    (runs, pages, owners)
+}

@@ -84,7 +84,7 @@ for changes from the retired Python server.
 | [Device worker](docs/device.md) | Rust handles the device protocol, packed batches, stream fences, host copies, speculative cleanup and optional NIXL transfers. |
 | [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through an external agent harness. |
 | [Dynamo worker](docs/dynamo.md) | Native Rust registration and [KV publication](docs/kv-events.md) use the same [token transport](native/host/client.rs). |
-| [Mini-Dynamo](docs/local-index.md) | A Rattle index per frontend scores GPU and CPU hits and queue load. Each worker revalidates the full prompt. |
+| [Mini-Dynamo](docs/local-index.md) | Each frontend scores GPU and CPU hits plus queue load with per-worker maps or a concurrent compressed radix tree (`--crtc`). Workers revalidate the full prompt. |
 | [Split serving](docs/disagg.md) | Independent prefill, decode and transfer lanes with versioned handoffs on two GPUs. |
 | [HiCache](docs/hicache.md) | Unrelated requests can progress while cancelled transfers retain their pages until completion. |
 | [Speculation](docs/spec-native.md) | Batched n-gram proposals with rollback and cleanup before publication. |

@@ -24,16 +24,17 @@ pub enum Hosts {
 
 impl Hosts {
     pub fn new(target: Target<'_>) -> Result<Self> {
-        let (binary, instance, ports) = match target {
+        let (binary, instance, ports, crtc) = match target {
             Target::Direct(port) => return Ok(Self::Direct(port)),
             Target::Indexed {
                 binary,
                 instance,
                 ports,
-            } => (binary, instance, ports),
+                crtc,
+            } => (binary, instance, ports, crtc),
         };
         let mut child = Command::new(binary)
-            .arg("--live")
+            .arg(if crtc { "--crtc" } else { "--live" })
             .arg(instance.to_string())
             .arg("250")
             .args(ports.iter().map(u16::to_string))

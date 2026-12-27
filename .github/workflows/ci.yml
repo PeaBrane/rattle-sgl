@@ -80,6 +80,10 @@ jobs:
             --frontend native/frontend/target/debug/rattle-dynamo)
           "${frontend[@]}"
           "${frontend[@]}" --qwen3-tools
+          checked="$RUNNER_TEMP/rattle-sgl-checked"
+          engine=("$checked/checked/sgl" "$checked/protocols/route")
+          .venv/bin/python -B -m tests.local_index "${engine[@]}" --frontend native/frontend/target/debug/rattle-dynamo
+          .venv/bin/python -B -m native.frontend.tests.indexed_tools "${engine[@]}" native/frontend/target/debug/rattle-dynamo
       - name: Remove the temporary build and reports
         if: always()
         run: rm -rf -- "${RUNNER_TEMP:?}/rattle-sgl-checked"
