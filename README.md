@@ -46,12 +46,14 @@ Lite can reuse Qwen KV pages. The private performance and distributed
 serving paths below target Qwen3-0.6B.
 
 The private [token server](docs/reactor.md) runs the scheduler inside
-the Rattle HTTP event loop. The existing OpenAI-compatible server uses
-asyncio and a scheduler subprocess. Both can dispatch batches to a
-BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
+the Rattle HTTP event loop. A [Rust frontend](docs/native.md) uses
+Dynamo's HTTP, OpenEngine gRPC, rendering and tokenizer libraries.
+Python can stay on the model side of this path. The original asyncio
+adapter and scheduler subprocess remain available for other modes.
 
 | Serving path | What it exercises |
 | --- | --- |
+| [Rust frontend](docs/native.md) | Dynamo frontend crates, a checked Rattle token host and a replaceable worker |
 | [Dynamo](docs/dynamo.md) | Stock Dynamo frontend, a custom token adapter and [ZeroMQ KV events](docs/kv-events.md) |
 | [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |

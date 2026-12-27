@@ -1,5 +1,9 @@
 # Rattle as a Dynamo worker
 
+For the standalone Rust server using Dynamo's frontend crates and OpenEngine
+v1 gRPC, see [the native path](native.md). This page covers the separate
+Dynamo runtime integration with KV event publishing.
+
 The [sidecar](../serving/dynamo_sidecar.py) is a separate Python process implementing
 [Dynamo 1.8.0's unified LLMEngine API](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/components/src/dynamo/common/backend/engine.py#L352-L379).
 The stock Dynamo frontend owns the OpenAI endpoints, templates, tokenization,

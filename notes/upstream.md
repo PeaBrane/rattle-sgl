@@ -47,4 +47,26 @@ buffers for Content-Length. Streaming SSE needs bounded incremental writes.
 [Daniel Morris's simulator](https://github.com/danieljohnmorris/rattle-async/blob/865e87cb3e71e3528260af290c93e3061da754b5/tests/test_six_modes.rt#L364-L465)
 is promising for partition and reset tests. Check [its Bazel target](https://github.com/danieljohnmorris/rattle-async/blob/865e87cb3e71e3528260af290c93e3061da754b5/crates/sim/BUILD.bazel#L4-L16)
 in a separate workspace since both async projects use the same module name.
-These transport candidates have only been reviewed at source level here.
+These Rattle transport candidates have only been reviewed at source level here.
+
+## Rust frontend integration
+
+- [Dynamo's engine trait](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/engine.rs#L582-L617)
+  accepts token prompts and returns an incremental stream with a cancellation
+  token. The [server package](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/Cargo.toml#L4-L22)
+  is unpublished, so the adapter pins a Git commit. It can reuse the server's
+  renderer, HTTP stack, incremental decoder and OpenEngine v1 RPCs.
+- [SGLang's Rust detokenizer](https://github.com/sgl-project/sglang/blob/17ca05074e16ab2540d00dc42689120f82128a2a/rust/sglang-server/src/tokenizer_manager/detokenizer.rs#L1-L25)
+  also uses Dynamo's decoder. The request identity must survive sharding.
+  An index or hash used for routing cannot establish stream ownership.
+- [TokenSpeed](https://github.com/lightseekorg/tokenspeed/blob/03e83fc1f2e598120666392e0149e6789629aea3/tokenspeed-engine/crates/ts-control/src/output.rs#L51-L65)
+  distinguishes a device-ended row from the output commit and remembers
+  aborts that precede registration. Here the private connection belongs to a
+  single attempt. Cancellation races with connect, submission and subsequent
+  reads. Dropping that connection lets the host fence outstanding work.
+- A [normal Dynamo finish](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/pipeline.rs#L548-L581)
+  can finalize pending decoder and parser output. Explicit cancellation
+  returns a stream error before that path. The upstream
+  [active request map](https://github.com/ai-dynamo/frontend-crates/blob/32c372be5f69f1478ae6918ef7ed50a1a2cf9b3f/server/src/pipeline.rs#L108-L137)
+  is keyed by public ID. Callers must keep IDs unique through final stream
+  disposal and any outstanding aborts.

@@ -11,8 +11,9 @@ each run. Their timings do not describe the public service.
 The [token server](../docs/reactor.md) runs the request registry,
 HTTP loop, bounded streams, scheduler, page tables and dispatch together.
 The Rust dialect connects the formal decisions to the registry and pool.
-The OpenAI-compatible adapter still uses Python for asyncio, HTTP,
-tokenization and the pipe driver. Torch and FlashInfer own the GPU kernels and
+The [Dynamo Rust frontend](../docs/native.md) adds HTTP, tokenization and
+OpenEngine gRPC to that executable. The separate asyncio adapter still
+uses Python for HTTP, tokenization and the pipe driver. Torch and FlashInfer own the GPU kernels and
 device buffers. The [scheduler contracts](scheduler.md) and
 [five protocol controllers](protocols.md) cover specific transitions.
 The [upstream review](upstream.md) records design choices and potential

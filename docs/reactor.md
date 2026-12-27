@@ -39,7 +39,8 @@ generation, allows pending cancellation and exits when outstanding work
 and buffered responses retire.
 
 The port handles one bounded request per connection and supports neither
-TLS nor chunked input. The [OpenAI-compatible API](http.md), the existing
+TLS nor chunked input. Use the [Rust frontend](native.md) for text or
+OpenEngine gRPC. The [asyncio API](http.md), the existing
 Dynamo adapter and the [ZeroGPU chat](../demo/README.md) remain separate.
 The new loop serves explicit tokens only.
 

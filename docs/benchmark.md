@@ -1,5 +1,19 @@
 # L4 streaming completion comparison
 
+This procedure targets the asyncio server. The [Rust frontend](native.md)
+is a separate configuration. Its first validation built a development
+binary, used 256 pages and 128-token chunks, and allowed EOS. The earlier
+comparison uses 512 pages, 512-token chunks on the Rattle side, and
+suppresses EOS. The pinned Rust completion stream also omits the usage
+event required by the harness. Do not reuse those latency ratios for it.
+
+For a new comparison, match the page and generation budgets across arms
+and validate identical prompt IDs, token counts and output before timing.
+Keep the existing count check or supply an independent exact count. A
+text delta can contain more than one token. Build the Rust frontend in
+release mode, include A/A controls, and report per-request mean time per
+output token separately from the distribution of individual token gaps.
+
 Run SGLang and Rattle against the same local Qwen3 weights and tokenizer on one
 L4, with distinct loopback ports. Keep both servers resident with enough GPU
 memory for both engines and their KV pools. The runner sends traffic to one
