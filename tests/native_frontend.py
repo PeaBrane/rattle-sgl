@@ -211,16 +211,42 @@ def verify_tools(port, host, worker):
     assert "".join(p["function"].get("arguments") or "" for p in parts) == '{"q":"雪"}'
     limited = turn(call, "length")
     assert limited[-1]["finish_reason"] == "length" and not fragments(limited), limited
-    invalid = turn(call + b"<tool_call>{")
-    assert not fragments(invalid) and invalid[-1]["finish_reason"] != "tool_calls", invalid
-    pair = turn(call + b"\n" + call, stream=False)
+
+    # A valid first call must stay private even if the parser drops or repairs the second.
+    for second in (
+        b"<tool_call>{",
+        b'<tool_call>{"name":"f"}</tool_call>',
+        b'<tool_call>{"name":"f","arguments":{"q":"a","q":"b"}}</tool_call>',
+    ):
+        data = call + b"\n" + second
+        invalid = turn(data, stream=False)
+        assert invalid["finish_reason"] != "tool_calls" and not invalid["message"].get("tool_calls"), invalid
+        events = turn(data)
+        assert not fragments(events) and all(c.get("finish_reason") != "tool_calls" for c in events), events
+
+    data = call + b'\n<tool_call>{"name":"f","arguments":{"q":"sun"}}</tool_call>'
+    expected = ('{"q":"雪"}', '{"q":"sun"}')
+    pair = turn(data, stream=False)
     a, b = pair["message"]["tool_calls"]
-    assert pair["finish_reason"] == "tool_calls" and a["id"] != b["id"], pair
-    for item in (a, b):
-        assert item["function"] == {"name": "f", "arguments": '{"q":"雪"}'}, item
+    assert pair["finish_reason"] == "tool_calls" and a["id"] and b["id"] and a["id"] != b["id"], pair
+    for item, raw in zip((a, b), expected, strict=True):
+        assert item["function"] == {"name": "f", "arguments": raw}, item
+
+    streamed = turn(data)
+    assert [c.get("finish_reason") for c in streamed if c.get("finish_reason")] == ["tool_calls"], streamed
+    parts = fragments(streamed)
+    assert {part["index"] for part in parts} == {0, 1}, parts
+    ids = set()
+    for index, raw in enumerate(expected):
+        group = [part for part in parts if part["index"] == index]
+        assert group[0]["id"] and group[0]["function"]["name"] == "f", group
+        assert all(not p.get("id") and not p["function"].get("name") for p in group[1:]), group
+        assert "".join(p["function"].get("arguments") or "" for p in group) == raw, group
+        ids.add(group[0]["id"])
+    assert len(ids) == 2, parts
     tail = turn("雪".encode())
     assert deltas(tail, "content") == "雪" and not fragments(tail), tail
-    stats = reactor.wait_metrics(host, **reactor.IDLE, cancelled=3, terminals=12)
+    stats = reactor.wait_metrics(host, **reactor.IDLE, cancelled=3, terminals=18)
     print("Hermes tool and reasoning publication, UTF-8, cancellation and recovery passed", json.dumps(stats))
 
 
@@ -253,13 +279,15 @@ def run(binary, frontend, tools=False):
                         except ConnectionRefusedError:
                             assert server.poll() is None and monotonic() < deadline
                             sleep(0.05)
+                    assert reactor.request_json(port, "GET", "/ready") == {"status": "ready"}
                     verify(port, host, worker)
                     verify_grpc(port, host, worker)
                     if tools:
                         verify_tools(port, host, worker)
                     assert server.poll() is None
-                reactor.request_json(host, "POST", "/drain", status=202)
-                assert engine.wait(timeout=5) == 0
+                    reactor.request_json(host, "POST", "/drain", status=202)
+                    assert engine.wait(timeout=5) == 0
+                    assert reactor.request_json(port, "GET", "/ready", status=503) == {"status": "not_ready"}
 
 
 if __name__ == "__main__":

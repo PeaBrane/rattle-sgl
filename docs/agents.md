@@ -1,94 +1,78 @@
 # OpenAI Agents SDK compatibility
 
-The smoke test connects the OpenAI Agents SDK's Chat Completions provider to
-Rattle's opt-in local endpoint. The application owns the agent loop, tool
-execution and tool permissions. The server renders Qwen chat history, schedules
-model generation and returns tool calls through `/v1/chat/completions`.
+The unmodified OpenAI Agents SDK calls the [Rust frontend](native.md) at
+`/v1/chat/completions`. The checked Rattle host schedules Qwen3-0.6B and
+commits generated tokens. The SDK owns the agent loop and executes one
+in-memory fixture with no external access. The public chat has no tools.
+
+This integration supports **automatic tool choice only**. The test offers
+one non-strict function and asks the model to call it with `/no_think` and
+a 128-token limit. The model generates the entire tool envelope. The
+frontend does not enforce schema constraints, named or required choices,
+or single-call restrictions. Clients must authorize each call and validate
+its arguments before execution.
 
 ## Run the real-model smoke test
 
-Build the checked scheduler, then start the service on a CUDA machine with the
-[Qwen backend and local weights](http.md). Use a dedicated loopback instance so
-the scheduler counters describe this test. Run the server with EOS enabled.
-
-```sh
-.venv/bin/python -m serving.http_server --chat --binary /path/to/sgl \
-  --model /path/to/Qwen3-0.6B --served-model-name Qwen3-0.6B --port 8000
-```
-
-In the project worktree, install the optional client dependencies from the
-configured package registry. With the server running, use the exact served model
-name in the client command.
+On a CUDA machine, prepare a [checked host](build.md), the
+[frontend binary](native.md) and a local Qwen3-0.6B directory. Install the
+optional client dependencies in the project worktree. The harness starts
+the PyTorch worker, host and private frontend with `--qwen3-tools`. It runs
+the ordinary and speculative hosts sequentially on one GPU.
 
 ```sh
 uv pip install --python .venv/bin/python \
   'openai-agents==0.30.0' 'openai==3.69.1' 'httpx2==2.12.0'
-.venv/bin/python -m tests.agent_client --port 8000 --model Qwen3-0.6B
-```
-
-The client uses `Runner.run()` and `Runner.run_streamed()`. Use `--mode json` or
-`--mode stream` to run one variant. During execution, the client uses only the
-specified loopback port, disables tracing and proxies, and supplies a dummy key.
-The fixture tool reads one synthetic record held in memory. It has no access to
-external services, files or commands.
-
-Each variant starts with a fresh numeric fixture value. The first model turn
-must produce a valid fixture lookup. The SDK executes it once and sends the
-matching call ID and value on the second turn. The second model answer must
-contain that value, which was absent from the first request. The streaming
-variant also requires argument and text deltas. Each successful run prints a
-JSON line with the call ID, fixture result, answer, per-turn token usage and
-scheduler counter changes. Cleanup requires zero active and waiting requests,
-zero pinned and committed pages, and no forward in progress. Unpinned prefix
-cache entries can remain after completion.
-
-The [GPU runner](../tools/agent_test.py) passed both transports on the
-default batch worker and on the speculative worker. See the
-[reproduction commands](../notes/protocols.md#reproduction).
-For the required single call, the prompt supplies the opening JSON syntax.
-The client requires the sole tool by name. The model generates that name,
-the arguments and the closing syntax. The run does not measure spontaneous
-tool selection or establish that a draft token inside a call was rolled back.
-The smoke test covers one fixture call and its follow-up on the named model.
-Tool prompting and parsing in the HTTP adapter and tool execution in the Python
-SDK are runtime boundaries around the checked Rattle scheduler. Parallel calls,
-malformed model output, cancellation and speculative rollback need dedicated
-protocol tests. Broader harness and API compatibility requires separate runs.
-
-[Pinned Agents SDK release](https://github.com/openai/openai-agents-python/releases/tag/v0.30.0) ·
-[Chat Completions adapter](https://github.com/openai/openai-agents-python/blob/v0.30.0/src/agents/models/openai_chatcompletions.py)
-
-## Private Rust frontend experiment
-
-For a separate run against the [native frontend](native.md), use a matching
-Qwen3-0.6B directory, a current checked host and the same SDK dependencies.
-This command starts the worker, host and private frontend. Reserve one GPU.
-Use `--native base` or `--native spec` to select only one host mode.
-
-```sh
 .venv/bin/python -B -m tests.native_agents --binary "$BINARY" --frontend "$FRONTEND" \
   --model "$MODEL_DIR" --native both
 ```
 
-The [GPU runner](../tools/agent_test.py) accepts the same `--native` and
-`--frontend` flags with `--binary` and a fresh `--out` directory. It checks
-the frontend's adjacent compatibility receipt and the host's verdict file.
-Use a single host which implements both `--serve` and `--serve-spec`.
-The older `--spec` argument selects the Python server's standalone controller.
+Both launchers default to `--native base`. Select `--native spec` for the
+speculative host alone. The [Modal runner](../tools/agent_test.py) requires
+`--frontend`, an adjacent `receipt.json` identifying the compatible frontend
+by SHA-256, a matching host `.verdict` and a fresh output directory. It uses
+a remote L4 and incurs GPU usage.
 
-This run uses the model's template, a direct request to call the tool,
-`/no_think`, auto choice and a 128-token limit. The prompt supplies no
-opening tool JSON. The client checks the exact arguments before executing
-the one in-memory fixture. The Rust frontend does not enforce schemas or
-tool choice. The SDK test requires two complete responses, matching tool
-IDs, positive usage, the fresh number in the answer, prefix hits and zero
-outstanding host work. It inspects SSE through `[DONE]` while forwarding the
-original bytes to the SDK. The speculative run also requires host proposals.
-Those aggregate counters cannot locate an accepted or rejected draft within
-a specific tool call. This experiment has separate evidence from the Python
-server results above.
+```sh
+modal run tools/agent_test.py --binary "$BINARY" --frontend "$FRONTEND" \
+  --native both --out results/sdk-native
+```
 
-### Native SDK result
+For an already running, dedicated instance, pass the frontend port and
+the token host port serving `/metrics`. Add `--native-spec` for
+the speculative host. Use `--mode json` or `--mode stream` for one transport.
+
+```sh
+.venv/bin/python -m tests.agent_client --port 9020 --host-port 9010 --model Qwen3-0.6B
+```
+
+## What the test checks
+
+The client uses `Runner.run()` and `Runner.run_streamed()` with tracing and
+proxies disabled, a dummy key and only the specified loopback routes.
+Each run starts with a fresh number absent from the first request. The
+[wire probe](../tests/native_wire.py) forwards the original bytes to the
+SDK and checks the call ID, name, exact arguments, successful `tool_calls`
+finish and, for SSE, `[DONE]` before allowing the lookup. Duplicate JSON
+keys invalidate the exchange.
+
+The SDK must execute the fixture once, append the matching call ID and
+result to the conversation, then return that number in the model's answer.
+The streaming variant also reconstructs the arguments and answer from
+deltas. Each successful run prints a JSON line with both turns' usage and
+wire summaries, prefix hits, and host counters showing zero outstanding
+work. The speculative run also requires proposals. Aggregate counters
+cannot locate an accepted or rejected draft inside a particular call.
+
+The [scripted frontend checks](native.md#private-qwen3-tool-publication-experiment)
+exercise parallel calls, malformed second calls and cancellation on the
+direct and indexed paths. These use a controlled worker. Rendering, parsing,
+JSON validation and SDK execution remain trusted runtime boundaries.
+
+[Pinned Agents SDK release](https://github.com/openai/openai-agents-python/releases/tag/v0.30.0) ·
+[Chat Completions adapter](https://github.com/openai/openai-agents-python/blob/v0.30.0/src/agents/models/openai_chatcompletions.py)
+
+## Recorded native SDK result
 
 `sdkNative1` passed all four combinations of JSON or SSE and ordinary
 or speculative serving. It used the unmodified Agents SDK 0.30.0,
@@ -100,7 +84,7 @@ Each host finished with four terminal decisions, 688 reused prompt tokens
 and zero live tickets, pins or commitments. The speculative host proposed
 92 tokens and accepted 28 across its four generations.
 
-The run used the [native Rust frontend](native.md) with its opt-in Qwen
-parser and the [checked host](../notes/scheduler.md#validation-record).
-The controlled fixture has no external access. Web search and arbitrary
-tool execution are absent from the public chat.
+The [older SDK runs](../notes/protocols.md) used the retired Python
+`--chat` server and standalone `--spec` controller option. They forced a
+named tool and supplied the opening JSON syntax. Keep those results
+separate from the native automatic-choice run.

@@ -1,6 +1,10 @@
-//! Conservative Qwen3 framing policy on top of Hermes. Require a suffix of
-//! explicit calls, not a recovered call, a quoted nested marker or a tool
-//! invocation inside reasoning. Hermes owns the JSON grammar and deltas.
+//! Check the original Qwen3 envelopes independently of Hermes' recovery rules.
+use serde::Deserialize;
+use serde::de::{Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use std::collections::HashSet;
+use std::fmt;
+
 const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
 
@@ -10,34 +14,104 @@ fn clear(s: &str) -> bool {
         .any(|reserved| s.contains(reserved))
 }
 
-pub fn matches_batch(source: &str, count: usize) -> bool {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Call<'a> {
+    pub name: String,
+    #[serde(borrow)]
+    pub arguments: &'a RawValue,
+}
+
+// A serde_json::Value map silently replaces duplicate keys. Check each map
+// while reading it, including keys and strings with escaped delimiters.
+struct CheckedValue;
+
+impl<'de> Deserialize<'de> for CheckedValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for CheckedValue {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an unambiguous JSON argument value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !clear(&key) || !seen.insert(key) {
+                return Err(M::Error::custom("reserved or duplicate argument key"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<Self, E> {
+        if !clear(value) {
+            return Err(E::custom("reserved argument delimiter"));
+        }
+        Ok(self)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E: Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E: Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E: Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E: Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
+pub(super) fn parse_batch(source: &str) -> Option<Vec<Call<'_>>> {
     let mut answer = source.trim_start();
     if let Some(after) = answer.strip_prefix("<think>") {
-        let Some((thought, rest)) = after.split_once("</think>") else {
-            return false;
-        };
+        let (thought, rest) = after.split_once("</think>")?;
         if !clear(thought) {
-            return false;
+            return None;
         }
         answer = rest;
     }
-    let Some(start) = answer.find(OPEN) else {
-        return false;
-    };
-    if count == 0 || !clear(&answer[..start]) {
-        return false;
+    let start = answer.find(OPEN)?;
+    if !clear(&answer[..start]) {
+        return None;
     }
     let mut suffix = &answer[start..];
-    for _ in 0..count {
-        let Some((body, rest)) = suffix.strip_prefix(OPEN).and_then(|s| s.split_once(CLOSE)) else {
-            return false;
-        };
-        if body.trim().is_empty() || !clear(body) {
-            return false;
+    let mut calls = Vec::new();
+    while !suffix.is_empty() {
+        let (body, rest) = suffix.strip_prefix(OPEN)?.split_once(CLOSE)?;
+        if !body.trim_start().starts_with('{') || !clear(body) {
+            return None;
         }
+        let call: Call<'_> = serde_json::from_str(body).ok()?;
+        let raw = call.arguments.get();
+        if call.name.is_empty()
+            || !clear(&call.name)
+            || !raw.starts_with('{')
+            || serde_json::from_str::<CheckedValue>(raw).is_err()
+        {
+            return None;
+        }
+        calls.push(call);
         suffix = rest.trim_start();
     }
-    suffix.is_empty()
+    Some(calls)
 }
 
 #[cfg(test)]
@@ -47,18 +121,15 @@ mod tests {
     const CALL: &str = r#"<tool_call>{"name":"f","arguments":{"q":"雪"}}</tool_call>"#;
 
     #[test]
-    fn every_truncated_second_envelope_fails_as_one_or_two() {
+    fn every_truncated_second_envelope_invalidates_the_batch() {
         let first = format!(" <think>京都</think>ok{CALL}\n");
-        assert!(matches_batch(&first, 1));
+        assert_eq!(parse_batch(&first).unwrap().len(), 1);
         for (i, _) in CALL.char_indices().skip(1) {
             let partial = format!("{first}{}", &CALL[..i]);
-            assert!(!matches_batch(&partial, 1), "silent drop at {i}");
-            assert!(!matches_batch(&partial, 2), "implicit repair at {i}");
+            assert!(parse_batch(&partial).is_none(), "implicit repair at {i}");
         }
         let full = format!("{first}{CALL}");
-        assert!(matches_batch(&full, 2));
-        assert!(!matches_batch(&full, 1));
-        assert!(!matches_batch(&full, 3));
+        assert_eq!(parse_batch(&full).unwrap().len(), 2);
     }
 
     #[test]
@@ -72,7 +143,7 @@ mod tests {
             CALL.replace("雪", "<tool_call>"),
             CALL.replace("雪", "\u{fffd}"),
         ] {
-            assert!(!matches_batch(&text, 1), "{text}");
+            assert!(parse_batch(&text).is_none(), "{text}");
         }
     }
 }

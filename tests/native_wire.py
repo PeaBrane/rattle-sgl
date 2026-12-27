@@ -8,6 +8,17 @@ import httpx2
 IDLE = ("active", "waiting", "pinned", "committed", "inflight")
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key in SDK exchange")
+    return obj
+
+
+def decode_json(raw):
+    return json.loads(raw, object_pairs_hook=_unique_object)
+
+
 class Capture(httpx2.AsyncByteStream):
     def __init__(self, stream):
         self.stream = stream
@@ -26,11 +37,11 @@ class Capture(httpx2.AsyncByteStream):
 
 def decode(data, stream):
     if not stream:
-        return [json.loads(data)]
+        return [decode_json(data)]
     lines = [line[5:].strip() for line in data.splitlines() if line.startswith(b"data:")]
     if not lines or lines.pop() != b"[DONE]":
         raise RuntimeError("incomplete SSE response")
-    return [json.loads(line) for line in lines]
+    return [decode_json(line) for line in lines]
 
 
 def check_turn(frames, reason, usage, call_id):
@@ -78,7 +89,7 @@ class Probe:
         check_turn(frames, "tool_calls", None, parts[0]["id"])
         names = [part["function"]["name"] for part in parts if part["function"].get("name")]
         raw = "".join(part["function"].get("arguments") or "" for part in parts)
-        if names != [name] or json.loads(raw) != arguments:
+        if names != [name] or decode_json(raw) != arguments:
             raise RuntimeError("wire call does not match the permitted fixture")
 
     async def idle(self, http):

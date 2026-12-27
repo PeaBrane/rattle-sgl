@@ -48,6 +48,12 @@ curl -N -H 'Content-Type: application/json' --data \
   http://localhost:9020/v1/completions
 ```
 
+Use `GET /ready` for admission readiness. The frontend probes a token host
+with a one-second deadline and returns 503 when the probe fails. Indexed
+mode asks its local index for a candidate first. Neither probe consumes a
+generation ID. The model list and `/health` can remain available after a
+host exits.
+
 The private pilot supports single-prompt greedy generation with up to
 1,024 prompt tokens and 128 output tokens. Server metadata reports eight
 running rows, 1,024 batched tokens and 256 blocks of 16 tokens. Use the
@@ -68,7 +74,10 @@ The [adapter](../native/frontend/src/tool_turn.rs) streams text and
 reasoning separately until the first tool fragment. It holds that fragment
 and the rest of the turn for the host's successful EOS and complete stream
 trailer. It requires explicit closing tags, consecutive indexes, offered
-names, object arguments and parser completion for every call. Only then
+names and parser completion for every call. Each envelope must contain
+exactly `name` and an `arguments` object. Duplicate keys at any depth,
+embedded control delimiters or a mismatch with staged argument bytes
+invalidate the entire batch. Only then
 does Dynamo receive the original argument deltas and assign IDs. A length
 limit discards held calls. Cancellation is an engine error or a dropped
 stream, so the parser cannot normally flush its tail. Bytes committed
@@ -135,13 +144,13 @@ The harness launches both servers and the PyTorch worker itself.
 
 ## Validation
 
-`modesNative6` built the pinned frontend with Cargo on Linux and reproduced
-the `frontNative4` binary byte for byte. Nine Rust
-tests passed. The live harness separately ran the gRPC Abort test that
-the standalone suite skips. Direct and indexed clients exercised JSON,
-SSE, gRPC, cancellation and recovery. The tool fixture fed split UTF-8
-bytes, held completion across Stop, tried a truncated second call and
-checked distinct IDs on a valid pair. These were scripted worker outputs.
+Eleven Rust tests passed on Linux. The live harness separately ran the
+gRPC Abort test that the standalone suite skips. Direct and indexed
+clients exercised JSON, SSE, gRPC, cancellation and recovery. With a
+scripted worker, a malformed second call suppressed the first as well.
+The fixture covered missing arguments, duplicate keys, truncation, split
+UTF-8 and two valid calls with distinct IDs and argument values. The
+frontend also returned 503 for readiness after the token host exited.
 
 Run the [combined test](../native/frontend/tests/indexed_tools.py) with
 the checked route executable next to its verdict.

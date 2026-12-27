@@ -3,7 +3,7 @@
 //! Only replay a validated sequence of original deltas after a successful Rattle stop.
 mod envelopes;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use dynamo_parsers_v2::{
     MalformedToolCallPolicy, Tool, ToolCallPolicy, UnifiedParser, UnifiedParserEvent as Event,
     UnifiedParserInit, UnifiedParserOutput as Output, create_unified_parser_for_family,
@@ -116,43 +116,43 @@ impl UnifiedParser for Turn {
 }
 
 fn validate(pending: &Output, offered: &[String], source: &str) -> Result<()> {
+    let calls = envelopes::parse_batch(source).context("invalid Qwen3 tool envelopes")?;
     let mut index = 0;
-    let mut open = false;
+    let mut remaining = None;
     for event in &pending.events {
         match event {
             Event::ToolCall(delta) => {
                 ensure!(delta.tool_index == index, "out-of-order tool call");
-                if open {
+                let raw = if let Some(rest) = remaining {
                     ensure!(delta.name.is_none(), "duplicate tool name");
+                    rest
                 } else {
+                    let call = calls.get(index).context("unexpected extra tool call")?;
                     ensure!(
-                        delta
-                            .name
-                            .as_ref()
-                            .is_some_and(|name| !name.is_empty() && offered.contains(name)),
-                        "tool unavailable"
+                        delta.name.as_ref() == Some(&call.name) && offered.contains(&call.name),
+                        "tool unavailable or name mismatch"
                     );
-                }
-                open = !delta.complete;
-                if !open {
+                    call.arguments.get()
+                };
+                let rest = raw
+                    .strip_prefix(delta.arguments.as_str())
+                    .context("tool argument mismatch")?;
+                if delta.complete {
+                    ensure!(rest.is_empty(), "incomplete tool arguments");
                     index += 1;
+                    remaining = None;
+                } else {
+                    remaining = Some(rest);
                 }
             }
-            Event::Text(_) | Event::Reasoning(_) if !open => {}
+            Event::Text(_) | Event::Reasoning(_) if remaining.is_none() => {}
             _ => anyhow::bail!("abandoned or interrupted tool call"),
         }
     }
-    ensure!(index > 0 && !open, "missing tool completion");
     ensure!(
-        envelopes::matches_batch(source, index),
-        "ambiguous tool framing"
+        index == calls.len() && remaining.is_none(),
+        "missing tool completion"
     );
-    for args in pending.tool_arguments_raw().values() {
-        ensure!(
-            serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object()),
-            "expected JSON object arguments"
-        );
-    }
     Ok(())
 }
 
@@ -228,6 +228,49 @@ mod tests {
             let mut p = parser();
             feed(p.as_mut(), &[CALL, &invalid]);
             assert!(p.finish_at_eos().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn no_repaired_or_ambiguous_second_call() {
+        for body in [
+            r#"{"name":"lookup"}"#,
+            r#"{"name":"lookup","parameters":{}}"#,
+            r#"{"name":"lookup","arguments":{},"id":"fake"}"#,
+            r#"{"name":"lookup","arguments":{},"arguments":{}}"#,
+            r#"{"name":"lookup","arguments":{"x":1,"x":2}}"#,
+            r#"{"name":"lookup","arguments":{"items":[{"x":1,"\u0078":2}]}}"#,
+            r#"{"name":"lookup","arguments":{"\u003cthink>":true}}"#,
+            r#"{"name":"lookup","arguments":{"items":["\u003c/tool_call>"]}}"#,
+            r#"{"name":"lookup","arguments":{"x":"\u003c|im_end|>"}}"#,
+            r#"{"name":"lookup","arguments":{"x":"\ufffd"}}"#,
+        ] {
+            let mut p = parser();
+            feed(p.as_mut(), &[CALL, "<tool_call>", body, "</tool_call>"]);
+            assert!(p.finish_at_eos().is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn staged_deltas_must_match_each_raw_call() {
+        let args = r#"{ "items": [null, -1, true, {"x":1}, {"x":"\u96ea"}] }"#;
+        let second =
+            format!("<tool_call>\n{{\"name\":\"lookup\", \"arguments\": {args} }}\n</tool_call>");
+        let mut p = parser();
+        feed(p.as_mut(), &[CALL, &second]);
+        let staged = p.finish_at_eos().unwrap();
+        assert_eq!(staged.tool_arguments_raw()[&1], args);
+
+        let offered = ["lookup".into(), "other".into()];
+        let source = format!("{CALL}{second}");
+        for changed in [
+            source.replacen("lookup", "other", 1),
+            source.replace("1e3", "1000"),
+            source.replace("-1", "-12"),
+            format!("{source}{CALL}"),
+            CALL.to_owned(),
+        ] {
+            assert!(validate(&staged, &offered, &changed).is_err(), "{changed}");
         }
     }
 
