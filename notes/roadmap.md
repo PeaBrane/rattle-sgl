@@ -1,0 +1,79 @@
+# Roadmap for verified online serving
+
+The current demo runs Qwen3-0.6B on one L4. A private loopback client
+exercises the live HTTP service in the same Modal job, then the job
+exits. There is no persistent deployment.
+
+Rattle currently owns the queue, continuous scheduling, admission, cache
+metadata, page tables, cancellation and completion decisions. Python
+owns asyncio, HTTP, tokenization, the pipe driver, GPU dispatch, sampling
+and test orchestration. Torch and FlashInfer own the GPU kernels and
+device buffers. The [proof boundary](scheduler.md) stops at selected
+scheduler functions. The following are proposed milestones.
+
+## 1. Single-device serving and hybrid state
+
+Move the HTTP lifecycle, async transport and dispatch state machine into
+Rattle incrementally. Check the existing standard library and AnTT hooks
+before adding custom infrastructure. Preserve the transcript runner as a
+differential test during migration. Keep device kernels behind a narrow
+worker interface. Check their results against independent references and
+verify the control protocol that determines when their outputs are safe
+to use. Proving the CUDA kernels is outside this roadmap.
+
+Connect the capacity proof to an invariant over the actual page forest.
+Show that every outstanding reservation can find a free or evictable
+page. Prove a decreasing bound on older work ahead of an accepted
+request under fair scheduling, finite demand and eventual forward
+acknowledgements. Before overcommitting, bound retractions and prevent
+them from repeatedly undoing the last progress of an older request.
+Exercise repeated prompts, exact fits, saturated queues and cancellation
+while transfers are in flight.
+
+Target the text path of [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/config.json)
+with real weights. Pair full-attention KV pages with immutable recurrent
+checkpoints. At a fork, choose the longest prefix recoverable for **all**
+layers along the same token lineage. Either resume the consistent pair or
+replay from a common earlier point. Bound replay only under explicit
+checkpoint retention. For append-only continuation with the terminal
+checkpoint and corresponding KV retained, test full reuse.
+
+For asynchronous GPU and CPU tiers, distinguish in-flight copies from
+durable replicas. Retain the source pin until acknowledgement. Exercise
+late copy completion, cancellation, eviction and generation reuse on
+hardware. Compare resumed logits against cold execution on the same fork.
+
+## 2. Two-way tensor parallelism
+
+Use one authoritative leader and versioned batch plans. Require both
+ranks to execute the same collective sequence. Retire a cancellation at
+an agreed boundary, with no early reuse. Inject duplicated messages,
+reordering and delayed ranks. Prove safety separately from progress,
+which needs healthy ranks, eventual delivery or retries, fair scheduling
+and terminating device work and collectives.
+
+## 3. Replicas and routing
+
+Start with static membership, per-worker incarnation IDs and sticky
+fallback. Route by queue pressure and estimated GPU and CPU prefix hits.
+Compare a Rattle router with Dynamo's standalone indexer or routing
+components on identical traces. Treat events as hints. The serving
+worker must revalidate a hit even after lost, stale, duplicated or
+reordered events. Test eventual convergence after traffic stabilizes and
+a complete reconciliation succeeds. Leave discovery, consensus and
+remote pooling for a separate reliability target.
+
+## 4. Separate prefill and decode workers
+
+Fence transfers with request and allocation generations. Establish a
+single commit point for ownership and require an acknowledgement before
+recycling pages. Cancel on both sides of that boundary. Model the smallest
+interleavings, replay counterexamples deterministically and inject real
+transfer failures before publishing a live demo.
+
+Stretch goals include speculative or DFlash rollback with exactly-once
+commit and a mixture-of-experts path. Report reduced models or synthetic
+weights as architecture exercises. Reserve model-serving claims for
+validated real weights. For every milestone keep the reference workload,
+offered load, output checks and control run together and publish the
+regressions alongside any gains.

@@ -66,3 +66,57 @@ pub fn needed(prompt: usize, limit: usize, width: usize) -> Option<usize>
     let tokens = prompt + decode;
     Some(1 + (tokens - 1) / width)
 }
+
+/// Committed includes pinned pages plus all remaining private suffixes.
+/// Each hit not already shared adds a pin. Only the suffix adds debt.
+#[total]
+pub fn reserve_prefix(
+    capacity: usize, committed: usize, pinned: usize,
+    demand: usize, hits: usize, shared: usize,
+) -> Option<usize>
+    ensures sound {
+        (n : ℕ) → result ≡ Some n →
+        (shared ≤ hits) × (hits ≤ demand) × (shared ≤ pinned) ×
+        (pinned ≤ committed) × (committed ≤ n) × (n ≤ capacity)
+    }
+    ensures charge {
+        (n : ℕ) → result ≡ Some n →
+        (n + shared ≡ committed + demand) ×
+        (pinned + (hits - shared) + ((committed - pinned) + (demand - hits)) ≡ n)
+    }
+    ensures complete {
+        shared ≤ hits → hits ≤ demand → shared ≤ pinned → pinned ≤ committed →
+        committed + (demand - shared) ≤ capacity →
+        result ≡ Some (committed + (demand - shared))
+    }
+    ensures idle {
+        committed ≡ 0 → pinned ≡ 0 → shared ≡ 0 → hits ≤ demand → demand ≤ capacity →
+        result ≡ Some demand
+    }
+{
+    if shared > hits || hits > demand || shared > pinned || pinned > committed {
+        return None;
+    }
+    reserve(capacity, committed, demand, shared)
+}
+
+/// Convert one reserved private page into a distinct pin, keeping commitment fixed.
+#[total]
+pub fn consume(capacity: usize, committed: usize, pinned: usize) -> Option<usize>
+    ensures complete {
+        pinned < committed → committed ≤ capacity → result ≡ Some (pinned + 1)
+    }
+    ensures slot {
+        (n : ℕ) → result ≡ Some n →
+        (pinned < capacity) × (n ≡ pinned + 1) × (n ≤ committed) × (committed ≤ capacity)
+    }
+    ensures conserved {
+        (n : ℕ) → result ≡ Some n →
+        (n + (committed - n) ≡ committed) × ((committed - n) + 1 ≡ committed - pinned)
+    }
+{
+    if pinned >= committed || committed > capacity {
+        return None;
+    }
+    Some(pinned + 1)
+}

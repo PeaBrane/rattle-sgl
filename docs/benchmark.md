@@ -34,16 +34,26 @@ pairs, 16 measured requests at concurrency 8, roughly 256 prompt tokens, and
 12 A/B pairs with 32 requests, concurrency 8, roughly 512 prompt tokens, and 32
 output tokens. Fix any overrides and the decision thresholds before the run.
 
+The Modal `confirm` mode runs that primary schedule, then a separate short
+workload with seed 44, roughly 256 prompt tokens and 8 generated tokens.
+Its results live in `streamShort`. It keeps the same servers resident and
+uses a 90-second client timeout for both schedules. The command reports
+failure if either schedule fails. `gpu-http.json` records the live prefix,
+cancellation and health checks before SGLang starts.
+
 ## Workload and controls
 
 Each pair replays the same ordered text prompts at a fixed closed-loop
 concurrency. Half the prompts alternate between two shared prefix families.
 The other half start with their own prefix. Each arm warms with a separate
-prompt set at the same concurrency and then flushes the prefix cache before
+prompt set of twice the concurrency to exercise prefix hits during warmup.
+The client then flushes the prefix cache before
 timing. Requests within the measured arm can reuse prefixes. Prompt structure
 is authored. The usage data includes observed cache counts when the server
 provides them. Request dispatch order is matched, and the arrival and batch
-timing at the servers can differ.
+timing at the servers can differ. A candidate metrics snapshot after each
+timed batch checks for pending work, leaked pins and missing cache hits.
+Check the SGLang logs for cache-flush success and actual cached tokens.
 
 The A/A control uses the SGLang endpoint for both arms and runs before A/B.
 Confirmation balances forward and reverse arm orders within each phase with

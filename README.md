@@ -8,6 +8,13 @@ a BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
 Start with [the checked Linux build](docs/build.md), then run the
 [CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
 The same scheduler drives the checksum mock and real GPU executor.
+See the [measurement notes](notes/measurements.md) for the matched SGLang runs.
+The [roadmap](notes/roadmap.md) lists future targets and current runtime boundaries.
+
+This is an independent experiment. [rattle-vllm](https://github.com/ShuoRaa/rattle-vllm)
+is another Rattle inference engine. [Triton Guard](https://github.com/tgghzyh/triton-guard)
+checks inference histories. The focus here is contracts on the scheduler
+transitions that serve live requests.
 
 ## What is checked
 

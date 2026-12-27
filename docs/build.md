@@ -3,6 +3,9 @@
 Run these commands from this repository with a prepared Rattle checkout. Both
 scripts take the checkout path and a **new** output directory. The parent of
 that directory must already exist. Neither script edits the upstream checkout.
+Optionally set `RATTLE_CACHE_DIR` to an absolute, trusted Bazel cache directory
+to reuse dependency downloads and build actions between trials. Leave it
+unset for a cold build.
 
 ```bash
 RATTLE=/path/to/rattle-checkout
@@ -18,7 +21,7 @@ weights, Python environment, or cloud account.
 
 ## Prepare the toolchain
 
-Use x86-64 Linux with AVX2, Bash 4 or newer, Git, GNU tar, GNU coreutils,
+Use x86-64 Linux with AVX2, Bash 4.4 or newer, Git, GNU tar, GNU coreutils,
 awk, diffutils and the upstream build dependencies. The reference environment
 uses Rust 1.90.0 with the `x86_64-unknown-linux-musl` target, binutils,
 `file`, musl-tools and zstd. Allow an executable temporary filesystem and

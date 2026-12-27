@@ -10,7 +10,7 @@ mod prefix;
 mod progress;
 
 use std::fmt::Write as FmtWrite;
-use std::io::{stdin, stdout, Write};
+use std::io::{stdin, stdout, BufRead, Read, Write};
 
 struct Request {
     id: u64,
@@ -84,12 +84,14 @@ impl Scheduler {
         n
     }
 
-    fn admit_fifo(&mut self) {
+    fn admit_fifo(&mut self) -> usize {
         let mut used = self.committed();
         while self.active.len() < self.limit && !self.waiting.is_empty() {
             let (table, credit) = self.pool.lookup(&self.waiting[0].tokens);
-            let Some(next) = admit::reserve(self.pool.refs.len(), used,
-                                            self.waiting[0].demand, credit) else {
+            let Some(next) = admit::reserve_prefix(
+                self.pool.refs.len(), used, self.pool.pinned,
+                self.waiting[0].demand, table.len(), credit,
+            ) else {
                 break;
             };
             let mut r = self.waiting.remove(0);
@@ -104,11 +106,12 @@ impl Scheduler {
         }
         assert_eq!(used, self.committed());
         assert!(self.waiting.is_empty() || !self.active.is_empty());
+        used
     }
 
     fn plan(&mut self, out: &mut String) {
         assert!(self.active.iter().all(|r| r.ticket == 0));
-        self.admit_fifo();
+        let committed = self.admit_fifo();
         write!(out, "{}", self.active.len()).unwrap();
         for r in &mut self.active {
             let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
@@ -117,7 +120,10 @@ impl Scheduler {
             r.ticket = self.serial;
             r.issued = r.ready + n;
             while r.table.len() * self.pool.width < r.issued {
+                let next = admit::consume(self.pool.refs.len(), committed, self.pool.pinned)
+                    .expect("missing reserved page");
                 r.table.push(self.pool.allocate());
+                assert_eq!(next, self.pool.pinned);
             }
             assert!(r.table.len() <= r.demand);
             write!(out, " {} {} {} {} {}", r.id, r.ticket, r.ready, r.table.len(), n).unwrap();
@@ -166,11 +172,12 @@ impl Scheduler {
     }
 }
 
-// Trusted, private line protocol. Read one command per round trip.
+// Trusted private pipe. Binary payloads immediately follow their header newline.
 fn main() {
-    let mut lines = stdin().lines();
-    let Some(first) = lines.next() else { return; };
-    let args: Vec<usize> = first.unwrap().split_whitespace()
+    let mut reader = stdin().lock();
+    let mut input = String::new();
+    if reader.read_line(&mut input).unwrap() == 0 { return; }
+    let args: Vec<usize> = input.split_whitespace()
         .map(|s| s.parse::<usize>().unwrap()).collect();
     assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
     let mut scheduler = Scheduler {
@@ -178,12 +185,29 @@ fn main() {
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();
-    for line in lines {
-        let input = line.unwrap();
+    let mut payload = Vec::new();
+    loop {
+        input.clear();
+        if reader.read_line(&mut input).unwrap() == 0 { break; }
         let mut words = input.split_whitespace();
         let op = words.next().unwrap();
         out.clear();
         match op {
+            "B" | "Q" => {
+                let n: usize = words.next().unwrap().parse().unwrap();
+                payload.resize(n.checked_mul(4).unwrap(), 0u8);
+                reader.read_exact(&mut payload).unwrap();
+                let tokens: Vec<u32> = payload.chunks_exact(4)
+                    .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+                if op == "B" {
+                    let id = words.next().unwrap().parse().unwrap();
+                    let limit = words.next().unwrap().parse().unwrap();
+                    out.push(if scheduler.submit(id, limit, tokens) { '1' } else { '0' });
+                } else {
+                    let count = scheduler.pool.lookup(&tokens).0.len() * scheduler.pool.width;
+                    write!(&mut out, "{}", count).unwrap();
+                }
+            }
             "S" => {
                 let id = words.next().unwrap().parse().unwrap();
                 let limit = words.next().unwrap().parse().unwrap();

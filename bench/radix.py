@@ -59,10 +59,12 @@ def require_length(actual, expected, label):
 
 
 @contextmanager
-def rattle(binary, pages):
+def rattle(binary, pages, text=False):
     driver = Driver(str(binary), pages + 1, PAGE_SIZE, 1, CACHED_TOKENS)
 
     def match(tokens):
+        if not text:
+            return driver.lookup(tokens)
         matched, = driver._rpc("L " + " ".join(map(str, tokens)))
         return matched
 
@@ -197,6 +199,7 @@ def benchmark(args, radix_cache, torch):
     args.out.mkdir(parents=True)
     write_json(args.out / "manifest.json", {
         "confirm": args.confirm,
+        "baseline": "text" if args.compare_text else "sglang",
         "seed": args.seed,
         "lookups_per_case": lookups,
         "page_size": PAGE_SIZE,
@@ -242,10 +245,10 @@ def benchmark(args, radix_cache, torch):
                         "workload_sha256": digests[fanout],
                         "case_order": fixtures[fanout][2],
                     }
-                    backend = (
-                        rattle(args.binary, pages) if name == "candidate"
-                        else sglang(radix_cache.RadixCache, radix_cache.RadixKey, pages)
-                    )
+                    if args.compare_text or name == "candidate":
+                        backend = rattle(args.binary, pages, text=name != "candidate")
+                    else:
+                        backend = sglang(radix_cache.RadixCache, radix_cache.RadixKey, pages)
                     try:
                         batches = trial(backend, *fixtures[fanout])
                     except (AttributeError, OSError, RuntimeError, ValueError) as exc:
@@ -287,6 +290,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True, help="Checked Rattle binary with the L command")
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
     parser.add_argument("--confirm", action="store_true", help="Run the fresh confirmation schedule")
+    parser.add_argument("--compare-text", action="store_true", help="Use the ASCII pipe as baseline")
     parser.add_argument("--seed", type=int, help="Fixture and order seed, defaults to 42 or 43 for confirmation")
     args = parser.parse_args()
     args.binary = args.binary.resolve()

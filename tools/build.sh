@@ -66,11 +66,16 @@ REPLIES
 
 run_bazel() {
     local label=$1
+    local -a caches=()
+    if [[ -n ${RATTLE_CACHE_DIR:-} ]]; then
+        [[ $RATTLE_CACHE_DIR == /* ]] || die "RATTLE_CACHE_DIR must be absolute"
+        caches=(--disk_cache="$RATTLE_CACHE_DIR/actions" --repository_cache="$RATTLE_CACHE_DIR/repos")
+    fi
     bazel_exit=0
     (
         cd "$workspace" || exit 2
         "$scratch/bazel" --batch --nosystem_rc --nohome_rc --bazelrc=/dev/null \
-            --output_user_root="$scratch/outputs" build --jobs=1 --spawn_strategy=local \
+            --output_user_root="$scratch/outputs" build --jobs=1 --spawn_strategy=local "${caches[@]}" \
             '--remote_download_regex=.*\.verdict$' --color=no --noshow_progress \
             --nokeep_going //pilot/serving:sgl
     ) > "$out/$label.log" 2>&1 || bazel_exit=$?

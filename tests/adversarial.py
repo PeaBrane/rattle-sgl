@@ -5,6 +5,7 @@ import random
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import product
 
 from serving.driver import Driver, Row
 
@@ -374,6 +375,41 @@ def cold_writers(binary):
         assert h.step()[0].start == 2, "partial-page divergence"
 
 
+def fork_matrix(binary):
+    """Enumerate a bounded family of three arrivals around a publication."""
+    prompts = ([0, 10, 13], [0, 10, 255], [2**32 - 1, 10, 13])
+    schedules = product(prompts, prompts, prompts, (3, 4), (True, False),
+                        ("keep", "writer", "sibling", "both"))
+    count = 0
+    for a, b, c, pages, early, abort in schedules:
+        label = f"fork {count} {early=} {abort=}"
+        with trial(binary, label, pages, 2, 2, 2) as h:
+            writer = h.submit(a, 2)
+            first, = h.plan()
+            if early:
+                sibling = h.submit(b, 2)
+            if abort in ("writer", "both"):
+                h.cancel(writer)
+            h.complete()
+            if not early:
+                sibling = h.submit(b, 2)
+            h.plan()
+            if abort in ("sibling", "both"):
+                h.cancel(sibling)
+            last = h.submit(c, 2)
+            h.replay_stale(first)
+            h.complete()
+            h.drain()
+            expected = {last}
+            if abort in ("keep", "sibling"):
+                expected.add(writer)
+            if abort in ("keep", "writer"):
+                expected.add(sibling)
+            assert set(h.done) == expected
+        count += 1
+    print(f"ok {count} bounded fork histories", flush=True)
+
+
 def explore(binary: str, seed: int):
     rng = random.Random(seed)
     pages, width = rng.randint(1, 7), rng.randint(1, 4)
@@ -411,6 +447,7 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--seeds", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0, help="first random seed")
+    parser.add_argument("--fork-matrix", action="store_true", help="enumerate publication races")
     args = parser.parse_args()
     if args.seeds < 0:
         parser.error("--seeds must be nonnegative")
@@ -421,6 +458,8 @@ def main():
     for case in cases:
         case(args.binary)
         print(f"ok {case.__name__}", flush=True)
+    if args.fork_matrix:
+        fork_matrix(args.binary)
     for seed in range(args.seed, args.seed + args.seeds):
         explore(args.binary, seed)
     print(f"ok {args.seeds} random histories starting at seed {args.seed}")

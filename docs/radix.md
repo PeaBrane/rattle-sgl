@@ -6,7 +6,7 @@ The official SGLang environment must include the pinned release and PyTorch.
 SGLang's simulation constructor creates the production radix implementation
 with a CPU device and no KV allocator. [Pinned radix implementation](https://github.com/sgl-project/sglang/blob/v0.5.6.post2/python/sglang/srt/mem_cache/radix_cache.py#L252-L421)
 
-Use the checked `sgl` build with the private `L` prefix-lookup command. Run on
+Use the checked `sgl` build with the private `Q` prefix-lookup command. Run on
 the Linux benchmark host, using the project's Python in the pinned SGLang
 environment. Capture host preflight, build flags, and the repository revision
 with the results. Choose an allowed CPU with a quiet SMT sibling and keep the
@@ -22,6 +22,12 @@ lookups per case and arm. Confirmation uses eight A/A and 12 A/B pairs with 512
 lookups per case and arm, and a fresh default seed. `--seed` selects a
 reproducible custom seed. Within a pair, workload, fanout order, and case order
 match. Each phase balances both arm orders, with SGLang used for both A/A arms.
+
+The default Rattle transport sends a count and a little-endian array of
+unsigned 32-bit token IDs, as in the live submission path. To isolate the
+effect of packing tokens, pass `--compare-text` to replace SGLang with the
+older decimal `L` command in the same binary. The corresponding Modal mode
+is `radix-text`. That run only measures the change in transport.
 
 ## Inputs and checks
 

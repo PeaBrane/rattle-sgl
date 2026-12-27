@@ -1,6 +1,8 @@
 """Synchronous, batched control channel to a single-owner Rattle scheduler."""
 
 import subprocess
+import sys
+from array import array
 from dataclasses import dataclass
 
 
@@ -31,12 +33,12 @@ class Driver:
         self.proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._write(" ".join(map(str, config)))
 
-    def _write(self, command: str) -> None:
-        self.proc.stdin.write((command + "\n").encode("ascii"))
+    def _write(self, command: str, payload: bytes = b"") -> None:
+        self.proc.stdin.write((command + "\n").encode("ascii") + payload)
         self.proc.stdin.flush()
 
-    def _rpc(self, command: str) -> list[int]:
-        self._write(command)
+    def _rpc(self, command: str, payload: bytes = b"") -> list[int]:
+        self._write(command, payload)
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"scheduler exited during {command[0]} ({self.proc.poll()})")
@@ -45,9 +47,26 @@ class Driver:
     def submit(self, rid: int, tokens: list[int], limit: int) -> bool:
         if not tokens or not 0 < limit < 2**64:
             return False
-        if not 0 < rid < 2**64 or not all(0 <= t < 2**32 for t in tokens):
+        if not 0 < rid < 2**64:
             return False
-        return self._rpc(f"S {rid} {limit} " + " ".join(map(str, tokens))) == [1]
+        try:
+            data = self._pack(tokens)
+        except (OverflowError, TypeError):
+            return False
+        return self._rpc(f"B {len(tokens)} {rid} {limit}", data) == [1]
+
+    @staticmethod
+    def _pack(tokens: list[int]) -> bytes:
+        data = array("I", tokens)
+        if data.itemsize != 4:
+            raise RuntimeError("requires a 32-bit unsigned int")
+        if sys.byteorder != "little":
+            data.byteswap()
+        return data.tobytes()
+
+    def lookup(self, tokens: list[int]) -> int:
+        count, = self._rpc(f"Q {len(tokens)}", self._pack(tokens))
+        return count
 
     def cancel(self, rid: int) -> bool:
         return 0 < rid < 2**64 and self._rpc(f"C {rid}") == [1]

@@ -70,8 +70,10 @@ def inventory(tag):
 def main(model, mode):
     OUT.mkdir(exist_ok=True)
     inventory("start")
-    if mode in ("radix", "radix-confirm"):
+    if mode in ("radix", "radix-confirm", "radix-text"):
         args = ["--confirm"] if mode == "radix-confirm" else []
+        if mode == "radix-text":
+            args.append("--compare-text")
         return subprocess.call(module("bench.radix", "--binary", "./sgl",
                                       "--out", str(OUT / "radix"), *args))
     if mode not in ("smoke", "confirm", "http"):
@@ -97,10 +99,21 @@ def main(model, mode):
             return 0
         with server("baseline", base, BASE):
             inventory("ready")
-            args = ["--seed", "43"] if mode == "confirm" else []
-            result = subprocess.call(module(
-                "bench.compare", "--base", BASE, "--candidate", CANDIDATE, "--model", model,
-                "--mode", mode, "--out", str(OUT / "stream"), *args))
+            schedules = [("stream", ["--seed", "43"] if mode == "confirm" else [])]
+            if mode == "confirm":
+                schedules.append(("streamShort", [
+                    "--seed", "44", "--prompt-tokens", "256", "--output-tokens", "8",
+                ]))
+            result = 0
+            for label, args in schedules:
+                trial = subprocess.call(module(
+                    "bench.compare", "--base", BASE, "--candidate", CANDIDATE, "--model", model,
+                    "--mode", mode, "--out", str(OUT / label), "--timeout-s", "90", *args))
+                result = result or trial
+                if trial:
+                    summary = OUT / label / "summary.json"
+                    if not summary.exists() or json.loads(summary.read_text())["failures"]:
+                        break
             with urlopen(CANDIDATE + "/metrics", timeout=5) as response:
                 (OUT / "candidate-metrics.json").write_bytes(response.read())
             inventory("end")

@@ -6,11 +6,17 @@ The fake worker uses only the standard library. It needs no model weights or GPU
 ```sh
 timeout 120s python -m tests.adversarial --binary "$BINARY"
 timeout 120s python -m tests.adversarial --binary "$BINARY" --seed 17 --seeds 1
+timeout 120s python -m tests.adversarial --binary "$BINARY" --fork-matrix --seeds 0
 ```
 
 Set `BINARY` to the path of the scheduler executable. The first command runs 24 fixed
 histories and 32 randomized histories (seeds 0 through 31), for 56 histories in total.
-The second replays the fixed histories and seed 17.
+The second replays the fixed histories and seed 17. The third adds 432
+bounded histories. They cover all triples from three prompts, two pool
+sizes, two arrival times around first-page publication and four cancellation
+patterns. Each includes a third arrival during a forward and a stale
+completion. The token IDs exercise zero, newline bytes and the largest
+unsigned 32-bit ID. The Modal CPU runner includes this matrix by default.
 Use `--seeds 0` for the fixed cases alone. On a failure, keep stderr with the executable
 revision and command. It includes the case, pool dimensions, submissions, cancellations,
 rows, results and pool snapshots up to the failing check. The outer timeout bounds an

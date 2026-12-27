@@ -302,7 +302,8 @@ async def compare(args, tokenizer):
         for plan in schedule:
             pair = plan["pair"]
             prompts = workload(tokenizer, f"{args.seed}:{pair}", args.requests, args.prompt_tokens)
-            warmup = workload(tokenizer, f"{args.seed}:warm:{pair}", args.concurrency, args.prompt_tokens)
+            # A second wave exercises hits that are absent from a cold first batch.
+            warmup = workload(tokenizer, f"{args.seed}:warm:{pair}", 2 * args.concurrency, args.prompt_tokens)
             append_jsonl(out / "workload.jsonl", [
                 {"pair": pair, "stage": stage, **asdict(prompt)}
                 for stage, records in [("warmup", warmup), ("timed", prompts)]
@@ -314,6 +315,15 @@ async def compare(args, tokenizer):
                 result, warm, traces = await arm(
                     session, endpoints[name], payload, warmup, prompts, args.concurrency,
                 )
+                if name == "candidate" and "error" not in result:
+                    async with session.get(args.candidate + "/metrics") as response:
+                        response.raise_for_status()
+                        result["server"] = await response.json()
+                    pool = result["server"]["driver"]
+                    if any(pool[k] for k in ("pinned", "waiting", "active", "committed")):
+                        result["error"] = "scheduler did not drain"
+                    elif args.requests > args.concurrency and pool["hits"] == 0:
+                        result["error"] = "prefix reuse was not observed"
                 tags = {"pair": pair, "arm": name}
                 append_jsonl(out / "requests.jsonl", [
                     {**tags, "stage": stage, **trace}

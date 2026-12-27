@@ -7,6 +7,7 @@ the calling protocol. Their composition needs tests and review.
 | Checked function | Guarantee | Obligation of its caller |
 | --- | --- | --- |
 | `admit::needed`, `reserve` | Minimal page count, exact capacity test with credit and no overbooking in the arithmetic | Count only distinct pinned pages already covered by the pool |
+| `admit::reserve_prefix`, `consume` | An idle pool admits a fitting request. An accepted prefix charges unpinned hits plus future suffix demand. Allocating a reserved page trades one unit of future demand for one pin. | Track the true pinned count, overlap and remaining suffixes. Establish that an available unpinned slot is free or reclaimable. |
 | `pages::pin`, `release` | Exact update and frame, including rejection paths | Select the right page and stop using it before dropping its last pin |
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
@@ -58,6 +59,17 @@ eager attention. Worst centered relative L2 logit error was 0.03577
 (rounded up). This small suite exercises forks, page reuse, graph replay
 and changing row order. It does not establish arbitrary output equivalence.
 
+The subsequent build adds packed token input and checks the admission
+and allocation accounting above. Its SHA-256 is
+`89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9`.
+The checked verdict matched. The same 24 fixed histories, seeds 0–1023,
+432 bounded publication races and HTTP smoke passed. The command stream can carry arbitrary token
+bytes including embedded newlines. Each binary header specifies the exact
+token count. This pipe is private to the trusted driver. The standalone
+mutation runner rejected all five changes at their specified proof goals.
+The restored build reproduced the integrated executable byte for byte.
+
 Evidence under the campaign artifact root is in `integration/four`,
-`cpu256.log`, `gpu1.log` and the per-module trial directories.
+`integration/credit`, `standaloneCached`, `cpu256.log`, `matrix.log`, `gpu1.log`
+and the per-module trial directories.
 The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.

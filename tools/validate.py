@@ -28,7 +28,7 @@ def cpu(files, seeds):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(data)
         (root / "sgl").chmod(0o700)
-        for name, args in [("adversarial", ["--seeds", str(seeds)]), ("http_smoke", [])]:
+        for name, args in [("adversarial", ["--seeds", str(seeds), "--fork-matrix"]), ("http_smoke", [])]:
             result = subprocess.run([sys.executable, "-m", "tests." + name, "--binary", "./sgl", *args],
                                     cwd=d, timeout=180)
             if result.returncode:
@@ -61,7 +61,7 @@ def gpu(files, mode):
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
         cmd = ["tests.gpu_correctness", model] if mode == "gpu" else ["bench.run", model, mode]
-        code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, timeout=1000).returncode
+        code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, timeout=1100).returncode
         return code, {str(f.relative_to(results)): f.read_bytes()
                       for f in results.rglob("*") if f.is_file()}
 
