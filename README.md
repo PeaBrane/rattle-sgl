@@ -1,5 +1,9 @@
 # rattle-sgl
 
+[Try the live chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
+[Deployment and validation](demo/README.md) ·
+[Synthetic TP2 hybrid test](docs/hybrid-lab.md)
+
 An experimental single-GPU completion server for Qwen3-0.6B. A Rattle
 process owns the request queue, page tables, admission, cancellation and
 step planning. An asyncio HTTP front end dispatches a batch at a time to
@@ -38,7 +42,7 @@ The GPU environment is SGLang 0.5.6.post2 with Torch 2.9.1+cu129,
 FlashInfer 0.5.3 and Transformers 4.57.1. The model revision is
 `c1899de289a04d12100db370d81485cdf75e47ca`. The service has no
 authentication and listens on loopback. It only supports greedy completion.
-There is no tensor parallelism, speculative decoding or host offload.
+The Qwen3 benchmark runs on one GPU without speculation or host offload.
 
 Use `--mode smoke` or `--mode confirm` for the [streaming comparison](docs/benchmark.md),
 and `--mode radix` or `--mode radix-confirm` for the [CPU lookup comparison](docs/radix.md).

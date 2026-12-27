@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>Rattle Chat</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: light-dark(#eef3ef, #111514);
+      --paper: light-dark(#fff, #171919);
+      --rail: light-dark(#f7f9f8, #1d2020);
+      --ink: light-dark(#19241f, #eff4f0);
+      --sub: light-dark(#5c6962, #b0bbb6);
+      --line: light-dark(#dce5df, #343b38);
+      --chip: light-dark(#eff3f0, #2a302d);
+      --brand: light-dark(#08735e, #66dcb8);
+      --pale: light-dark(#e2f5ec, #173d33);
+      --on: light-dark(#fff, #0d3025);
+      --error: light-dark(#8c422b, #ffbfab);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--ink);
+      background: var(--background);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; min-width: 280px; }
+    svg { flex: none; }
+    h1, h2, h3, p { margin: 0; }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border: 0;
+      border-radius: 9px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+
+    button:hover { background: var(--chip); }
+    button:disabled { opacity: .48; cursor: default; }
+    button svg { width: 16px; height: 16px; }
+    :focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+
+    .app {
+      width: min(1120px, calc(100% - 48px));
+      height: min(850px, calc(100dvh - 48px));
+      min-height: 390px;
+      margin: 24px auto;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      overflow: hidden;
+      background: var(--paper);
+      box-shadow: 0 12px 40px light-dark(#1235230c, #0003);
+    }
+
+    .header, .lockup, .controls, .row { display: flex; align-items: center; gap: 9px; }
+    .header { min-height: 62px; justify-content: space-between; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+    .lockup h1 { font-size: 19px; font-weight: 670; letter-spacing: -.8px; }
+    .symbol { width: 25px; height: 26px; color: var(--brand); }
+    .model { padding-left: 12px; margin-left: 4px; border-left: 1px solid var(--line); font-size: 12px; color: var(--sub); white-space: nowrap; }
+    .controls { gap: 5px; font-size: 13px; font-weight: 550; }
+    [aria-expanded="true"] { color: var(--brand); background: var(--pale); }
+
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) clamp(260px, 31%, 306px); min-height: 0; }
+    .layout.closed { grid-template-columns: minmax(0, 1fr); }
+    .conversation { min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+    .transcript { overflow: auto; overscroll-behavior: contain; }
+    .transcript:focus-visible { outline-offset: -4px; }
+    .transcript-body, .composer { width: min(100%, 750px); margin-inline: auto; padding-inline: clamp(18px, 4vw, 50px); }
+    .transcript-body { min-height: 100%; display: flex; flex-direction: column; gap: 26px; padding-block: 30px 18px; }
+    .question { align-self: flex-end; max-width: 91%; padding: 12px 18px; border-radius: 18px 18px 4px 18px; background: var(--chip); }
+    .question, .answer { font-size: 15px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .speaker { gap: 7px; font-size: 15px; font-weight: 650; letter-spacing: -.35px; }
+    .speaker .symbol { width: 20px; height: 21px; }
+    .answer { margin-top: 8px; }
+    .pending { margin-top: 8px; font-size: 13px; color: var(--sub); }
+    .metrics { margin-top: 9px; font-size: 12px; color: var(--sub); font-variant-numeric: tabular-nums; }
+
+    .empty { margin: auto; text-align: center; padding: 12px 6px 20px; }
+    .empty .symbol { width: 43px; height: 43px; }
+    .empty h2 { margin-top: 7px; font-size: clamp(22px, 3.6vw, 30px); font-weight: 625; letter-spacing: -.9px; }
+    .empty p { color: var(--sub); font-size: 13px; margin-top: 4px; }
+
+    .composer { padding-block: 8px max(14px, env(safe-area-inset-bottom)); }
+    .examples { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 12px; }
+    .examples button { border: 1px solid var(--line); border-radius: 24px; padding: 7px 11px; color: var(--sub); font-size: 12px; }
+    .examples button:hover { color: var(--brand); }
+    .input { display: flex; align-items: end; gap: 8px; padding: 8px 9px 8px 16px; border: 1px solid var(--line); border-radius: 17px; background: var(--paper); box-shadow: 0 2px 9px light-dark(#0a352609, #0002); }
+    .input:focus-within { border-color: var(--brand); }
+    textarea { min-width: 0; flex: 1; min-height: 36px; max-height: 112px; padding: 7px 0; border: none; outline: none; resize: none; background: transparent; color: var(--ink); font: inherit; line-height: 1.55; }
+    textarea:focus-visible { outline: none; }
+    textarea::placeholder { color: var(--sub); }
+    .send { flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--brand); color: var(--on); }
+    .send:hover { background: var(--brand); filter: brightness(1.12); }
+    .notice { padding: 0 2px 9px; font-size: 12px; color: var(--error); }
+    .disclosure { text-align: center; margin: 9px auto 0; color: var(--sub); font-size: 11.5px; }
+
+    .engine { overflow: auto; border-left: 1px solid var(--line); background: var(--rail); padding: 21px 23px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .engine .row { justify-content: space-between; }
+    .engine h2, .engine h3 { font-weight: 620; letter-spacing: -.3px; }
+    .engine h2 { font-size: 16px; }
+    .engine h3 { font-size: 13px; }
+    .stamp { display: flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 20px; font-size: 11px; color: var(--sub); background: var(--chip); }
+    .stamp::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .stamp.busy { color: var(--brand); background: var(--pale); }
+    .rate { display: flex; align-items: baseline; gap: 6px; margin: 13px 0 9px; color: var(--sub); font-size: 12px; }
+    .rate b { font-size: 34px; font-weight: 520; line-height: 1.2; letter-spacing: -1.6px; color: var(--ink); }
+    .spark { display: block; width: 100%; height: 36px; margin: 5px 0 12px; color: var(--brand); }
+    .engine dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; margin: 8px 0 0; }
+    .engine dt { color: var(--sub); }
+    .engine dd { margin: 0; text-align: right; font-weight: 530; }
+    .block { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 13px; }
+    .caption { color: var(--sub); font-size: 11.5px; }
+    .scope { margin-top: 10px; }
+    .meter { margin: 10px 0 9px; }
+    .ticks { display: grid; grid-template-columns: repeat(20, 1fr); gap: 3px; height: 16px; margin-top: 6px; }
+    .ticks i { border-radius: 2px; background: var(--line); }
+    .ticks .on { background: var(--brand); }
+
+    @media (max-width: 720px) {
+      .app { width: 100%; height: 100dvh; min-height: 340px; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+      .layout, .layout.closed { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+      .conversation { grid-row: 2; }
+      .engine { grid-row: 1; max-height: 37dvh; padding: 14px 20px; border-left: 0; border-bottom: 1px solid var(--line); }
+      .header { min-height: 57px; padding-inline: 14px; }
+      .transcript-body { padding-top: 20px; gap: 20px; }
+      .send { width: 40px; height: 40px; }
+      textarea { min-height: 40px; font-size: 16px; }
+    }
+
+    @media (max-width: 350px) {
+      .model { padding-left: 6px; margin-left: 0; font-size: 11px; }
+      .header { padding-inline: 9px; }
+      .lockup, .controls { gap: 4px; }
+      .examples { gap: 5px; }
+    }
+
+    @media (pointer: coarse) {
+      .controls button, .send { min-height: 44px; min-width: 44px; }
+      .examples button { min-height: 35px; }
+    }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+    <symbol id="logo" viewBox="0 0 28 28"><path d="M3 13v5m5.5-11v14m5.5-18v22m5.5-18v14M25 10v5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/></symbol>
+  </defs></svg>
+
+  <main class="app" aria-label="Rattle chat">
+    <header class="header">
+      <div class="lockup">
+        <svg class="symbol" aria-hidden="true"><use href="#logo"/></svg>
+        <h1>Rattle</h1><span class="model">Qwen3 · 0.6B</span>
+      </div>
+      <div class="controls">
+        <button id="new-chat" type="button" title="New chat" aria-label="New chat"><svg viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"/><path d="m10 11 9-9 3 3-9 9-4 1z"/></svg></button>
+        <button id="engine-toggle" type="button" aria-expanded="false" aria-controls="engine"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>Engine</button>
+      </div>
+    </header>
+
+    <div id="layout" class="layout closed">
+      <section class="conversation" aria-label="Chat">
+        <div id="transcript" class="transcript" role="region" aria-label="Conversation" tabindex="0">
+          <div id="messages" class="transcript-body">
+            <div id="empty" class="empty">
+              <svg class="symbol" aria-hidden="true"><use href="#logo"/></svg>
+              <h2>What’s on your mind?</h2>
+              <p>Chat with Qwen3, scheduled by Rattle.</p>
+            </div>
+          </div>
+        </div>
+        <form id="composer" class="composer" autocomplete="off">
+          <div id="examples" class="examples" aria-label="Prompt suggestions">
+            <button type="button" data-prompt="I have one quiet morning in Kyoto. Where should I go?">Kyoto morning</button>
+            <button type="button" data-prompt="Write a haiku about a canal in Kyoto at dawn.">Write a haiku</button>
+            <button type="button" data-prompt="Explain how sea otters keep warm in cold water in two short sentences.">Explain something</button>
+          </div>
+          <p id="notice" class="notice" hidden></p>
+          <div class="input">
+            <textarea id="message" rows="1" placeholder="Message Rattle…" aria-label="Message Rattle" enterkeyhint="send" autocomplete="off"></textarea>
+            <button id="send" class="send" type="submit" title="Send message" aria-label="Send message" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use id="send-icon" href="#arrow"/></svg></button>
+          </div>
+          <p class="disclosure"><span id="quota-status">Free shared GPU</span> · Prompts are sent to this Hugging Face Space. Avoid sensitive information.</p>
+          <noscript><p class="notice">Enable JavaScript to chat.</p></noscript>
+        </form>
+      </section>
+
+      <aside id="engine" class="engine" aria-label="Engine" hidden>
+        <div class="row"><h2>Engine</h2><span id="engine-status" class="stamp">Idle</span></div>
+        <p class="caption scope">ZeroGPU · Latest reply</p>
+        <div id="rate" class="rate" title="Server-measured output rate after the first token" hidden><b></b> tokens/s</div>
+        <svg id="spark" class="spark" viewBox="0 0 240 36" preserveAspectRatio="none" role="img" aria-label="Measured server generation rate" hidden>
+          <path d="M0 34H240" stroke="currentColor" stroke-dasharray="2 4" opacity=".25"/>
+          <path id="spark-line" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <dl id="usage" hidden>
+          <dt data-field="first" title="Time from sending to first visible text in this browser, including waiting and network time">First text · browser</dt><dd data-value="first"></dd>
+          <dt data-field="prompt">Input tokens</dt><dd data-value="prompt"></dd>
+          <dt data-field="completion">Output tokens</dt><dd data-value="completion"></dd>
+        </dl>
+        <section id="cache" class="block" hidden>
+          <div class="row"><h3>KV cache</h3><span class="caption">16 tokens per page</span></div>
+          <div id="meter" class="meter" hidden><p id="meter-label" class="caption"></p><div id="ticks" class="ticks" aria-hidden="true"></div></div>
+          <dl>
+            <dt data-field="cached">Cached pages</dt><dd data-value="cached"></dd>
+            <dt data-field="pinned">Pinned pages</dt><dd data-value="pinned"></dd>
+            <dt data-field="reused">Tokens reused this turn</dt><dd data-value="reused"></dd>
+          </dl>
+          <p id="cache-scope" class="caption scope" hidden>Pages can carry over if this chat gets the next GPU turn.</p>
+        </section>
+        <section id="scheduler" class="block" hidden>
+          <h3>Scheduler</h3>
+          <dl>
+            <dt data-field="active">Running</dt><dd data-value="active"></dd>
+            <dt data-field="waiting">Queued</dt><dd data-value="waiting"></dd>
+            <dt data-field="committed">Committed pages</dt><dd data-value="committed"></dd>
+          </dl>
+          <p class="caption scope">Counts from this reply’s scheduler.</p>
+        </section>
+      </aside>
+    </div>
+    <p id="announcement" class="sr-only" role="status"></p>
+  </main>
+
+  <template id="question-template"><div class="question"><span class="sr-only">You: </span><span></span></div></template>
+  <template id="reply-template">
+    <article>
+      <h3 class="speaker row"><svg class="symbol" aria-hidden="true"><use href="#logo"/></svg>Rattle</h3>
+      <p class="pending">Waiting for the engine…</p>
+      <div class="answer" hidden></div>
+      <p class="metrics" hidden></p>
+    </article>
+  </template>
+
+  <script type="module">
+    // Gradio's ZeroGPU iframe protocol (gradio-app/gradio#13210). Fetch a fresh
+    // grant for each turn. The Hub parent only receives protocol messages.
+    function visitorQuota() {
+      const origin = "https://huggingface.co";
+      const parent = window.parent;
+      if (window === parent || !window.location.hostname.endsWith(".hf.space")) {
+        return async () => ({});
+      }
+      const probe = "supports-zerogpu-headers";
+      let ready = false;
+      let acknowledge;
+      const supported = new Promise(resolve => { acknowledge = resolve; });
+      const receive = event => {
+        if (event.origin !== origin || event.source !== parent || event.data !== probe) return;
+        window.removeEventListener("message", receive);
+        ready = true;
+        acknowledge();
+      };
+      window.addEventListener("message", receive);
+      parent.postMessage(probe, origin);
+      return async () => {
+        if (!ready) {
+          parent.postMessage(probe, origin);
+          await Promise.race([supported, new Promise(resolve => setTimeout(resolve, 1000))]);
+          if (!ready) return {};
+        }
+        return new Promise(resolve => {
+          const {port1, port2} = new MessageChannel();
+          const timer = setTimeout(() => finish({}), 3000);
+          function finish(headers) {
+            clearTimeout(timer);
+            port1.close();
+            resolve(headers);
+          }
+          port1.onmessage = ({data}) => {
+            try {
+              // These are the Hub's browser headers. The proxy supplies a different
+              // identity header to the GPU runtime after validating them.
+              const hub = new Headers(data || {});
+              const allowed = {};
+              for (const field of ["X-ZeroGPU-Token", "X-ZeroGPU-UUID"]) {
+                const value = hub.get(field);
+                if (value) allowed[field] = value;
+              }
+              finish(allowed);
+            } catch {
+              finish({});
+            }
+          };
+          parent.postMessage("zerogpu-headers", origin, [port2]);
+        });
+      };
+    }
+
+    const quotaHeaders = visitorQuota();
+    async function submitTurn(request, body) {
+      const quota = await quotaHeaders();
+      request.controller.signal.throwIfAborted();
+      request.hasTicket = Boolean(quota["X-ZeroGPU-Token"]);
+      document.getElementById("quota-status").textContent =
+        request.hasTicket ? "ZeroGPU · Hub ticket received" : "ZeroGPU · No Hub ticket";
+      return fetch("/chat", {
+        method: "POST", redirect: "error",
+        headers: {"Content-Type": "application/json", Accept: "application/x-ndjson",
+                  "X-Gradio-User": "app", ...quota},
+        body: JSON.stringify(body), signal: request.controller.signal,
+      });
+    }
+
+    const node = id => document.getElementById(id);
+    const ui = Object.fromEntries([
+      "new-chat", "engine-toggle", "layout", "transcript", "messages", "empty", "composer",
+      "examples", "notice", "message", "send", "send-icon", "engine", "engine-status", "rate",
+      "spark", "spark-line", "usage", "cache", "cache-scope", "meter", "meter-label", "ticks", "scheduler", "announcement",
+    ].map(id => [id, node(id)]));
+    const fields = Array.from(ui.engine.querySelectorAll("[data-field]"), label => ({
+      label, value: ui.engine.querySelector(`[data-value="${label.dataset.field}"]`),
+    }));
+    const ticks = Array.from({length: 20}, () => ui.ticks.appendChild(document.createElement("i")));
+    const MAX_MESSAGES = 12;
+    const MAX_CHARACTERS = 4096;
+    const MAX_OUTPUT_TOKENS = 128;
+    const PAGE_CAPACITY = 80;
+    const count = new Intl.NumberFormat("en-US");
+    const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 1});
+    const hasUUID = typeof globalThis.crypto?.randomUUID === "function";
+    const secureContextNotice = "Open the demo over HTTPS to send a message.";
+    const contextLimitNotice = "This chat has reached its context limit. Shorten your message or start a new chat.";
+    const defaultFailure = "The reply was interrupted. Try again in a moment.";
+
+    let session = hasUUID ? crypto.randomUUID() : null;
+    let history = [];
+    let active = null;
+    let following = true;
+    let scrollFrame = 0;
+
+    function toggleEngine(open) {
+      ui["engine-toggle"].setAttribute("aria-expanded", open);
+      ui.engine.hidden = !open;
+      ui.layout.classList.toggle("closed", !open);
+    }
+
+    function setNotice(message = "") {
+      ui.notice.textContent = message;
+      ui.notice.hidden = !message;
+      if (message) ui.announcement.textContent = message;
+    }
+
+    function setPhase(label, busy = false) {
+      ui["engine-status"].textContent = label;
+      ui["engine-status"].classList.toggle("busy", busy);
+    }
+
+    function syncComposer() {
+      const busy = active !== null;
+      const label = busy ? "Stop generating" : "Send message";
+      ui.send.type = busy ? "button" : "submit";
+      ui.send.setAttribute("aria-label", label);
+      ui.send.title = label;
+      ui.send.disabled = !busy && (!hasUUID || !ui.message.value.trim());
+      ui["send-icon"].setAttribute("href", busy ? "#stop" : "#arrow");
+      ui.message.readOnly = busy;
+      ui.examples.hidden = ui.empty.hidden;
+    }
+
+    function resizeInput() {
+      ui.message.style.height = "auto";
+      ui.message.style.height = `${ui.message.scrollHeight}px`;
+    }
+
+    function scrollToLatest() {
+      if (!following || scrollFrame) return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        if (following) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+      });
+    }
+
+    function elapsed(ms) {
+      return ms < 1000 ? `${Math.round(ms)} ms` : `${decimal.format(ms / 1000)} s`;
+    }
+
+    function updateChart(samples) {
+      ui.spark.hidden = samples.length < 2;
+      if (ui.spark.hidden) return;
+      const peak = Math.max(...samples, 1);
+      const points = samples.map((rate, index) => {
+        const x = 240 * index / (samples.length - 1);
+        const y = 34 - 29 * rate / peak;
+        return `${index ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`;
+      });
+      ui["spark-line"].setAttribute("d", points.join(" "));
+    }
+
+    function renderStats(request) {
+      const stats = request?.stats ?? {};
+      const first = request?.first;
+      const values = {
+        first: first === undefined ? undefined : elapsed(first),
+        prompt: request?.prompt_tokens,
+        completion: request?.completion_tokens,
+        reused: request?.cached_tokens,
+        cached: stats.cached,
+        pinned: stats.pinned,
+        active: stats.active,
+        waiting: stats.waiting,
+        committed: stats.committed,
+      };
+      for (const {label, value} of fields) {
+        const metric = values[label.dataset.field];
+        value.hidden = label.hidden = metric === undefined;
+        value.textContent = typeof metric === "number" ? count.format(metric) : metric ?? "";
+      }
+      const used = Number.isInteger(stats.free) && stats.free <= PAGE_CAPACITY ? PAGE_CAPACITY - stats.free : null;
+      ui.usage.hidden = [values.first, values.prompt, values.completion].every(value => value === undefined);
+      ui.cache.hidden = used === null && [values.cached, values.pinned, values.reused].every(value => value === undefined);
+      ui["cache-scope"].hidden = !(stats.cached > 0);
+      ui.scheduler.hidden = [values.active, values.waiting, values.committed].every(value => value === undefined);
+      ui.meter.hidden = used === null;
+      if (used !== null) {
+        ui["meter-label"].textContent = `${used} / ${PAGE_CAPACITY} pages occupied`;
+        ticks.forEach((tick, index) => tick.classList.toggle("on", index < Math.round(used * ticks.length / PAGE_CAPACITY)));
+      }
+      const rate = request?.rate;
+      ui.rate.hidden = rate === undefined;
+      if (rate !== undefined) ui.rate.querySelector("b").textContent = decimal.format(rate);
+      updateChart(request?.samples ?? []);
+    }
+
+    function renderReplyMetrics(request, note) {
+      const parts = [];
+      if (request.first !== undefined) parts.push(`${elapsed(request.first)} to first text`);
+      if (request.rate !== undefined) parts.push(`${decimal.format(request.rate)} tokens/s`);
+      if (note) parts.push(note);
+      request.metrics.hidden = !parts.length;
+      request.metrics.textContent = parts.join(" · ");
+    }
+
+    function abandon(request) {
+      active = null;
+      // Dispatch the cancellation before dropping the stream. The request ID fences late frames.
+      fetch("/stop", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id: request.id}), keepalive: true,
+      }).catch(() => {});
+      request.controller.abort();
+    }
+
+    function finish(request, {phase, announcement, notice = "", note = ""}) {
+      const restoreFocus = document.activeElement === ui.send;
+      active = null;
+      if (request.text?.trim()) {
+        history.push({role: "user", content: request.prompt}, {role: "assistant", content: request.text});
+        renderReplyMetrics(request, note);
+      } else {
+        request.question.remove();
+        request.reply.remove();
+        ui.empty.hidden = history.length > 0;
+        ui.message.value = request.prompt;
+        resizeInput();
+      }
+      request.reply.removeAttribute("aria-busy");
+      setPhase(phase);
+      setNotice(notice);
+      if (!notice) ui.announcement.textContent = announcement;
+      syncComposer();
+      if (restoreFocus) ui.message.focus({preventScroll: true});
+      scrollToLatest();
+    }
+
+    function stop() {
+      if (!active) return;
+      const request = active;
+      abandon(request);
+      request.stats = {};
+      renderStats(request);
+      finish(request, {phase: "Stopped", announcement: "Generation stopped.", note: "Stopped"});
+    }
+
+    function newChat() {
+      if (active) abandon(active);
+      session = hasUUID ? crypto.randomUUID() : null;
+      history = [];
+      ui.messages.replaceChildren(ui.empty);
+      ui.empty.hidden = false;
+      ui.message.value = "";
+      following = true;
+      ui.transcript.scrollTop = 0;
+      resizeInput();
+      setNotice(hasUUID ? "" : secureContextNotice);
+      setPhase("Idle");
+      renderStats(null);
+      syncComposer();
+      ui.announcement.textContent = "New chat started.";
+      ui.message.focus({preventScroll: true});
+    }
+
+    function readMetrics(request, frame) {
+      for (const key of ["prompt_tokens", "completion_tokens", "cached_tokens"]) {
+        if (Number.isInteger(frame[key]) && frame[key] >= 0) request[key] = frame[key];
+      }
+      if (Number.isFinite(frame.rate) && frame.rate >= 0) {
+        request.rate = frame.rate;
+        if (request.samples.at(-1) !== frame.rate) {
+          request.samples.push(frame.rate);
+          if (request.samples.length > 30) request.samples.shift();
+        }
+      }
+      if (frame.stats && typeof frame.stats === "object") {
+        for (const key of ["active", "waiting", "pinned", "cached", "free", "committed"]) {
+          if (Number.isInteger(frame.stats[key]) && frame.stats[key] >= 0) request.stats[key] = frame.stats[key];
+        }
+      }
+      if (frame.stats === null) request.stats = {};
+    }
+
+    function handleFrame(request, frame) {
+      if (typeof frame.text === "string") {
+        request.text = frame.text;
+        const visible = Boolean(frame.text.trim());
+        request.answer.hidden = !visible;
+        request.pending.hidden = visible;
+        request.answer.textContent = frame.text;
+        if (visible && request.first === undefined) request.first = performance.now() - request.sentAt;
+      }
+      readMetrics(request, frame);
+      renderStats(request);
+      if (frame.type === "error") {
+        if (frame.code === "quota" && !request.hasTicket) {
+          protocolFailure(request, "No Hub ticket received. Open the Space on huggingface.co, keep the tab visible, check sign-in and retry.");
+          return;
+        }
+        protocolFailure(request, typeof frame.message === "string" && frame.message.trim() || defaultFailure);
+        return;
+      }
+      if (frame.type === "done") {
+        const cancelled = frame.reason === "cancelled";
+        finish(request, {
+          phase: cancelled ? "Stopped" : "Complete",
+          announcement: cancelled ? "Generation stopped." : "Rattle’s reply is ready.",
+          notice: request.text?.trim() || cancelled ? "" : "The model returned an empty reply. Try rephrasing your message.",
+          note: cancelled ? "Stopped" : frame.reason === "length" ? "Output limit reached" : "",
+        });
+        return;
+      }
+      const waiting = request.stats.waiting > 0 && request.stats.active === 0;
+      const generating = !waiting && frame.type === "update";
+      setPhase(generating ? "Generating" : "Waiting", true);
+      request.pending.textContent = generating ? "Generating…" : "Waiting for the model…";
+      renderReplyMetrics(request);
+      scrollToLatest();
+    }
+
+    function protocolFailure(request, notice) {
+      request.stats = {};
+      renderStats(request);
+      finish(request, {phase: "Unavailable", announcement: "", notice, note: "Interrupted"});
+    }
+
+    async function responseNotice(response) {
+      const body = await response.json().catch(() => null);
+      if (typeof body?.detail === "string" && body.detail.trim()) return body.detail;
+      if (response.status === 429 || response.status === 503) return "Shared GPU capacity is limited right now. Try again in a moment.";
+      if (response.status === 413 || response.status === 422) return contextLimitNotice;
+      return defaultFailure;
+    }
+
+    function parseFrame(request, line) {
+      if (!line.trim()) return;
+      const frame = JSON.parse(line);
+      if (!frame || !["start", "update", "done", "error"].includes(frame.type)) throw new Error("Invalid stream frame");
+      handleFrame(request, frame);
+    }
+
+    async function readStream(request, body) {
+      const reader = body.getReader();
+      const decoder = new TextDecoder();
+      let rest = "";
+      let ended = false;
+      try {
+        while (active === request) {
+          const {value, done} = await reader.read();
+          if (active !== request) return;
+          ended = done;
+          if (done) {
+            parseFrame(request, rest + decoder.decode());
+            break;
+          }
+          const frames = (rest + decoder.decode(value, {stream: true})).split("\n");
+          rest = frames.pop();
+          for (const frame of frames) {
+            if (active !== request) break;
+            parseFrame(request, frame);
+          }
+        }
+        if (active === request) throw new Error("Reply ended before a terminal frame");
+      } finally {
+        if (!ended) reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    }
+
+    async function send() {
+      const prompt = ui.message.value.trim();
+      if (active || !prompt || !hasUUID) return;
+      const messages = [...history, {role: "user", content: prompt}];
+      const characters = messages.reduce((total, message) => total + Array.from(message.content).length, 0);
+      if (messages.length > MAX_MESSAGES || characters > MAX_CHARACTERS) {
+        setNotice(contextLimitNotice);
+        return;
+      }
+
+      const question = node("question-template").content.firstElementChild.cloneNode(true);
+      const reply = node("reply-template").content.firstElementChild.cloneNode(true);
+      question.lastElementChild.textContent = prompt;
+      reply.setAttribute("aria-busy", "true");
+      const request = {
+        id: crypto.randomUUID(), controller: new AbortController(), prompt, question, reply,
+        pending: reply.querySelector(".pending"), answer: reply.querySelector(".answer"),
+        metrics: reply.querySelector(".metrics"), stats: {}, samples: [],
+      };
+
+      active = request;
+      ui.messages.append(question, reply);
+      ui.empty.hidden = true;
+      ui.message.value = "";
+      resizeInput();
+      setPhase("Connecting", true);
+      setNotice();
+      renderStats(null);
+      syncComposer();
+      ui.announcement.textContent = "Waiting for Rattle’s reply.";
+      following = true;
+      scrollToLatest();
+
+      try {
+        request.sentAt = performance.now();
+        const response = await submitTurn(request, {
+          messages, id: request.id, session, max_tokens: MAX_OUTPUT_TOKENS,
+        });
+        if (active !== request) return;
+        if (!response.ok) {
+          const notice = await responseNotice(response);
+          if (active === request) protocolFailure(request, notice);
+          return;
+        }
+        if (!response.body) throw new Error("Missing reply stream");
+        await readStream(request, response.body);
+      } catch {
+        if (active === request) protocolFailure(request, defaultFailure);
+      }
+    }
+
+    ui["engine-toggle"].addEventListener("click", () => toggleEngine(ui.engine.hidden));
+    ui["new-chat"].addEventListener("click", newChat);
+    ui.transcript.addEventListener("scroll", () => {
+      following = ui.transcript.scrollHeight - ui.transcript.scrollTop - ui.transcript.clientHeight < 80;
+    }, {passive: true});
+    ui.composer.addEventListener("submit", event => {
+      event.preventDefault();
+      send();
+    });
+    ui.send.addEventListener("click", event => {
+      if (!active) return;
+      event.preventDefault();
+      stop();
+    });
+    ui.message.addEventListener("input", () => {
+      resizeInput();
+      syncComposer();
+    });
+    ui.message.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      send();
+    });
+    ui.examples.addEventListener("click", event => {
+      const suggestion = event.target.closest("[data-prompt]");
+      if (!suggestion || active) return;
+      ui.message.value = suggestion.dataset.prompt;
+      resizeInput();
+      syncComposer();
+      ui.message.focus({preventScroll: true});
+    });
+
+    toggleEngine(!matchMedia("(max-width: 720px)").matches);
+    setNotice(hasUUID ? "" : secureContextNotice);
+    syncComposer();
+  </script>
+</body>
+</html>

@@ -66,12 +66,38 @@ def gpu(files, mode):
                       for f in results.rglob("*") if f.is_file()}
 
 
+@app.function(image=gpu_image.add_local_file(__file__, "/root/validate.py"), gpu="L4:2",
+              cpu=(4, 8), memory=(16384, 24576), timeout=600, retries=0, max_containers=1)
+def hybrid(files):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for name, data in files.items():
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+        (root / "sgl").chmod(0o700)
+        results = root / "results"
+        results.mkdir()
+        with (results / "devices.txt").open("w") as output:
+            subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
+                            "--format=csv"], check=True, stdout=output)
+        command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+                   "--nproc-per-node=2", "-m", "tests.hybrid_lab", "./sgl"]
+        result = subprocess.run(command, cwd=d, timeout=555)
+        return result.returncode, {str(f.relative_to(results)): f.read_bytes()
+                                   for f in results.rglob("*") if f.is_file()}
+
+
 @app.local_entrypoint()
 def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: str = ""):
     root = Path(__file__).resolve().parents[1]
     files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
              for f in (root/pkg).glob("*.py")}
     files["sgl"] = Path(binary).read_bytes()
+    if mode == "hybrid":
+        files = {name: data for name, data in files.items()
+                 if name in {"sgl", "tests/__init__.py", "serving/__init__.py", "serving/driver.py"}
+                 or name.startswith("tests/hybrid_")}
     if guards:
         for name in ["host_preflight.sh", "measure_guard.sh"]:
             files[name] = (Path(guards) / name).read_bytes()
@@ -79,16 +105,25 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     folder.mkdir(exist_ok=False, parents=True)
     manifest = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
     manifest["tools/validate.py"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if mode == "hybrid":
+        checker = root / "tools/check_hybrid.py"
+        manifest["tools/check_hybrid.py"] = hashlib.sha256(checker.read_bytes()).hexdigest()
     (folder/"inputs.json").write_text(json.dumps(manifest, indent=2))
     start = time.monotonic()
     if mode == "cpu":
         code = cpu.remote(files, seeds)
     else:
-        code, evidence = gpu.remote(files, mode)
+        code, evidence = hybrid.remote(files) if mode == "hybrid" else gpu.remote(files, mode)
         for name, blob in evidence.items():
             (folder/name).parent.mkdir(parents=True, exist_ok=True)
             (folder/name).write_bytes(blob)
-    receipt = dict(mode=mode, seeds=seeds, exit_code=code, seconds=time.monotonic()-start)
+    if mode == "hybrid" and not code:
+        code = subprocess.run([sys.executable, str(checker), str(folder)]).returncode
+    receipt = dict(mode=mode, exit_code=code, seconds=time.monotonic()-start)
+    if mode == "hybrid":
+        receipt["seed"] = 20261226
+    elif mode == "cpu":
+        receipt["seeds"] = seeds
     print(receipt)
     (folder/"receipt.json").write_text(json.dumps(receipt))
     if code:

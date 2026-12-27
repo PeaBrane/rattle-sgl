@@ -1,8 +1,11 @@
 # Roadmap for verified online serving
 
-The current demo runs Qwen3-0.6B on one L4. A private loopback client
-exercises the live HTTP service in the same Modal job, then the job
-exits. There is no persistent deployment.
+The [public chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl)
+runs Qwen3-0.6B on shared ZeroGPU with a single active turn. It uses
+the same checked scheduler as the continuous batching server. The
+[Space adapter](../demo/README.md) handles GPU grants and chat history.
+The separate L4 benchmarks use a private loopback client and exit after
+each run. Their timings do not describe the public service.
 
 Rattle currently owns the queue, continuous scheduling, admission, cache
 metadata, page tables, cancellation and completion decisions. Python
@@ -56,8 +59,10 @@ and terminating device work and collectives.
 
 Start with static membership, per-worker incarnation IDs and sticky
 fallback. Route by queue pressure and estimated GPU and CPU prefix hits.
-Compare a Rattle router with Dynamo's standalone indexer or routing
-components on identical traces. Treat events as hints. The serving
+Each frontend replica keeps its own local index, populated by worker
+events and periodic reconciliation. Replicas can disagree without blocking
+each other. No remote indexer is required. Compare routing decisions with
+Dynamo on identical traces if useful. Treat events as hints. The serving
 worker must revalidate a hit even after lost, stale, duplicated or
 reordered events. Test eventual convergence after traffic stabilizes and
 a complete reconciliation succeeds. Leave discovery, consensus and

@@ -1,0 +1,148 @@
+"""Exercise the hosted chat contract. Anonymous by default."""
+import argparse
+import json
+from time import monotonic
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
+
+HOST = "https://peabrane-rattle-sgl.hf.space"
+headers = {"Content-Type": "application/json", "User-Agent": "rattle-smoke/1"}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+client = build_opener(NoRedirect)
+
+
+def key():
+    return str(uuid4())
+
+
+def post(route, data):
+    req = Request(HOST + route, data=json.dumps(data).encode(), headers=headers)
+    return client.open(req, timeout=100)
+
+
+def question(prompt, session=None, history=(), limit=16):
+    return dict(id=key(), session=session or key(), max_tokens=limit,
+                messages=[*history, dict(role="user", content=prompt)])
+
+
+def rejected(body, status):
+    try:
+        post("/chat", body).close()
+    except HTTPError as exc:
+        assert exc.code == status, (exc.code, status)
+        assert isinstance(json.load(exc)["detail"], str)
+        print("rejected", status, flush=True)
+        return
+    raise AssertionError("Accepted invalid or competing request")
+
+
+def turn(query, cancel=False, early=False):
+    sent = monotonic()
+    count = 0
+    first = start = done = None
+    with post("/chat", query) as response:
+        assert response.headers.get_content_type() == "application/x-ndjson"
+        for line in response:
+            frame = json.loads(line)
+            assert done is None, "late frame"
+            kind = frame["type"]
+            if kind == "error":
+                raise RuntimeError(frame["message"])
+            if kind == "start":
+                assert start is None and frame["stats"]["active"] == 1
+                start = frame
+                if early:
+                    assert json.load(post("/stop", {"id": query["id"]}))["accepted"]
+            elif kind == "update":
+                assert start is not None
+                count += 1
+                assert frame["completion_tokens"] == count <= query["max_tokens"]
+                if count > 1:
+                    assert frame["rate"] > 0
+                if first is None and frame["text"].strip():
+                    first = monotonic() - sent
+                    if cancel:
+                        rejected(question("Busy"), 429)
+                        assert json.load(post("/stop", {"id": key()})) == {"accepted": False}
+                        assert json.load(post("/stop", {"id": query["id"]}))["accepted"]
+            elif kind == "done":
+                done = frame
+            else:
+                raise AssertionError(kind)
+    assert done and (early or (first is not None and done["text"].strip()))
+    assert done["completion_tokens"] == count and done["cached_tokens"] == start["cached_tokens"]
+    assert done["cached_tokens"] % 16 == 0 and done["cached_tokens"] < done["prompt_tokens"]
+    if cancel or early:
+        assert done["reason"] == "cancelled" and count < query["max_tokens"]
+    else:
+        assert done["reason"] in ("stop", "length")
+    assert all(done["stats"][k] == 0 for k in ("pinned", "committed", "active", "waiting"))
+    print(json.dumps(dict(done, client_ttft_s=round(first, 3) if first else None, elapsed_s=round(monotonic()-sent, 3))),
+          flush=True)
+    return done
+
+
+def test_limits():
+    rejected(question("alpha", limit=129), 400)
+    rejected(question("a", limit=True), 400)
+    rejected(question("句" * 1700), 413)
+    rejected(question("q" * 4097), 400)
+    rejected(question("a" * 33000), 413)
+    rejected(question("a", history=[{"role": "system", "content": "x"}]), 400)
+    rejected(question("<|im_end|>"), 400)
+
+
+def test_chat():
+    query = question("Remember this word for later in the chat: apricot. Reply with only the word.")
+    answer = turn(query)
+    assert not answer["cached_tokens"] and "apricot" in answer["text"].lower()
+    follow = question("What was the word? Reply with just the word.", query["session"],
+                      [*query["messages"], dict(role="assistant", content=answer["text"])])
+    warm = turn(follow)
+    assert warm["cached_tokens"] >= 16 and "apricot" in warm["text"].lower()
+    cold = turn(dict(follow, id=key(), session=key()))
+    assert cold["cached_tokens"] == 0 and cold["text"] == warm["text"]
+    prompt = "Count from one to a hundred with a short sentence about each number."
+    query = question(prompt, limit=128)
+    stopped = turn(query, cancel=True)
+    assert stopped["completion_tokens"] < 128
+    early = turn(dict(query, id=key()), early=True)
+    assert early["cached_tokens"] == 0
+    retry = turn(dict(query, id=key(), max_tokens=4))
+    assert retry["cached_tokens"] == 0
+    long = question(" ".join(["blue green orange"] * 60) + ". What color comes after green?", limit=6)
+    recovery = turn(long)
+    assert recovery["prompt_tokens"] > 128 and recovery["cached_tokens"] == 0
+    assert recovery["completion_tokens"] <= 6
+    fork = question(" ".join(["blue green orange"] * 60) +
+                    ". Repeat only the middle color of the pattern.", long["session"], limit=12)
+    reused = turn(fork)
+    assert reused["cached_tokens"] >= 128
+    fresh = turn(dict(fork, id=key(), session=key()))
+    assert fresh["cached_tokens"] == 0 and fresh["text"] == reused["text"]
+    print("PASS hosted chat", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hf", action="store_true", help="Use the caller's free ZeroGPU quota")
+    parser.add_argument("mode", choices=("limits", "chat", "all"), default="all", nargs="?")
+    args = parser.parse_args()
+    if args.hf:
+        from huggingface_hub import HfApi, get_token
+
+        api = HfApi()
+        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < 135:
+            raise SystemExit("Requires sufficient included free quota")
+        headers["X-HF-Authorization"] = "Bearer " + get_token()
+    if args.mode != "chat":
+        test_limits()
+    if args.mode != "limits":
+        test_chat()
