@@ -53,7 +53,7 @@ adapter and scheduler subprocess remain available for other modes.
 
 | Serving path | What it exercises |
 | --- | --- |
-| [Rust frontend](docs/native.md) | Dynamo frontend crates, a checked Rattle token host and a replaceable worker |
+| [Rust frontend](docs/native.md) | Real Qwen3-0.6B JSON, SSE and chat on one L4. OpenEngine gRPC and cancellation with a controlled CPU worker. |
 | [Dynamo](docs/dynamo.md) | Stock Dynamo frontend, a custom token adapter and [ZeroMQ KV events](docs/kv-events.md) |
 | [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |

@@ -101,3 +101,16 @@ until the device reply. Server and model info, token generation, a
 post-abort text request and EOS usage passed. Final counters were six
 terminal decisions, two cancellations and zero pins, commitments or
 outstanding work. This deterministic test measures no throughput.
+
+A second Linux build repeated the CPU suite, then ran the stripped
+development binary (SHA-256
+`f43ceb73bc9915e14169f2974302736c65a6896104616a7175e4bef8833d5347`)
+with Qwen3-0.6B at `c1899de289a04d12100db370d81485cdf75e47ca` on one L4.
+The server took token IDs for cold JSON and text for warm SSE. Both
+outputs matched the decoded six-token greedy reference computed without
+a cache. The second request hit 144 of 150 prompt tokens. Chat returned
+the correct sum of 17 and 26 and included an empty `<think>` block in
+the content. This adapter does not separate Qwen reasoning tags yet.
+All three requests ended with zero pins and zero outstanding work.
+Only the CPU run exercised gRPC and cancellation through this frontend.
+See [the benchmark prerequisites](benchmark.md) before timing this path.
