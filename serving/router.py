@@ -96,6 +96,7 @@ def worker(args):
 class Replica:
     url: str
     online: bool = False
+    version: tuple[int, int] | None = None
     gaps: int = 0
     snapshots: int = 0
     events: int = 0
@@ -138,6 +139,7 @@ class Router:
                 raise ValueError("incomplete routing update")
             if any(not isinstance(hints[name], list) for name in fields):
                 raise ValueError("invalid routing page list")
+            version = hints["epoch"], hints["seq"]
             if full:
                 if self.index.snapshot(i, **hints) != "applied":
                     raise ValueError("obsolete snapshot")
@@ -148,6 +150,11 @@ class Router:
                 if result == "gap":
                     replica.gaps += 1
                     return await self.refresh(i, True)
+                # The index ignores both duplicates and regressions. Only an
+                # exact duplicate still confirms this endpoint's watermark.
+                if result == "ignored" and version != replica.version:
+                    raise ValueError("obsolete routing event")
+            replica.version = version
             replica.online = True
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, RecursionError) as exc:
             if replica.online:

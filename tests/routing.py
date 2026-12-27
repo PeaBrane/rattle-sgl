@@ -214,10 +214,14 @@ async def interrupted_stream(front, worker, port):
     prompt = next(f"{i:04}!" for i in range(100)
                   if page_keys(list(f"{i:04}".encode()), WIDTH)[0] % 2 == 0)
 
+    version = (2, 5)
+
     async def snapshot(request):
+        pages = ({"gpu": [], "cpu": page_keys(list(prompt.encode()), WIDTH)}
+                 if "full" in request.query else {"put_gpu": [], "put_cpu": [], "remove": []})
         return web.json_response({
-            "model": "mock", "page_size": WIDTH, "epoch": 2, "seq": 0, "queue": 0,
-            "gpu": [], "cpu": page_keys(list(prompt.encode()), WIDTH),
+            "model": "mock", "page_size": WIDTH, "epoch": version[0], "seq": version[1],
+            "queue": 0, **pages,
         })
 
     async def truncate(request):
@@ -234,10 +238,20 @@ async def interrupted_stream(front, worker, port):
     await runner.setup()
     try:
         await web.TCPSite(runner, "127.0.0.1", port).start()
-        before = (await wait_idle(worker))["submitted_requests"]
         await sync(front, True)
+        assert (await sync(front))[1]["online"]  # Exact duplicate.
+        for version in ((2, 4), (1, 99)):
+            assert not (await sync(front))[1]["online"], version
+            await routed(front, prompt, 0, 0)
+            await get_json(worker, "POST", "/flush_cache")
+            assert not (await sync(front, True))[1]["online"]
+            version = (2, 5)
+            assert (await sync(front, True))[1]["online"]
+        version = (3, 0)
+        assert (await sync(front))[1]["online"]
+        before = (await wait_idle(worker))["submitted_requests"]
         async with front.post(COMPLETIONS, json={"prompt": prompt, **STREAM}) as r:
-            assert r.headers["X-Replica"] == "1" and r.headers["X-Hint-Epoch"] == "2"
+            assert r.headers["X-Replica"] == "1" and r.headers["X-Hint-Epoch"] == "3"
             assert r.headers["X-Hint-CPU-Pages"] == "1"
             first = await read_event(r)
             assert first["id"] == r.headers["X-Request-ID"] and first["choices"][0]["text"] == "a"

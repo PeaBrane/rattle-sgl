@@ -41,6 +41,10 @@ delta and increments its sequence on a change. Each frontend takes a full
 snapshot at startup, polls every 250 ms by default, reconciles every 20
 polls and requests a fresh snapshot after a gap or a replacement. A failed
 poll removes that worker from selection until a successful snapshot.
+An equal-version delta confirms a duplicate. A polled endpoint that
+reports an older incarnation or sequence loses eligibility immediately.
+The index keeps its high watermark so an obsolete snapshot cannot
+re-enable the replica.
 `POST /routing` on a frontend forces a poll and reports per-worker counters.
 Add `?full` to force snapshots. `--poll-ms 0` gives tests manual control.
 Worker `GET /routing` and `GET /routing?full` return the latest delta and

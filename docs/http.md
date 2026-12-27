@@ -75,7 +75,7 @@ The API returns `400` for invalid or unsupported fields, `409` for an already ac
 - `GET /metrics` returns JSON counters and scheduler statistics, including page occupancy and prefix hits. Health and metrics remain available while the worker runs a forward.
 - `POST /flush_cache` clears cached prefixes while idle. It returns `409` if work is active.
 
-The batch worker runs one forward at a time. The event loop can accept requests or cancellations during a forward. For Qwen, streaming decodes the generated prefix at each token so incomplete UTF-8 bytes can carry over to the next event.
+The batch worker runs one forward at a time. The event loop can accept requests or cancellations during a forward. For Qwen, streaming decodes the generated prefix at each token so incomplete UTF-8 bytes can carry over to the next event. A cancelled stream ends with an empty text delta and discards withheld bytes. A cancelled JSON request returns empty text. Both still count generated tokens in usage.
 
 ## Smoke test
 

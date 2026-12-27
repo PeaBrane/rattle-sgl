@@ -7,8 +7,14 @@ import json
 import socket
 import sys
 from tempfile import TemporaryFile
+from types import SimpleNamespace
 
 import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from serving.driver import Event
+from serving.http_server import Completion, json_completion, stream_completion
 
 
 COMPLETIONS = "/v1/completions"
@@ -53,6 +59,40 @@ async def wait_idle(session):
             return stats
         assert loop.time() < deadline, stats
         await asyncio.sleep(0.01)
+
+
+async def check_split_character():
+    class SplitTokenizer:
+        def decode(self, tokens, **kwargs):
+            return b"".join([b"A\xe2", b"\x82\xac"][i] for i in tokens).decode(errors="replace")
+
+    async def stream(request):
+        completion = Completion("split", 1, 1)
+        completion.events.put_nowait(Event(1, 0, False, ""))
+        if "stop" in request.query:
+            completion.events.put_nowait(Event(1, None, True, "cancelled"))
+        else:
+            completion.events.put_nowait(Event(1, 1, True, "length"))
+        service = SimpleNamespace(tokenizer=SplitTokenizer())
+        if "json" in request.query:
+            return await json_completion(service, completion, {})
+        return await stream_completion(request, service, completion, {}, True)
+
+    app = web.Application()
+    app.router.add_get("/", stream)
+    async with TestClient(TestServer(app)) as client:
+        for url, reason, last, count in (("/", "length", "€", 2), ("/?stop", "cancelled", "", 1)):
+            async with client.get(url) as response:
+                first, end, usage = await read_remaining(response)
+                assert first["choices"][0]["text"] == "A"
+                assert end["choices"][0]["text"] == last, end
+                assert end["choices"][0]["finish_reason"] == reason
+                assert usage["usage"]["completion_tokens"] == count
+        async with client.get("/?stop&json") as response:
+            result = await response.json()
+            assert result["choices"][0]["text"] == ""
+            assert result["choices"][0]["finish_reason"] == "cancelled"
+            assert result["usage"]["completion_tokens"] == 1
 
 
 async def check_stream(session):
@@ -161,6 +201,7 @@ async def wait_ready(session, process):
 
 
 async def smoke(binary):
+    await check_split_character()
     with socket.socket() as port_reservation:
         port_reservation.bind(("127.0.0.1", 0))
         port = port_reservation.getsockname()[1]

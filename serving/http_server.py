@@ -264,7 +264,8 @@ async def stream_completion(
                 continue
             if event.token is not None:
                 generated.append(event.token)
-            current = decode(service.tokenizer, generated)
+            # A cancellation cannot flush a character withheld by the previous delta.
+            current = sent if event.reason == "cancelled" else decode(service.tokenizer, generated)
             if not event.finished:
                 # Byte-level tokenizers may end a partial UTF-8 character with U+FFFD.
                 current = current.rstrip("\ufffd")
@@ -298,7 +299,7 @@ async def json_completion(service: Serving, completion: Completion, base: dict) 
         if event.token is not None:
             generated.append(event.token)
         if event.finished:
-            text = decode(service.tokenizer, generated)
+            text = "" if event.reason == "cancelled" else decode(service.tokenizer, generated)
             return web.json_response({
                 **base, "choices": [choice(text, event.reason)],
                 "usage": usage(completion, generated),
