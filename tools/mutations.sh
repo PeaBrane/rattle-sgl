@@ -6,6 +6,14 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+check_rejection skip_decode_copy schedule \
+    '    *pending = 3;' \
+    '    *pending = 0;' \
+    schedule-handover returns-clause-queued
+check_rejection restore_placeholder schedule \
+    '        *ticket == 0 || *ticket != received || (lane == 7 && issued >= stored) {' \
+    '        *ticket == 0 || *ticket != received {' \
+    schedule-handover returns-clause-no_placeholder
 check_rejection stopped_import peer_gate \
     '    let keep = success && !stopped && !cached;' \
     '    let keep = success && !cached;' \

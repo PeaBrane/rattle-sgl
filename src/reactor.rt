@@ -3,7 +3,7 @@
 use crate::device::Device;
 use crate::spec_native::Event;
 use crate::wire::Input;
-use crate::{Scheduler, cache, handoff, peer, residency, wire};
+use crate::{Scheduler, cache, handoff, peer, residency, schedule, tier, wire};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{stdout, ErrorKind, Read, Write};
@@ -286,8 +286,21 @@ impl Registry {
             }
             return;
         }
-        let settled = if let Some(tier) = &mut s.tier {
-            tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos))
+        let settled = if lane >= tier::COMPUTE {
+            let tier = s.tier.as_mut().unwrap();
+            match tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos)) {
+                Some(true) if s.lazy.is_some() => {
+                    match schedule::handover(
+                        r.lane, lane, &mut r.ticket, ticket, r.cancelled, &mut r.pending,
+                        r.issued, r.tokens.len(),
+                    ) {
+                        3 => Some(false),
+                        5 => Some(true),
+                        _ => panic!("invalid split prefill receipt"),
+                    }
+                }
+                result => result,
+            }
         } else {
             match handoff::receive(
                 r.lane, lane, &mut r.ticket, ticket, r.cancelled,

@@ -32,6 +32,18 @@ pub fn next(
         (missing ≡ true) × (ready < prompt)
     }
     ensures pending_copy { result ≡ 3 → pending ≡ 3 }
+    ensures mirror {
+        split ≡ true → lazy ≡ true → pending ≡ 3 → ticket ≡ 0 → stopped ≡ false →
+        ready < stored → 0 < width → 0 < chunk → result ≡ 3
+    }
+    ensures prefill_pool {
+        split ≡ true → result ≡ 5 → (tier ≡ true) × (lazy ≡ true) ×
+        (pending ≡ 0) × (ready < prompt) × (missing ≡ false)
+    }
+    ensures dma {
+        split ≡ true → ((result ≡ 7) ⊎ (result ≡ 8)) →
+        (lazy ≡ true) × (missing ≡ false) × (ready + width < prompt)
+    }
     ensures restore {
         result ≡ 7 → (tier ≡ true) × (pending ≡ 0) × (local ≡ true) ×
         (ready % width ≡ 0) × (ready + width < stored)
@@ -49,9 +61,19 @@ pub fn next(
         return 9;
     }
     if tier {
-        if split || (pending != 0 && pending != 6) { return 9; }
+        if split {
+            if !lazy { return 9; }
+            if pending == 3 { return 3; }
+            if pending == 0 {
+                if ready >= prompt { return 2; }
+                let placement = residency::choose(ready, prompt, width, chunk, missing, pressure);
+                if placement != 1 { return placement; }
+            }
+        }
+        if pending != 0 && pending != 6 { return 9; }
         let aligned = ready % width == 0;
-        let lane = tier_gate::select(ticket, pending, stored - ready, width, aligned && local);
+        let reusable = aligned && local && (!split || (ready < prompt && width < prompt - ready));
+        let lane = tier_gate::select(ticket, pending, stored - ready, width, reusable);
         if lane == 5 && peer && !local && aligned && ready < prompt && width < prompt - ready {
             return 8;
         }
@@ -68,4 +90,38 @@ pub fn next(
         return residency::choose(ready, prompt, width, chunk, missing, pressure);
     }
     lane
+}
+
+/// After the last prefill-side user (forward, spill or restore) has drained,
+/// preserve the span and prediction for P→D. Only cancellation can pass this
+/// receipt directly to retirement. It keeps the matching ticket for close.
+#[total]
+pub fn handover(
+    lane: u8, received_lane: u8, ticket: &mut u64, received: u64,
+    stopped: bool, pending: &mut u8, issued: usize, stored: usize,
+) -> u8
+    ensures accepted {
+        (result ≢ 0) ↔ ((5 ≤ lane) × (lane ≤ 7) × (received_lane ≡ lane) ×
+            (0 < ticket.old) × (ticket.old ≡ received) × (pending.old ≡ 0) ×
+            ((lane ≢ 7) ⊎ (issued < stored)))
+    }
+    ensures no_placeholder { lane ≡ 7 → result ≢ 0 → issued < stored }
+    ensures queued {
+        result ≢ 0 → stopped ≡ false → (result ≡ 3) × (pending.new ≡ 3) × (ticket.new ≡ 0)
+    }
+    ensures drain {
+        result ≢ 0 → stopped ≡ true → (result ≡ 5) × (ticket.new ≡ received)
+    }
+    ensures retained {
+        (result ≡ 0) ⊎ (stopped ≡ true) → (ticket.new ≡ ticket.old) × (pending.new ≡ pending.old)
+    }
+{
+    if *pending != 0 || lane < 5 || lane > 7 || lane != received_lane ||
+        *ticket == 0 || *ticket != received || (lane == 7 && issued >= stored) {
+        return 0;
+    }
+    if stopped { return 5; }
+    *ticket = 0;
+    *pending = 3;
+    3
 }

@@ -104,6 +104,7 @@ run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
 run_case pd-lazy -m tests.pd_lazy --binary "$binary"
 run_case peer-cache -m tests.peer_cache "$binary" "$worker" "$route"
+run_case split-peer -m tests.split_peer "$binary" "$worker"
 for mode in peer pd; do
     run_case "reuse-$mode" -m tests.reuse_parity --binary "$binary" --worker "$worker" \
         --model mock --mode "$mode" --report "$out/reuse-$mode.json"

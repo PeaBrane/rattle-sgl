@@ -26,20 +26,29 @@ LIMIT = 8
 
 
 class Node:
-    def __init__(self, stack, host, worker, epoch, lane, local, remote):
+    def __init__(self, stack, host, worker, epoch, lane, local, remote, *, split=False):
         self.epoch = epoch
         self.port, data = (sock.getsockname()[1] for sock in local)
         other, peer = remote
+        flags = []
+        if split:
+            decoder = stack.enter_context(child(worker, "--mode", "decode", "--model", "mock"))
+            decode, transfer = device_ports(decoder, 2)
+            flags = ["--decode-port", str(transfer)]
         local[1].close()
         self.device = stack.enter_context(child(
-            worker, "--mode", "peer", "--model", "mock", "--peer-listen", f"{HOST}:{data}",
+            worker, "--mode", "prefill" if split else "peer", "--model", "mock", *flags,
+            "--peer-listen", f"{HOST}:{data}",
             "--peer", f"{other}={HOST}:{peer}",
         ))
-        ports = device_ports(self.device, 5)
+        ports = device_ports(self.device, 7 if split else 5)
+        if split:
+            ports.append(decode)
         self.gate = stack.enter_context(watch_reply(ports, lane))
         local[0].close()
         self.process = stack.enter_context(child(
-            host, "--serve-peer", str(self.port), *map(str, ports), "--route-epoch", str(epoch),
+            host, "--serve-split-peer" if split else "--serve-peer", str(self.port),
+            *map(str, ports), "--route-epoch", str(epoch),
             "--peer-domain", str(DOMAIN), "--kv-events",
         ))
         assert reactor.listen_port(self.process.stdout) == self.port
@@ -221,23 +230,28 @@ def cancel_import(a, b, label, *, disconnect):
 
 
 @contextmanager
-def peer_nodes(host, worker):
+def peer_nodes(host, worker, *, split=False, split_donor=False):
     with ExitStack() as stack:
         sockets = [stack.enter_context(socket.socket()) for _ in range(4)]
         for sock in sockets:
             sock.bind((HOST, 0))
         ports = [sock.getsockname()[1] for sock in sockets]
-        a = Node(stack, host, worker, 11, 0, sockets[:2], ports[2:])
-        b = Node(stack, host, worker, 22, 3, sockets[2:], ports[:2])
+        a = Node(stack, host, worker, 11, 0, sockets[:2], ports[2:], split=split_donor)
+        b = Node(stack, host, worker, 22, 5 if split else 3, sockets[2:], ports[:2], split=split)
         yield stack, a, b
 
 
-def run(host, worker, route):
-    prefer_local(route)
-    with peer_nodes(host, worker) as (stack, a, b):
+def run(host, worker, route, *, split=False):
+    with peer_nodes(host, worker, split=split, split_donor=split) as (stack, a, b):
         decisions = routed(PeerIndex(stack, route, a.port, b.port), a, b)
+        # Reverse the roles. A local recompute can match the tokens but
+        # cannot satisfy the donor, import and restore receipts.
+        reverse = seed(b, 5)
+        with a.hinted(50, reverse, b) as stream:
+            check_events(stream, 50, expected_tokens(reverse, LIMIT))
+        b.idle(peer_exports=1)
+        a.idle(peer_imports=1, restores=1)
         # Identical last page on A, different ancestor. B already owns the ancestor.
-        seed(b, 5)
         miss(a, b, 51, tokens((5, 2)) + [777], start=1, end=2)
         miss(a, b, 52, seed(a, 6), source=a.epoch - 1)
         miss(a, b, 53, seed(a, 7), epoch=b.epoch - 1)
@@ -277,8 +291,8 @@ def wait_for_peer_polls(port):
         assert monotonic() < deadline, (port, polls)
 
 
-def native(host, worker, route, frontend):
-    with peer_nodes(host, worker) as (_, a, b), TemporaryDirectory() as assets:
+def native(host, worker, route, frontend, *, split=False):
+    with peer_nodes(host, worker, split=split) as (_, a, b), TemporaryDirectory() as assets:
         fixture(Path(assets))
         with socket.socket() as reserved:
             reserved.bind((HOST, 0))
@@ -334,7 +348,10 @@ if __name__ == "__main__":
     parser.add_argument("--frontend", type=Path, help="also test rattle-dynamo --peer over HTTP")
     args = parser.parse_args()
     host, worker, route = args.host.resolve(), args.worker.resolve(), args.route.resolve()
+    prefer_local(route)
     report = run(host, worker, route)
+    report["split"] = run(host, worker, route, split=True)
     if args.frontend:
         report["frontend"] = native(host, worker, route, args.frontend.resolve())
+        report["split_frontend"] = native(host, worker, route, args.frontend.resolve(), split=True)
     print(json.dumps(report, sort_keys=True))

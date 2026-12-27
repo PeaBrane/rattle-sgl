@@ -10,6 +10,12 @@ use std::io::{Read, Write, ErrorKind};
 use std::net::TcpStream;
 use std::time::Instant;
 
+// P owns tier compute, both copy commands, local DMA and peer exchange.
+// D accepts its own forward link after the seven P links have paired.
+pub const SPLIT_PEER: [u8; 8] = [
+    tier::COMPUTE, 3, 4, tier::SPILL, tier::RESTORE, crate::peer::IMPORT, 9, 2,
+];
+
 pub struct Device {
     pub lane: u8,
     socket: TcpStream,
@@ -28,7 +34,9 @@ impl Device {
     ) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         socket.set_nodelay(true).unwrap();
-        let magic = if speculative {
+        let magic = if s.lazy.is_some() && s.tier.is_some() {
+            0x53500101u32 + SPLIT_PEER.iter().position(|&id| id == lane).unwrap() as u32
+        } else if speculative {
             assert_eq!(lane, 0);
             spec_native::MAGIC
         } else if lane == 0 {

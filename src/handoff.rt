@@ -5,7 +5,7 @@
 //! may place a short prompt suffix on 2 or pull a missing page on 4.
 //! Every issued operation, including each copy, has its own ticket.
 
-use crate::{ledger, row};
+use crate::{ledger, row, schedule};
 
 #[total]
 pub fn select(active: u64, pending: u8, prompt: usize, ready: usize) -> u8
@@ -129,12 +129,15 @@ pub fn receive(
 /// a prompt chunk or a page-ending decode through its mirror, optionally
 /// stopping in flight. Both matching receipts must attest quiescence. Code
 /// 6 also excludes the private partial decode that needs no mirror.
+/// For a tier producer (5..7), start from a funded span and its final
+/// quiescent P-side ticket. DMA settlement and exact key validation are
+/// separate obligations. Only intermediate chunks can use a restore.
 #[total]
 pub fn copy_trace(
     refs: &mut [usize], table: &[usize], ranks: &mut [usize],
     pinned: &mut usize, committed: &mut usize, demand: usize,
     frontier: u64, left: usize, prompt: usize, start: usize, issued: usize,
-    stored: usize, width: usize, token: u32, eos: bool, room: bool, stop: bool,
+    stored: usize, width: usize, token: u32, eos: bool, room: bool, stop: bool, producer: u8,
 ) -> (u8, bool, bool, bool)
     ensures finishes {
         frontier + 1 < types.page-MAX → 0 < left → start < issued → issued ≤ stored →
@@ -188,10 +191,23 @@ pub fn copy_trace(
         return (6, false, false, false);
     }
     let sent = ticket;
-    let next = receive(lane, lane, &mut ticket, sent, closed, boundary,
-                       &mut pending, &mut prediction, token, eos);
-    prove! { (3 ≤ next) × (next ≤ 4) × (ticket ≡ 0) × (pending ≡ next) };
-    let mirror = select(ticket, pending, prompt, ready);
+    let restored = producer == 7 && issued < stored;
+    let mirror = if start < prompt && (producer == 5 || producer == 6 || restored) {
+        prediction = (token, eos);
+        let queued = schedule::handover(
+            producer, producer, &mut ticket, sent, closed, &mut pending, issued, stored,
+        );
+        prove! { (queued ≡ 3) × (ticket ≡ 0) × (pending ≡ 3) };
+        schedule::next(
+            true, true, true, ticket, closed, pending, prompt, ready, stored, width, width,
+            false, true, false, false,
+        )
+    } else {
+        let next = receive(lane, lane, &mut ticket, sent, closed, boundary,
+                           &mut pending, &mut prediction, token, eos);
+        prove! { (3 ≤ next) × (next ≤ 4) × (ticket ≡ 0) × (pending ≡ next) };
+        select(ticket, pending, prompt, ready)
+    };
     prove! { (start < prompt → mirror ≡ 3) × (prompt ≤ start → mirror ≡ 4) };
     pending = 0;
     if !row::issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
