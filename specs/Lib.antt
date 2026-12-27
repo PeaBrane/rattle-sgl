@@ -22,6 +22,13 @@ eligible refs table blocked =
 abbrev pub releasable : List ℕ → List ℕ → Type 0
 releasable refs table = eligible refs table 0
 
+-- Every existing page is covered by a physical pin. Capacity for the
+-- unallocated suffix comes from committed slots not yet pinned.
+abbrev pub funded : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+funded capacity pinned committed used demand =
+    (used ≤ demand) × (used ≤ pinned) × (pinned ≤ committed) ×
+    (committed ≤ capacity) × (demand - used ≤ committed - pinned)
+
 -- The reverse index is valid only on pages visited in this traversal.
 abbrev pub indexed : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
 indexed refs table ranks stop blocked =

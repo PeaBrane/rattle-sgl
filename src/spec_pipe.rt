@@ -150,7 +150,7 @@ pub fn acknowledge(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], ou
         r.ticket = 0;
         r.left = left;
     } else {
-        s.retire(0, round.launch);
+        assert_eq!(s.retire(0, round.launch), code != 3);
     }
     write!(out, "{} {}", code, left).unwrap();
     for token in &round.predictions[..send] {

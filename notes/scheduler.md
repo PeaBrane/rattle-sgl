@@ -12,7 +12,7 @@ the calling protocol. Their composition needs tests and review.
 | `pages::release_table` | Preflight rejects aliases, invalid pages and unequal tickets without changing any reference. Success decrements each member once, preserves every nonmember and accounts for the last reader. | Pass the complete owning table once. A copied table with a reused ticket could consume another reader. |
 | `ledger::reserve` | Measure overlap on the real reference slice. Pin exactly the distinct prefix members and charge demand less the already pinned overlap, within capacity. | Bind the table to the requested prefix, supply the true demand and install the admitted row. |
 | `ledger::grow` | Append exactly one previously unpinned page to the actual row, keeping commitments fixed. Preserve valid table membership and the remaining demand of peers. | Use the owning row and demand. Detach any old radix entry before allocation. |
-| `ledger::retire` | Release a validated table against the supplied ticket and subtract exactly its unused suffix from outstanding demand. Preserve distinct-pin accounting. | Establish physical quiescence, remove that row once and update the free list. |
+| `ledger::close` | Decide the first Stop once. Retain issued work or immediately retire an idle row. A matching terminal receipt consumes the ticket and releases the table and its unused suffix together. A stopped row makes no second terminal decision. | Select the actual admitted row, authenticate the terminal receipt and physical quiescence, then apply the decision and update the free list. |
 | `ledger::retract` | For a matching nonzero ticket, check the cleared interval against the page geometry and release exactly the single-reader suffix. Commitments stay fixed while the removed pins become future demand. | Authenticate the cleanup grant, private ownership and quiescence. Truncate the table and return those pages to the free list once. |
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
@@ -43,6 +43,41 @@ An initially correct count therefore stays correct across these calls.
 Rejection leaves both counters and all reference counts unchanged.
 The reverse lookup used for duplicate detection is scratch space.
 
+### From admission to the last pin
+
+The [funding predicate](../specs/Lib.antt) relates a row's page count
+and demand to the pool's distinct pins, commitments and capacity.
+Admission establishes it. Growth preserves it and extends the table.
+Speculative retraction preserves funding for the retained length. The
+caller must actually truncate the table after a successful retraction.
+Release also requires distinct, in-range members with positive references
+and a scratch index sized to the pool.
+
+The host passes the admitted row's cancellation bit and ticket by mutable
+reference to `ledger::close`. These states distinguish an idle request
+from a spent one, even though both have ticket zero.
+
+| Entry state | Stop | Terminal receipt matching a nonzero ticket |
+| --- | --- | --- |
+| Open, idle | Decide terminal and release | Reject |
+| Open, issued | Decide terminal and retain every pin and reservation | Decide terminal and release |
+| Stopped, issued | Reject | Release silently |
+| Closed, spent | Reject | Reject |
+
+Successful release sets the bit and clears the ticket in the same
+transition as the reference and debt updates. A rejected event leaves
+all of those fields unchanged. For example, two readers can own the
+same page with a reference count of two. After one reader retires, the
+page still has a positive count. Checking only the table would allow a
+second release to steal the remaining pin. The spent row rejects it.
+
+This is a per-row guarantee. The Rust-dialect caller still serializes
+access, supplies fresh tickets and coherent row identities, selects
+terminal events using the stream or speculative gate, and handles
+publication, removal and reuse. It must honor the worker's completion
+fence and keep peer actions consistent with the row. No theorem here
+connects all concurrent requests or establishes physical quiescence.
+
 The following liveness argument still depends on the caller. A table's locked
 prefix includes its ancestors, so a pinned descendant cannot trap an
 unpinned ancestor. In a finite acyclic cache, if a reserved allocation
@@ -62,6 +97,24 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The x86-64 Linux host with checked row closure matched its Rattle verdict at
+SHA-256 `f70596b3cea926c57941e82b51b06b3ced6407aee7ce5af719b46e19cf308960`.
+The checker rejected both new [negative controls](../docs/build.md).
+Forgetting an in-flight Stop broke `once`. Keeping a spent ticket broke
+`consumed`. The restored executable was byte-identical. This run covered
+only the two new mutations.
+
+On that executable, [CPU replay](../docs/regressions.md) passed 432 fork
+histories and seeds 0–31. The [HTTP test](../tests/reactor.py) stopped a
+row sharing 17 pages with a peer after chunked prefill. Stale and crossed
+receipts preserved 19 pinned pages and 20 committed slots. The matching
+receipt released the private page and one unused reservation. The peer
+and a successor reusing the storage both matched independent checksums.
+All seven invalid replies across the test were counted as stale. Final
+pin, commitment and in-flight counts were zero.
+
+### Admission readiness
+
 The Linux host with admission readiness matched its Rattle verdict at
 SHA-256 `7b7ece0e5d38cc1524c409569d41619ee8e1d0991d6981a96210178e372aa090`.
 It passed 432 fork histories, seeds 0–1023, 682 speculative pairs and
@@ -73,7 +126,7 @@ metrics and cache snapshots remained readable. This checks the cutoff
 logic at a reduced limit. Readiness and the socket loop remain tested
 Rust-dialect code.
 
-### Earlier builds
+### Combined host and speculative retirement
 
 The combined Linux host in `modesProof6` matched its Rattle verdict at
 SHA-256 `50c69db49ee446f603b40c3dbc61673ce3193218a3cd3cf35e5557c0ea84dfbe`.
@@ -124,13 +177,6 @@ fed a single forward copy batch. All 11 checksum requests
 matched private recomputation with zero final pins or reservations.
 These tests exercise the scheduler glue that supplies the checked
 decisions with the correct fields.
-
-The integrated host now keeps the live ticket through the last release.
-The release function checks it against the reply on every page. Its
-return value updates the distinct-pin counter used by admission. This
-connects two pieces of the accounting. The caller still has to walk the
-right table once, remove exactly that request and maintain the forest.
-There is no whole-pool induction proof yet.
 
 The build with SHA-256
 `e8b1dde61406583f14cde9301478016d0920fa735d1b899c98a0dcb651c5dc08`

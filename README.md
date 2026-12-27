@@ -18,11 +18,14 @@ should establish the next step's preconditions while preserving the same
 ownership invariant. A stale completion must leave a successor untouched.
 Once all users of the allocation finish, the matching completion should
 retire the request exactly once, assuming fair service and eventual delivery.
-Today the [checked reservation logic](src/ledger.rt) counts overlap
-directly on the live page table, grows it as pages are assigned, and
-retires it against a matching ticket. The caller still has to supply
-the right request, original demand and evidence that every user has
-finished. The integrated proof of that sequence is open.
+
+Today [admission, growth and rollback](src/ledger.rt) share a checked
+capacity invariant. On an admitted row, Stop and retirement use the same
+checked transition. It consumes the live ticket when it releases the
+table. Replaying a completion against that state cannot take a peer's pin,
+even when the entire table is shared. The event loop still selects the
+row, supplies its demand, authenticates terminal completions and applies
+output decisions. Proving that whole sequence remains open.
 
 That distinction shapes our work on admission and scheduling, asynchronous
 request lifetimes, KV ownership, distributed handoffs, speculative commit

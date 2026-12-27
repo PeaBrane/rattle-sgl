@@ -98,22 +98,18 @@ impl Scheduler {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
             return false;
         };
-        if self.active[i].cancelled {
-            return false;
+        let (decide, recycle) = self.pool.close(&mut self.active[i], true, 0);
+        if recycle {
+            self.active.remove(i);
         }
-        if self.active[i].ticket == 0 {
-            self.retire(i, 0);
-        } else {
-            // Cancellation is logical. The issued write still owns its pages.
-            self.active[i].cancelled = true;
-        }
-        true
+        decide
     }
 
-    fn retire(&mut self, i: usize, completed: u64) {
-        let r = &self.active[i];
-        self.pool.release(&r.table, r.demand, r.ticket, completed);
+    fn retire(&mut self, i: usize, completed: u64) -> bool {
+        let (decide, recycle) = self.pool.close(&mut self.active[i], false, completed);
+        assert!(recycle);
         self.active.remove(i);
+        decide
     }
 
     fn committed(&self) -> usize {
@@ -189,6 +185,10 @@ impl Scheduler {
             return (5, false, false, false);
         };
         let r = &mut self.active[i];
+        // A prefix hit may be admitted but not issued, with ready > issued.
+        if r.ticket == 0 {
+            return (5, false, false, false);
+        }
         let (pending, left, final_chunk) =
             progress::advance(r.tokens.len() - r.ready, r.left, r.issued - r.ready);
         let action = stream_gate::settle(r.ticket, ticket, r.cancelled, r.left, final_chunk, eos, room);
@@ -196,13 +196,13 @@ impl Scheduler {
             return action;
         }
         if action.0 == 3 {
-            self.retire(i, ticket);
+            assert!(!self.retire(i, ticket));
             return action;
         }
         self.pool.publish(&r.table, &r.tokens, r.ready, r.issued);
         r.ready = r.issued;
         if action.0 == 2 || action.0 == 4 {
-            self.retire(i, ticket);
+            assert!(self.retire(i, ticket));
             return action;
         }
         r.ticket = 0;

@@ -65,6 +65,14 @@ check_rejection stranded_suffix ledger \
     '            *committed = left + (debt - suffix);' \
     '            *committed = left + debt;' \
     ledger-retire returns-clause-charge
+check_rejection forgotten_stop ledger \
+    '            *closed = true;' \
+    '            *closed = false;' \
+    ledger-close returns-then-outstanding-clause-once
+check_rejection replayable_release ledger \
+    '    *ticket = 0;' \
+    '    *ticket = completed;' \
+    ledger-close returns-clause-consumed
 check_rejection wrong_rank rank_gate \
     '    if expected == 0 || expected != received || lane != rank || rank > 1 {' \
     '    if expected == 0 || expected != received || rank > 1 {' \

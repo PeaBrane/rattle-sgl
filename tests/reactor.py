@@ -220,30 +220,49 @@ def check_cancellation(port, worker):
 
 
 def check_shared_cancellation(port, worker, baseline):
-    prompt = list(range(1000, 1145))
-    # Hold a different ticket so both hits join the same batch.
+    prompt = list(range(1000, 1288))
+    fork = prompt[:-1] + [2301]
+    # The first chunk extends the warm prefix by eight pages. The fork
+    # can share them only after the worker acknowledges that chunk.
     with (
-        generate(port, 10, [50], 1) as barrier,
-        generate(port, 11, prompt, 1) as stopped,
-        generate(port, 12, prompt, 1) as survivor,
+        generate(port, 11, prompt, 17) as stopped,
+        generate(port, 12, fork, 1) as survivor,
     ):
-        complete_stream(worker, barrier, worker.batch()[10], expected_tokens([50], 1), 1)
+        first = worker.batch()[11]
+        assert (first.start, first.tokens) == (144, prompt[144:272]), first
+        wait_metrics(port, active=1, inflight=1, waiting=1, pinned=17, committed=19)
+        earlier = worker.complete(first)
         rows = worker.batch()
         assert rows.keys() == {11, 12}, rows
         a, b = rows[11], rows[12]
-        assert a.start == b.start == 144
-        assert a.pages[:-1] == b.pages[:-1] and a.pages[-1] != b.pages[-1]
-        both = wait_metrics(port, active=2, inflight=2, pinned=11, committed=11)
+        assert (a.start, a.tokens) == (272, prompt[272:]), a
+        assert (b.start, b.tokens) == (272, fork[272:]), b
+        assert a.pages[:-1] == b.pages[:-1] == first.pages and a.pages[-1] != b.pages[-1]
+        both = wait_metrics(port, active=2, inflight=2, pinned=19, committed=20)
         request_json(port, "DELETE", "/generate/11")
         finish(stopped, 11, "cancelled")
-        worker.link.sendall(struct.pack("<QQII", a.rid, b.ticket, 99, 0))
-        wait_metrics(port, stale=both["stale"] + 1, pinned=11, committed=11, inflight=2)
+        crossed = struct.pack("<QQII", a.rid, b.ticket, 99, 0)
+        worker.link.sendall(earlier + crossed)
+        held = dict(both, stale=both["stale"] + 2, cancelled=baseline["cancelled"] + 1,
+                    terminals=baseline["terminals"] + 1)
+        wait_metrics(port, **held)
+        # Retire only the private page and the unallocated decode reservation.
         replay = worker.complete(a)
-        wait_metrics(port, active=1, pinned=10, committed=10, inflight=1)
-        worker.link.sendall(replay)
-        wait_metrics(port, stale=both["stale"] + 2, pinned=10, inflight=1)
-        complete_stream(worker, survivor, b, expected_tokens(prompt, 1), len(prompt))
-    return wait_metrics(port, **IDLE, hits=baseline["hits"] + 288,
+        wait_metrics(port, **dict(held, active=1, inflight=1, pinned=18, committed=18))
+        complete_stream(worker, survivor, b, expected_tokens(fork, 1), len(fork))
+
+    wait_metrics(port, **IDLE)
+    # The cancelled full page must be recycled as storage, never as a hit.
+    continuation = prompt + [42]
+    with generate(port, 13, continuation, 2) as successor:
+        row = worker.batch()[13]
+        assert (row.start, row.tokens) == (272, continuation[272:]), row
+        assert row.pages[:-1] == a.pages and row.ticket != a.ticket, row
+        before = wait_metrics(port, active=1, inflight=1, pinned=19, committed=19)
+        worker.link.sendall(replay + struct.pack("<QQII", row.rid, a.ticket, 99, 0))
+        wait_metrics(port, **dict(before, stale=before["stale"] + 2))
+        complete_stream(worker, successor, row, expected_tokens(continuation, 2), len(continuation))
+    return wait_metrics(port, **IDLE, hits=baseline["hits"] + 144 + 272 + 272,
                         cancelled=baseline["cancelled"] + 1, terminals=baseline["terminals"] + 3)
 
 

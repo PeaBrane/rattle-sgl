@@ -58,16 +58,24 @@ impl Pool {
         true
     }
 
-    pub fn release(&mut self, table: &[usize], demand: usize, issued: u64, completed: u64) {
-        assert!(ledger::retire(
-            &mut self.refs, table, &mut self.ranks, &mut self.pinned, &mut self.committed,
-            demand, issued, completed,
-        ));
-        for &p in table {
+    pub fn close(&mut self, r: &mut crate::Request, stop: bool, completed: u64) -> (bool, bool) {
+        let repeated = stop && r.cancelled;
+        let (accepted, decide, recycle) = ledger::close(
+            &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
+            r.demand, &mut r.cancelled, &mut r.ticket, stop, completed,
+        );
+        // The caller has already matched terminal receipts. Any other rejection
+        // indicates a broken ownership invariant, never permission to recycle.
+        assert!(accepted || repeated);
+        if !recycle {
+            return (decide, false);
+        }
+        for &p in &r.table {
             if self.refs[p] == 0 && self.keys[p].is_empty() {
                 self.free.push(p);
             }
         }
+        (decide, true)
     }
 
     // The caller has authenticated the scrub grant. Transfer the certified

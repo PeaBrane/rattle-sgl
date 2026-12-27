@@ -3,7 +3,7 @@
 use crate::device::Device;
 use crate::spec_native::Event;
 use crate::wire::Input;
-use crate::{Scheduler, cache, handoff, stream_gate, wire};
+use crate::{Scheduler, cache, handoff, wire};
 use std::collections::HashSet;
 use std::fmt::Write as FmtWrite;
 use std::io::{stdout, ErrorKind, Read, Write};
@@ -196,15 +196,11 @@ impl Registry {
     }
 
     fn stop(&mut self, s: &mut Scheduler, id: u64) -> bool {
-        let slot = self.clients.iter().position(|c| c.id == Some(id) && !c.closing);
-        let ticket = s.active.iter().find(|r| r.id == id).map_or(0, |r| r.ticket);
-        let (decide, retain) = stream_gate::stop(slot.is_some(), ticket);
-        if !decide {
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == Some(id) && !c.closing) else {
             return false;
-        }
+        };
         assert!(s.cancel(id));
-        assert_eq!(retain, s.active.iter().any(|r| r.id == id && r.cancelled));
-        self.clients[slot.unwrap()].queue(wire::done(id, "cancelled"), true);
+        client.queue(wire::done(id, "cancelled"), true);
         self.terminals += 1;
         self.cancelled += 1;
         true

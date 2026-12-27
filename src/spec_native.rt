@@ -193,7 +193,7 @@ impl Lane {
             r.left = left;
             r.ticket = 0;
         } else {
-            s.retire(i, launch);
+            assert_eq!(s.retire(i, launch), code != 3);
         }
         Event::Settled(id, code, round.accepted, round.predictions)
     }

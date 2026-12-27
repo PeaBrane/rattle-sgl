@@ -112,6 +112,8 @@ syntax error, wrong goal or unexpected success fails the run.
 | Discard outstanding reservations at admission | `ledger-reserve` | `returns-clause-charge` |
 | Understate the new pin count | `ledger-grow` | `returns-clause-charge` |
 | Leave unused demand charged on retirement | `ledger-retire` | `returns-clause-charge` |
+| Forget an in-flight Stop | `ledger-close` | `returns-then-outstanding-clause-once` |
+| Keep a spent ticket after retirement | `ledger-close` | `returns-clause-consumed` |
 | Accept a stale suffix cleanup ticket | `ledger-retract` | `returns-clause-exact` |
 | Return a suffix held by another reader | `ledger-last_readers` | `loop-i-preserved` |
 | Fail to restore reservation credit after rollback | `ledger-retract` | `returns-clause-charge` |

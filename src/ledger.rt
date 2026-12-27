@@ -72,6 +72,10 @@ pub fn reserve(
         result ≡ true → specs.granted refs.old refs.new table.now (length table.now) ×
         specs.releasable refs.new table.now
     }
+    ensures funded {
+        result ≡ true →
+        specs.funded (length refs.new) pinned.new committed.new (length table.now) demand
+    }
 {
     if ranks.len() != refs.len() || !pages::index_table(refs, table, ranks, pages::MAX_REFS) {
         return false;
@@ -116,6 +120,10 @@ pub fn grow(
         (table.new ≡ table.old ++ [ page ]) ×
         (specs.releasable refs.old table.old → specs.releasable refs.new table.new)
     }
+    ensures funded {
+        result ≡ true → specs.funded (length refs.old) pinned.old committed (length table.old) demand →
+        specs.funded (length refs.new) pinned.new committed (length table.new) demand
+    }
 {
     if page >= refs.len() || refs[page] != 0 || table.len() >= demand ||
         *pinned > committed || demand - table.len() > committed - *pinned {
@@ -137,15 +145,13 @@ pub fn grow(
 /// Discard only this request's outstanding suffix and last-reader pins.
 /// Idle cancellation uses ticket zero on both sides.
 #[total]
-pub fn retire(
+fn retire(
     refs: &mut [usize], table: &[usize], ranks: &mut [usize],
     pinned: &mut usize, committed: &mut usize, demand: usize, issued: u64, completed: u64,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((issued ≡ completed) × (length ranks.old ≡ length refs.old) ×
-        (length table.now ≤ demand) × (length table.now ≤ pinned.old) ×
-        (pinned.old ≤ committed.old) × (committed.old ≤ length refs.old) ×
-        (demand - length table.now ≤ committed.old - pinned.old) ×
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand ×
         specs.releasable refs.old table.now)
     }
     ensures unchanged {
@@ -176,6 +182,81 @@ pub fn retire(
             true
         }
     }
+}
+
+/// Close an admitted row by Stop or by an authenticated terminal completion.
+/// Return (accepted, decide terminal, recycle row). An in-flight Stop decides
+/// the terminal now, but only its matching receipt can discharge the ledger.
+/// (closed, ticket) = (true, 0) is spent, even if peers still pin every page.
+#[total]
+pub fn close(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+    closed: &mut bool, ticket: &mut u64, stop: bool, completed: u64,
+) -> (bool, bool, bool)
+    ensures stale {
+        ((stop ≡ true) × (closed.old ≡ true)) ⊎
+        ((stop ≡ false) × ((ticket.old ≡ 0) ⊎ (ticket.old ≢ completed))) →
+        result ≡ (false, false, false)
+    }
+    ensures retain {
+        stop ≡ true → closed.old ≡ false → 0 < ticket.old →
+        result ≡ (true, true, false)
+    }
+    ensures once {
+        result.0 ≡ true → (closed.new ≡ true) × (result.1 ≡ not closed.old)
+    }
+    ensures deferred {
+        result.0 ≡ true → result.2 ≡ false →
+        (stop ≡ true) × (closed.old ≡ false) × (0 < ticket.old)
+    }
+    ensures rejected {
+        result.0 ≡ false → (result ≡ (false, false, false)) × (closed.new ≡ closed.old)
+    }
+    ensures held {
+        result.2 ≡ false → (ticket.new ≡ ticket.old) × (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures consumed {
+        result.2 ≡ true → (ticket.new ≡ 0) × (closed.new ≡ true) ×
+        ((stop ≡ true) → (closed.old ≡ false) × (ticket.old ≡ 0)) ×
+        ((stop ≡ false) → (0 < ticket.old) × (ticket.old ≡ completed))
+    }
+    ensures exact {
+        (result.2 ≡ true) ↔
+        ((((stop ≡ true) × (closed.old ≡ false) × (ticket.old ≡ 0)) ⊎
+          ((stop ≡ false) × (0 < ticket.old) × (ticket.old ≡ completed))) ×
+        (length ranks.old ≡ length refs.old) ×
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand ×
+        specs.releasable refs.old table.now)
+    }
+    ensures charge {
+        result.2 ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    let (decide, outstanding) = crate::stream_gate::stop(!*closed, *ticket);
+    if stop {
+        if !decide {
+            return (false, false, false);
+        }
+        if outstanding {
+            *closed = true;
+            return (true, true, false);
+        }
+    } else if !outstanding || *ticket != completed {
+        return (false, false, false);
+    }
+    let receipt = if stop { 0 } else { completed };
+    if !retire(refs, table, ranks, pinned, committed, demand, *ticket, receipt) {
+        return (false, false, false);
+    }
+    *ticket = 0;
+    *closed = true;
+    (true, decide, true)
 }
 
 /// Verify that the retained prefix and submitted extent round to exactly
@@ -252,6 +333,11 @@ pub fn retract(
         specs.exclusive refs.old table.now keep (length table.now))
     }
     ensures unchanged { result ≡ false → (refs.new ≡ refs.old) × (pinned.new ≡ pinned.old) }
+    ensures funded {
+        result ≡ true → (demand : ℕ) →
+        specs.funded (length refs.old) pinned.old committed (length table.now) demand →
+        specs.funded (length refs.new) pinned.new committed keep demand
+    }
     ensures ownership {
         result ≡ true → (cleared ≤ keep * width) × (0 < keep → (keep - 1) * width < cleared) ×
         ((length table.now - 1) * width < until) × (until ≤ length table.now * width) ×
