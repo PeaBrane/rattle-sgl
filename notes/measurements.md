@@ -41,16 +41,39 @@ and `2f7d73ce4d2a07d5b5272b4641eae8997a082f69969cad5c429d42f2cbcc7b75`.
 ### Isolated resource measurements
 
 In a separate [four-launch comparison](../docs/benchmark.md#isolated-server-resources)
-on the same workload, Rattle used **154 MiB less L4 framebuffer memory**
-after serving requests. Both orders gave 2,647 vs 2,801 MiB above a 4 MiB
-floor, a 5.5% reduction with the same 4,096-token KV capacity. All four
-launches returned to 4 MiB. This measures warm device occupancy.
+on the same workload, Rattle used **33.7% less guest CPU time per request**
+and **5.5% less warm GPU memory**. Each server ran alone on the L4.
+`retireResources3` used the historical binaries identified above, with
+the same 4,096-token KV capacity. Each launch repeated the same 768
+measured requests in twelve blocks. All 48 blocks passed the correctness,
+prefix and accounting checks.
+
+| Median per launch in execution order | SGLang | Rattle | Rattle | SGLang |
+| --- | ---: | ---: | ---: | ---: |
+| Guest CPU-ms per request | 98.75 | 64.84 | 64.53 | 96.25 |
+| Warm device occupancy above floor, MiB | 2,802 | 2,647 | 2,647 | 2,802 |
+
+The median of the two launch medians fell from 97.50 to 64.69 CPU-ms.
+The reductions by order were 34.3% and 33.0%. CPU time includes all
+long-lived server processes, including the Rust frontend, Rattle host
+and PyTorch worker for Rattle. The trees stayed at thirteen processes
+for SGLang and three for Rattle. The combined sampling overhead was at
+most 3.58 ms per block. The device returned to its 4 MiB floor after
+each launch. These are descriptive measurements on one machine.
+They cannot isolate a cause or estimate peak memory or physical host RAM.
 
 The first run (`retireResources1`) failed the host accounting check.
 The SGLang process tree grew from five to thirteen processes during
 the first block of its second launch. No CPU or physical RAM comparison
 is drawn from it. Its device measurements were independent of that
-counter failure.
+counter failure. Warm occupancy above the floor was 2,801 vs 2,647 MiB.
+The next run (`retireResources2`) allowed 20 seconds for each server to
+settle. Its trees stayed stable, but the closing timestamp preceded the
+final CPU scan, leaving its duration unknown. Its CPU evidence was
+discarded. Warm device occupancy was 2,802 vs 2,647 MiB. The final
+run enclosed both scans and retained the same settling period. Guest
+memory mappings varied across restarts and can count shared pages
+multiple times. No host RAM reduction is claimed.
 
 ## One-token microbenchmark
 

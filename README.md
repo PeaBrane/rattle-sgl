@@ -74,9 +74,11 @@ The same scheduler drives the checksum mock and real GPU executor.
 On one L4, the single-engine stack served **1.29× the request rate of
 SGLang 0.5.6.post2** with one client extracting eight-digit order numbers.
 Both engines gave the correct answer for all 768 timed messages and
-reused 384 prompt tokens per request. The [measurement notes](notes/measurements.md)
-cover the setup, a separate failed continuation comparison and the
-inconclusive streaming results. Chat throughput remains open.
+reused 384 prompt tokens per request. With each engine running alone
+on the same workload, Rattle used **33.7% less guest CPU time per request**
+and **5.5% less warm GPU memory**. The [measurement notes](notes/measurements.md)
+identify the measured builds, controls, failed comparisons and limits.
+Chat throughput and physical host RAM savings remain open.
 See the [protocol results](notes/protocols.md) for checked properties,
 hardware evidence and remaining limits, and the [roadmap](notes/roadmap.md)
 for future targets. The public Space serves chat only.
