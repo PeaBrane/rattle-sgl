@@ -43,6 +43,13 @@ Rust. Keep Python for model plugins and test orchestration.
 
 ## Current checkpoint
 
+The [native executor](../docs/device.md) now owns the device protocol,
+packing, CUDA fences, tier copies, speculative scrubs and local NIXL
+transfers. A PyTorch plugin owns the model and its storage. The current
+row proof connects reservation, growth by one page, dispatch, Stop and
+late retirement without intervening peer changes. Extending that argument
+to shared tables under concurrent edits remains open.
+
 The integrated [split server](../docs/disagg.md) dispatches independent
 prefill, decode and copy batches. See [migration notes](../docs/http.md)
 for replacements for the Python server and single-request workers.

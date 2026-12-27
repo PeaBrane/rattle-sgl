@@ -4,17 +4,18 @@ The opt-in `--serve-spec` mode uses the same HTTP loop, FIFO admission,
 prefix cache, page reservations and request IDs as `--serve`. A single
 packed device can verify up to eight live requests together. The native
 host owns proposals, page tables, launch tickets, cleanup, stop decisions
-and SSE publication. The Python worker performs the tensor operations.
+and SSE publication. The [Rust worker](device.md) packs the target
+positions, launches the PyTorch model and fences CUDA suffix clearing.
 The [standalone verifier](../protocols/spec/) remains a differential oracle.
 
 ## Run and check
 
 Build the [checked host](build.md) as `./sgl`. There is no second
-scheduler subprocess. Run these commands from the project root.
+scheduler subprocess. Build [`DEVICE`](device.md) and run from the project root.
 
 ```bash
 .venv/bin/python -B -m tests.spec_reactor --binary ./sgl
-.venv/bin/python -B -m serving.spec_device --model mock --port 9101
+"$DEVICE" --mode spec --model mock --port 9101
 ```
 
 In another terminal run `./sgl --serve-spec 9100 9101`. Both sockets bind
@@ -115,7 +116,7 @@ connects the real request, target vector, current page table, proof
 arguments, receipt and output frames. That composition is tested and
 remains outside the functional proof.
 
-The [worker](../serving/spec_device.py) is trusted to execute the given
+The [worker](../native/device/src/wire.rs) is trusted to execute the given
 rows against the right physical pages, report correct causal predictions,
 clear exactly the specified intervals and quiesce every user before a
 reply. The fixed-width forward reply itself attests to synchronized

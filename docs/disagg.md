@@ -3,7 +3,7 @@
 ## Integrated host
 
 Run [the checked Linux binary](build.md) and one replaceable
-[device plugin](../serving/pd_device.py) on an isolated machine.
+[native device worker](device.md) on an isolated machine.
 The Rattle process owns the same HTTP registry, FIFO, reservations,
 radix tree, streaming limits and cancellation decisions as the
 [aggregate server](reactor.md). The plugin prints four loopback ports.
@@ -11,17 +11,20 @@ Pass them in order. Use `mock` instead of a local Qwen3-0.6B model
 directory for two separate checksum stores.
 
 ```sh
-.venv/bin/python -m serving.pd_device --model "$MODEL"
+"$DEVICE" --mode pd --model "$MODEL"
 "$BINARY" --serve-pd 9010 "$P" "$D" "$PD" "$DP"
 ```
 
 The four independent links serve prefill on GPU 0, decode on GPU 1,
 copies to GPU 1 and copies to GPU 0. Each can have one outstanding
 batch. The host can admit a new request while another lane is busy.
-The plugin stages exact KV intervals through pinned memory using
-separate transfer streams, with both sides synchronized before replying.
-It captures decode graphs before concurrent service. A device fault
-requires restarting the entire instance with fresh pools.
+Build `DEVICE` with [NIXL](../native/transfer/README.md) for real inference.
+A Rust adapter registers both GPU pools with one UCX agent. It coalesces
+adjacent physical slots and copies every KV plane for the requested
+intervals. One mutex orders the two transfer directions. Independent
+forward lanes can run during a copy. Decode graphs are captured before
+concurrent service. A device fault requires restarting the entire
+instance with fresh pools.
 
 Use a matching host and plugin. In the current private wire version
 each lane returns `RDY3` and the same 16-byte worker incarnation.
@@ -60,6 +63,10 @@ whole-server liveness are outside the transition proofs.
 modal run tools/validate.py --mode split --binary "$BINARY" --out results/split
 ```
 
+These commands use the [Python reference worker](../serving/pd_device.py)
+with pinned host staging. For the NIXL worker use the
+[device parity test](device.md#reproduce-the-checks).
+
 The [controlled test](../tests/pd_reactor.py) withholds each direction,
 injects old replies and cancels both queued and issued copies.
 The [trace test](../tests/pd_qwen.py) compares outputs against private
@@ -68,7 +75,55 @@ an origin only within each GPU. Overlapping event intervals can include
 launch gaps. The trace alone cannot establish concurrent kernel residency
 or a throughput advantage.
 
-### Two-L4 validation
+### Two-L4 validation with the Rust NIXL worker
+
+Use the same environment as the [device checks](device.md) with
+`UCX_TLS=self,sm,cuda_copy` and two visible GPUs.
+
+```sh
+"$PYO3_PYTHON" -B -m tests.device_transfer --worker "$DEVICE"
+"$PYO3_PYTHON" -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
+    --model "$MODEL" --mode pd --rounds 5 --replay-pd --report results/split-replay.json
+```
+
+The [contents probe](../tests/device_transfer.py) checks two planes with
+2,048 bytes per slot after each transfer. A 128-token chunk followed by
+29 tokens leaves a partial page. The probe writes a distinct value to
+every slot in that page before returning it and checks a discontiguous
+copy separately. Early attempts exposed two setup failures. UCX required
+peer failure handling even for a self connection, then the real model
+hit an invalid CUDA context on the reverse path. Both failed closed.
+The [adapter setup](../native/transfer/README.md) describes the local
+transport and context assumptions.
+
+Using Qwen3-0.6B BF16 at `c1899de`, checked host `d6b72c12e05a` and
+worker `d9ffa4ca32a1`, the one-round comparison passed with independent
+schedules. Each arm served nine requests, including one cancellation,
+and acknowledged 16 forward and eight reverse transfers. In the five-round
+attempt, the two **Python controls** disagreed on token 11 of request 17
+before the native arm started. That test remains inconclusive. The cause
+of the divergence is unknown. Both outcomes are recorded in `moon9GpuH`.
+
+The [batch replay](../tests/pd_replay.py) tests a narrower question.
+During live native serving it records each complete reply before exposing
+it to the scheduler. Two fresh Python workers then replay the exact same
+requests in receipt order, including the physical page tables and batch
+boundaries. Every reply byte must match, even for a cancelled request or
+an intermediate prefill prediction. Concurrent independent operations are
+serialized on replay. This assumes the scheduler orders conflicting grants.
+It cannot show deterministic output across different schedules, transfer
+overlap, or an independent numerical reference for the model.
+
+In `moon9GpuI` the same binary and model passed the initial replay and a
+five-round run. Across 33 requests the native worker completed 338 batches
+(34 prefill, 246 decode, 34 forward copy and 24 reverse copy). Both fresh
+references matched all 338 replies byte for byte. The transfers covered
+40 forward and 24 reverse tickets. Five streams were cancelled, each
+followed by successful recovery. The host finished with no active requests,
+queued work, pins, commitments or in-flight tickets. The four-lane
+capture also runs with checksum workers in [CI](build.md#continuous-integration).
+
+### Two-L4 validation with the Python reference worker
 
 The checked [host build](../notes/scheduler.md#validation-record) ran
 11 requests with Qwen3-0.6B in `splitLive2`. All published tokens matched

@@ -11,11 +11,12 @@ There is no per-step Python scheduler client on this path.
 Use the [checked build](build.md) from this revision. Start a private
 loopback worker in one terminal and pass its printed port in another.
 The mock is a causal checksum. A local BF16 Qwen3-0.6B directory selects
-the CUDA implementation. Use a trusted isolated host. Neither socket
-authenticates peers.
+the [CUDA implementation](device.md) in a GPU-enabled build.
+Use a trusted isolated host. Neither socket authenticates peers.
 
 ```sh
-.venv/bin/python -m serving.compute_worker --model mock --port 9011
+cargo build --locked --release --manifest-path native/executor/Cargo.toml
+native/executor/target/release/sgl-executor --model mock --port 9011
 ```
 
 ```sh

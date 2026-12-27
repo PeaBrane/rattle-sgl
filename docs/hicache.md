@@ -3,18 +3,23 @@
 ## Integrated host
 
 The [native host](../src/main.rt) uses the same HTTP registry, admission,
-radix pool and cancellation path as the aggregate server. A [single GPU
-worker](../serving/tier_device.py) exposes three private loopback ports
+radix pool and cancellation path as the aggregate server. A [native GPU
+worker](device.md) exposes three private loopback ports
 for compute, spill and restore, in that order. Start it on an isolated
 Linux machine and pass its ports to a matching checked binary. Use
 `--model mock` for checksum storage. The public chat runs separately.
 
 ```sh
-.venv/bin/python -m serving.tier_device --model "$MODEL"
+"$DEVICE" --mode tier --model "$MODEL"
 "$BINARY" --serve-hicache 9010 "$COMPUTE" "$SPILL" "$RESTORE"
 ```
 
-The three lanes share a startup identity, as in [split serving](disagg.md).
+Build `DEVICE` with the [GPU feature](device.md) for real inference.
+The [Rust copy adapter](../native/cuda/src/tier.rs) owns the pinned host
+pool and two independent CUDA streams. A lane replies only after the
+event for all planes in its batch. An interrupted enqueue must drain its
+stream or fail the process. The three lanes share a startup identity,
+as in [split serving](disagg.md).
 Each lane can hold one batch of up to eight rows. A request can own one
 issued operation at a time. Compute stops at the next 16-token page
 boundary. A newly computed full page waits for its spill acknowledgement
@@ -50,7 +55,7 @@ modal run tools/validate.py --mode cpu --binary "$BINARY" --out results/cpu
 modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/tier
 ```
 
-### One-L4 validation
+### One-L4 validation with the Python reference worker
 
 In `comboTier2`, the [Qwen3-0.6B test](../tests/tier_qwen.py) compared
 13 requests against the same model implementation with private KV,

@@ -74,10 +74,13 @@ worker and frontend processes. Set `MODEL` to the same local Qwen3-0.6B
 directory for the device and worker. Use one process per command below
 in an isolated network. The host and device listen on loopback. Discovery,
 Dynamo system and transport endpoints also need network isolation.
+Build the [GPU device worker](device.md#qwen3-06b-on-linux) and set
+`DEVICE` and its Python environment in the device terminal. The earlier
+Dynamo measurement above used the reference device.
 
 ```sh
 export DYN_FILE_KV=/path/to/private/discovery
-.venv/bin/python -m serving.compute_worker --model "$MODEL" --port 9011
+"$DEVICE" --mode compute --model "$MODEL" --port 9011
 "$BINARY" --serve 9010 9011 --kv-events
 DYN_SYSTEM_PORT=29501 "$WORKER" --host-port 9010 --model-path "$MODEL" \
   --served-model-name Qwen3-0.6B --namespace rattle --discovery-backend file

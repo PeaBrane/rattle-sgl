@@ -9,13 +9,13 @@ preserves the earlier interface and commands.
 
 | Previous use | Current entry point |
 | --- | --- |
-| Mock or greedy Qwen3-0.6B | `serving.compute_worker` and `sgl --serve` |
+| Mock or greedy Qwen3-0.6B | [Rust executor](device.md) and `sgl --serve` |
 | OpenAI completions and chat | [Rust frontend](native.md) with a tokenizer directory |
 | Token streaming | `POST /generate/{id}` with a plain text output limit followed by input IDs |
 | Stop a token stream | Close its socket or send `DELETE /generate/{id}` to the same host |
-| Split prefill and decode | [`--serve-pd`](disagg.md) with `serving.pd_device` |
-| GPU and CPU KV | [`--serve-hicache`](hicache.md) with `serving.tier_device` |
-| Greedy speculative batches | [`--serve-spec`](spec-native.md) with `serving.spec_device` |
+| Split prefill and decode | [`--serve-pd`](disagg.md) with `sgl-executor --mode pd` |
+| GPU and CPU KV | [`--serve-hicache`](hicache.md) with `sgl-executor --mode tier` |
+| Greedy speculative batches | [`--serve-spec`](spec-native.md) with `sgl-executor --mode spec` |
 | Route by prefix | [One local index per frontend](local-index.md) |
 
 The token port accepts up to 1,024 prompt and 128 output tokens. Generate

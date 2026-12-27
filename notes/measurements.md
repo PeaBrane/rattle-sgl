@@ -75,6 +75,52 @@ run enclosed both scans and retained the same settling period. Guest
 memory mappings varied across restarts and can count shared pages
 multiple times. No host RAM reduction is claimed.
 
+## Native device worker
+
+This comparison changes the device worker behind the same Rattle token
+server at `bf7a564`. Both workers use the same PyTorch and FlashInfer model
+code with Qwen3-0.6B BF16 at `c1899de`. The native worker embeds the model
+through PyO3. It handles the wire format, packing and CUDA events in Rust.
+The [test](../tests/device_parity.py) first ran the Python control alone,
+then repeated it alongside a fresh native worker on one L4.
+
+| Warm serial SSE | Python worker | Rust worker |
+| --- | ---: | ---: |
+| Correct eight-digit orders | 80/80 | 80/80 |
+| Generated tokens/s | 138.42 | 140.32 |
+| p95 time to first token, ms | 12.34 | 12.49 |
+| p95 inter-token gap, ms | 7.50 | 7.29 |
+| p95 request duration, ms | 59.90 | 59.08 |
+
+Each arm generated 640 tokens in ten blocks of eight requests, with five
+blocks per starting order. Only one client ran at once. Each request sent
+424–435 IDs with 384 cached tokens. Throughput divides total output by
+the sum of timed block durations, excluding priming. Latencies use the
+client's SSE reads, including the terminal frame for request duration.
+The native/Python throughput ratio ranged from 0.987 to 1.054 across
+pairs. Treat this as comparable performance on one workload. This test
+cannot isolate CPU overhead or establish a speedup over SGLang.
+
+The [five-round checks](../docs/device.md#reproduce-the-checks) also
+exercised concurrent waves, cancellation, rejected ID reuse and recovery.
+Completed outputs matched the control token for token. Each cancelled
+stream had to match a prefix of its recovery. HiCache performed 105 spills
+and nine restores, including restoration after overwriting GPU slots.
+Speculation accepted 209 of 342 proposals and cleared 138 token slots.
+All three modes drained with zero pins, committed pages and
+in-flight operations. A separate plugin raised an exception with a CUDA
+copy pending. The worker fenced the stream, withheld the receipt and exited
+with a failure. The first injection attempt finished its copy too early
+and was inconclusive.
+
+These runs used the checked Linux host with SHA-256 prefix `d6b72c12e05a`
+and worker `cb7f644e03e4`, before changes specific to the NIXL adapter.
+The comparison shares a numerical implementation, so it checks the
+migration independently of model accuracy. The two-GPU handoff has
+[separate evidence](../docs/disagg.md). The records are
+`moon9GpuD/{compute,tier,spec}.json` and `moon9GpuB/inject.log`.
+The private worklog is `2026/December/26/rattle-sgl-20261226-worklog.md`.
+
 ## One-token microbenchmark
 
 The single-client next-token request rate was 4.38× SGLang's on
@@ -212,7 +258,8 @@ drain. They cannot isolate a CPU contribution to the observed latencies.
 
 ## Evidence and interpretation
 
-Absolute figures are medians across comparison arms. Each ratio is the
+For the earlier CPU lookup and HTTP streaming tables, absolute figures
+are medians across comparison arms. Each ratio is the
 median of ratios formed within pairs. CPU intervals invert a two-sided
 sign test assuming independent paired effects. They are per comparison,
 with no simultaneous coverage guarantee. The CPU improvement threshold

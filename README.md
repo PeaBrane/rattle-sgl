@@ -19,13 +19,14 @@ ownership invariant. A stale completion must leave a successor untouched.
 Once all users of the allocation finish, the matching completion should
 retire the request exactly once, assuming fair service and eventual delivery.
 
-Today [admission, growth and rollback](src/ledger.rt) share a checked
-capacity invariant. On an admitted row, Stop and retirement use the same
-checked transition. It consumes the live ticket when it releases the
-table. Replaying a completion against that state cannot take a peer's pin,
-even when the entire table is shared. The event loop still selects the
-row, supplies its demand, authenticates terminal completions and applies
-output decisions. Proving that whole sequence remains open.
+The running server uses [checked dispatch and completion](src/row.rt)
+with the [reservation ledger](src/ledger.rt). A proof harness connects
+those same functions for a prefix reservation, one new page, dispatch,
+Stop, a stale receipt, a matching receipt and a duplicate. Only the first
+matching receipt retires the stopped row. It cannot publish a token or
+advance the cached prefix. The trace excludes intervening peer edits.
+The caller still binds the row to its real page table, authenticates
+physical completion and applies the publication and free-list decisions.
 
 That distinction shapes our work on admission and scheduling, asynchronous
 request lifetimes, KV ownership, distributed handoffs, speculative commit
@@ -50,14 +51,14 @@ turn. Lite can reuse Qwen KV pages. Quota and availability vary.
 
 ### Stream a request on Linux
 
-Start with the [checked build](docs/build.md) and set `BINARY` to its
-`sgl` executable. Use three terminals on a trusted host. The CPU worker
-uses a deterministic checksum and needs only Python's standard library.
-Create a virtual environment with `python3 -m venv .venv` if needed.
+Start with the [checked build](docs/build.md#local-build) and set `BINARY` to its
+`sgl` executable. Use three terminals on a trusted host. The default
+Rust worker uses a deterministic checksum and needs no GPU or Python.
 
 ```sh
 # 1. Start the device worker
-.venv/bin/python -m serving.compute_worker --model mock --port 9011
+cargo build --locked --release --manifest-path native/executor/Cargo.toml
+native/executor/target/release/sgl-executor --model mock --port 9011
 
 # 2. Start the Rattle token host
 "$BINARY" --serve 9010 9011
@@ -67,7 +68,7 @@ curl -4 -N -H 'Content-Type: text/plain' --data '6 65 66 67' http://localhost:90
 ```
 
 Use a fresh request ID on each call. The [loopback API](docs/reactor.md)
-has no authentication. For real chat, use the **Qwen3-0.6B** worker on a GPU
+has no authentication. For real chat, use the [Qwen3-0.6B device worker](docs/device.md) on a GPU
 and add the [Rust frontend](docs/native.md). See [migration notes](docs/http.md)
 for changes from the retired Python server.
 
@@ -76,6 +77,7 @@ for changes from the retired Python server.
 | Path | What runs |
 | --- | --- |
 | [Token host](docs/reactor.md) | One Rattle executable owns the HTTP event loop, admission, batching, dispatch, cancellation and KV page lifetimes. |
+| [Device worker](docs/device.md) | Rust handles the device protocol, packed batches, stream fences, host copies, speculative cleanup and optional NIXL transfers. |
 | [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through an external agent harness. |
 | [Dynamo worker](docs/dynamo.md) | Native Rust registration and [KV publication](docs/kv-events.md) use the same [token transport](native/host/client.rs). |
 | [Mini-Dynamo](docs/local-index.md) | A Rattle index per frontend scores GPU and CPU hits and queue load. Each worker revalidates the full prompt. |
@@ -84,8 +86,9 @@ for changes from the retired Python server.
 | [Speculation](docs/spec-native.md) | Batched n-gram proposals with rollback and cleanup before publication. |
 | [Two ranks](docs/tp_native.md) | Coordinated launch and retirement on a synthetic hybrid fixture. |
 
-These modes have separate tests. Python workers still load weights, execute
-GPU work and report completion. The [hybrid TP2](docs/hybrid-lab.md),
+These modes have separate tests. The native worker embeds a Python/PyTorch
+model for weights, tensors, CUDA graphs and forward execution. Python device
+adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),
 [MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)
 exercise selected blocks with synthetic weights. Full checkpoint support
 and arbitrary combinations of serving modes remain [open](notes/roadmap.md).
@@ -98,8 +101,14 @@ Both engines produced the correct eight tokens for all 768 synthetic
 messages. Each non-streaming request sent token IDs and reused a 384-token
 prefix. Separate isolated runs measured **33.7% less guest CPU time per
 request** and **5.5% less warm GPU memory**. Chat throughput, host RAM
-savings and performance at the current tip remain unmeasured.
+savings and a current head-to-head with SGLang remain unmeasured.
 
+In a separate [worker comparison](notes/measurements.md#native-device-worker)
+on one L4, both workers extracted all 80 order numbers correctly. Warm
+streaming throughput was similar at 140.3 output tokens/s with the Rust
+worker and 138.4 with its Python predecessor.
+
+[Continuous integration](docs/build.md#continuous-integration) ·
 [Results and limits](notes/measurements.md) · [Reproduce the comparison](docs/benchmark.md) ·
 [CPU regressions](docs/regressions.md) · [Protocol evidence](notes/protocols.md) ·
 [Upstream design references](notes/upstream.md)
