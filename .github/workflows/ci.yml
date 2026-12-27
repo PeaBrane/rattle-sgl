@@ -1,0 +1,85 @@
+name: Serving CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serving-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  device:
+    name: Native device and adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare the Rust and native toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev python3-dev
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
+      - name: Test the CPU driver and transfer implementations
+        env:
+          RUSTUP_TOOLCHAIN: 1.90.0
+          PYO3_PYTHON: /usr/bin/python3
+        run: |
+          for crate in device cuda transfer executor; do
+            manifest="native/$crate/Cargo.toml"
+            cargo fmt --manifest-path "$manifest" -- --check
+            cargo test --locked --manifest-path "$manifest"
+            cargo clippy --locked --all-targets --all-features --manifest-path "$manifest" -- -D warnings
+          done
+      - name: Link both GPU worker configurations without a GPU
+        env:
+          RUSTUP_TOOLCHAIN: 1.90.0
+          PYO3_PYTHON: /usr/bin/python3
+        run: |
+          cargo build --locked --manifest-path native/executor/Cargo.toml --features gpu
+          cargo build --locked --manifest-path native/executor/Cargo.toml --features nixl
+
+  checked:
+    name: Rattle verdict and CPU end-to-end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Prepare the Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools zstd libclang-dev protobuf-compiler
+      - name: Check the verdict, run adversarial histories and serve with mock devices
+        run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked"
+      - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1
+          cargo build --locked --manifest-path native/frontend/Cargo.toml
+          cargo test --locked --manifest-path native/frontend/Cargo.toml
+          frontend=(.venv/bin/python -B -m tests.native_frontend
+            --binary "$RUNNER_TEMP/rattle-sgl-checked/checked/sgl"
+            --frontend native/frontend/target/debug/rattle-dynamo)
+          "${frontend[@]}"
+          "${frontend[@]}" --qwen3-tools
+      - name: Remove the temporary build and reports
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/rattle-sgl-checked"

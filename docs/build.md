@@ -1,5 +1,30 @@
 # Build and check the scheduler
 
+## Continuous integration
+
+[Serving CI](../.github/workflows/ci.yml) runs on pushes to `main`, pull
+requests and manual dispatch. It uses standard Ubuntu x86-64 runners with
+read-only repository access. No job needs a cloud token, model weights,
+an accelerator or a deployment. Temporary build products and reports
+stay on the disposable runner. Test output is in the Actions log.
+
+* The device job runs the CUDA driver double, transfer and protocol tests.
+  It also links the GPU and NIXL variants. Linking checks the build only.
+* The end-to-end job verifies the executable against the Rattle verdict.
+  It exercises the scheduler and loopback HTTP server, holds real CPU
+  worker replies across Stop, compares four executor modes against their
+  checksum references, and drives the Rust frontend with and without
+  tool parsing. The [hardware checks](device.md#reproduce-the-checks)
+  remain separate.
+
+On a fresh Ubuntu 24.04 x86-64 runner with AVX2, Git, curl, rustup, uv,
+Python 3.12, musl-tools and zstd, reproduce the scheduler and mock tests
+with `tools/ci_checked.sh /path/to/new-output`. The script verifies
+the toolchain pins below. For frontend dependencies and commands, see
+[the frontend tests](native.md#run-the-cpu-test).
+
+## Local build
+
 Run these commands from this repository with a prepared Rattle checkout. Both
 scripts take the checkout path and a **new** output directory. The parent of
 that directory must already exist. Neither script edits the upstream checkout.

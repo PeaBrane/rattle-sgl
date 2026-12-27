@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Build and exercise the checked scheduler on an x86-64 Linux runner.
+set -euo pipefail
+umask 077
+unset CDPATH PYTHONOPTIMIZE
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+[[ $# == 1 && $1 != -* ]] || die "usage: $0 NEW_OUTPUT_DIRECTORY"
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "x86-64 Linux required"
+grep -qw avx2 /proc/cpuinfo || die "AVX2 required by the pinned Rattle compiler"
+for program in curl git musl-gcc rustup uv zstd; do
+    command -v "$program" >/dev/null || die "missing runner dependency: $program"
+done
+
+root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+mkdir -- "$1"
+out=$(realpath -- "$1")
+scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rattle-ci.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR="$scratch" GIT_TERMINAL_PROMPT=0
+cd "$root"
+
+# The source and toolchain pins are documented in docs/build.md.
+revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
+upstream=$scratch/upstream
+git init --quiet "$upstream"
+git -C "$upstream" fetch --no-tags --depth 1 https://github.com/anthropics/rattle.git "$revision"
+git -C "$upstream" checkout --quiet --detach FETCH_HEAD
+[[ $(git -C "$upstream" rev-parse HEAD) == "$revision" ]] || die "expected Rattle $revision"
+
+download() {
+    curl --fail --location --silent --show-error --connect-timeout 30 --max-time 300 \
+        --output "$2" "$1"
+}
+
+compiler_release=rattle-3237c1496-x86_64-linux
+mkdir -- "$scratch/bin"
+download https://releases.bazel.build/9.3.1/release/bazel-9.3.1-linux-x86_64 "$scratch/bin/bazel"
+download "https://github.com/CS21B043/rattle-bench/releases/download/rattle-3237c1496/$compiler_release.tar.zst" \
+    "$scratch/compiler.tar.zst"
+printf '%s  %s\n' 05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d \
+    "$scratch/compiler.tar.zst" | sha256sum --check
+tar --zstd -xf "$scratch/compiler.tar.zst" -C "$scratch"
+install -Dm755 "$scratch/$compiler_release/rattle" "$upstream/rattle/build/rattle"
+chmod +x "$scratch/bin/bazel"
+export PATH="$scratch/bin:$PATH"
+
+rust_version=1.90.0
+rustup toolchain install "$rust_version" --profile minimal --no-self-update --target x86_64-unknown-linux-musl
+export RUSTUP_TOOLCHAIN="$rust_version"
+
+# build.sh verifies the installed compiler and Bazel digests before use.
+if ! tools/build.sh "$upstream" "$out/checked"; then
+    if [[ -f $out/checked/build.log ]]; then
+        tail -n 80 "$out/checked/build.log" >&2
+    fi
+    exit 1
+fi
+(cd "$out/checked" && sha256sum --check outputs.sha256)
+binary=$out/checked/sgl
+
+cargo build --locked --release --no-default-features --target-dir "$scratch/native" \
+    --manifest-path native/executor/Cargo.toml 2>&1 | tee "$out/native-build.log"
+worker=$scratch/native/release/sgl-executor
+[[ -x $worker ]] || die "missing mock executor: $worker"
+
+python=$root/.venv/bin/python
+if [[ ! -x $python ]]; then
+    uv venv --python 3.12 --no-python-downloads "$root/.venv" </dev/null
+fi
+
+run_case() {
+    local name=$1
+    shift
+    printf '\n== %s ==\n' "$name"
+    timeout --kill-after=10s 180s "$python" -B -u "$@" </dev/null 2>&1 | tee "$out/$name.log"
+}
+
+run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources
+run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
+for suite in reactor pd_reactor tier_reactor tp_reactor modes_ledger; do
+    run_case "$suite" -m "tests.$suite" --binary "$binary"
+done
+run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
+run_case native_device -m tests.native_device "$binary" "$worker"
+for mode in compute tier spec pd; do
+    run_case "device-$mode" -m tests.device_parity --binary "$binary" --worker "$worker" \
+        --model mock --mode "$mode" --rounds 1 --report "$out/device-$mode.json"
+done
