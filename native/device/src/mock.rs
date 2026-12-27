@@ -1,6 +1,8 @@
 use crate::{Backend, CPU_PAGES, Layout, Row};
 use std::sync::Mutex;
 
+const CHECKSUM_MODULUS: u32 = 65521;
+
 /// Causal checksum stores matching serving.driver.Mock. Separate device
 /// stores make a missed PD handoff observable in the next prediction.
 pub struct Mock {
@@ -37,7 +39,7 @@ impl Backend for Mock {
                 n => store[row.slot(self.width, n - 1)],
             };
             for (i, token) in row.tokens.iter().enumerate() {
-                state = (state * 257 + token) % 65521;
+                state = (state * 257 + token) % CHECKSUM_MODULUS;
                 store[row.slot(self.width, row.start + i)] = state;
                 if i + draft + 1 >= row.tokens.len() {
                     out.push(97 + state % 26);
@@ -52,6 +54,52 @@ impl Backend for Mock {
         let (src, dst) = if source == 0 { (p, d) } else { (d, p) };
         for &(slot, count) in ranges {
             dst[slot..slot + count].copy_from_slice(&src[slot..slot + count]);
+        }
+        Ok(())
+    }
+
+    fn read_kv(&self, ranges: &[(usize, usize)]) -> Result<Vec<u8>, String> {
+        let store = &self.stores.lock().unwrap().gpu[0];
+        let mut bytes = Vec::new();
+        for &(slot, count) in ranges {
+            let states = store
+                .get(slot..)
+                .and_then(|tail| tail.get(..count))
+                .ok_or("KV range out of bounds")?;
+            bytes.extend(states.iter().copied().flat_map(u32::to_le_bytes));
+        }
+        Ok(bytes)
+    }
+
+    fn write_kv(&self, ranges: &[(usize, usize)], bytes: &[u8]) -> Result<(), String> {
+        let (words, remainder) = bytes.as_chunks::<4>();
+        if !remainder.is_empty() {
+            return Err("invalid KV payload length".into());
+        }
+        let mut states = words.iter().copied().map(u32::from_le_bytes);
+        if states.clone().any(|state| state >= CHECKSUM_MODULUS) {
+            return Err("invalid KV checksum state".into());
+        }
+
+        let store = &mut self.stores.lock().unwrap().gpu[0];
+        let mut remaining = words.len();
+        for &(slot, count) in ranges {
+            if slot > store.len() || count > store.len() - slot {
+                return Err("KV range out of bounds".into());
+            }
+            remaining = remaining
+                .checked_sub(count)
+                .ok_or("invalid KV payload length")?;
+        }
+        if remaining != 0 {
+            return Err("invalid KV payload length".into());
+        }
+
+        // Validate the entire payload before publishing any part of the copy.
+        for &(slot, count) in ranges {
+            for (dst, state) in store[slot..slot + count].iter_mut().zip(states.by_ref()) {
+                *dst = state;
+            }
         }
         Ok(())
     }
@@ -100,7 +148,7 @@ impl Backend for Mock {
         let mut page = Vec::with_capacity(self.width);
         for &word in bytes.as_chunks::<4>().0 {
             let state = u32::from_le_bytes(word);
-            if state >= 65521 {
+            if state >= CHECKSUM_MODULUS {
                 return Err("invalid peer checksum state".into());
             }
             page.push(state);
@@ -196,5 +244,65 @@ mod tests {
             run(&mock, 1, 32, &[7, 2, 1], &tokens[32..]),
             run(&mock, 0, 0, &[4, 5, 6], &tokens)
         );
+    }
+
+    #[test]
+    fn pd_between_workers_preserves_prefix_and_exact_suffix() {
+        let prefill = Mock::new(STANDARD);
+        let decode = Mock::new(STANDARD);
+        let width = STANDARD.width;
+        let pages = [7, 2, 11];
+        let prefix = width + 3;
+        let tokens: Vec<u32> = (100..124).collect();
+        run(&prefill, 0, 0, &pages, &tokens[..prefix]);
+        run(&decode, 0, 0, &pages, &vec![1; width * pages.len()]);
+
+        let [first, second, unused] = pages.map(|page| page * width);
+        let spans = [(first, width), (second, prefix - width)];
+        let suffix_start = second + prefix - width;
+        let untouched = [(suffix_start, 2 * width - prefix), (unused, width)];
+        let decode_before = decode.read_kv(&untouched).unwrap();
+        let payload = prefill.read_kv(&spans).unwrap();
+        assert_eq!(payload.len(), prefix * prefill.peer_size() / width);
+        prefill.tier(false, &[(pages[0], 0)]).unwrap();
+        let full_page = prefill.peer_export(0).unwrap();
+        assert_eq!(&payload[..prefill.peer_size()], full_page.as_slice());
+        decode.write_kv(&spans, &payload).unwrap();
+        assert_eq!(decode.read_kv(&untouched).unwrap(), decode_before);
+
+        let expected = run(&prefill, 0, 0, &[6, 8], &tokens);
+        assert_eq!(run(&decode, 0, prefix, &pages, &tokens[prefix..]), expected);
+        let suffix = [(suffix_start, tokens.len() - prefix)];
+        let used_tail = tokens.len() - width;
+        let after_suffix = [(second + used_tail, width - used_tail), (unused, width)];
+        let prefill_before = prefill.read_kv(&after_suffix).unwrap();
+        prefill
+            .write_kv(&suffix, &decode.read_kv(&suffix).unwrap())
+            .unwrap();
+        assert_eq!(prefill.read_kv(&after_suffix).unwrap(), prefill_before);
+        assert_eq!(
+            prefill
+                .read_kv(&[(first, width), (second, used_tail)])
+                .unwrap(),
+            prefill
+                .read_kv(&[(6 * width, width), (8 * width, used_tail)])
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn invalid_kv_write_preserves_all_slots() {
+        let mock = Mock::new(STANDARD);
+        let spans = [(3, 1), (5, 1)];
+        let before = mock.read_kv(&spans).unwrap();
+        let payload = [1, 0, 0, 0, 2, 0, 0, 0];
+        assert!(mock.write_kv(&spans, &payload[..4]).is_err());
+        assert!(mock.write_kv(&spans, &payload[..7]).is_err());
+        assert!(mock.write_kv(&spans[..1], &payload).is_err());
+        assert!(mock.write_kv(&[(3, 1), (usize::MAX, 1)], &payload).is_err());
+        let invalid = [1, 0, 0, 0, 255, 255, 0, 0];
+        assert!(mock.write_kv(&spans, &invalid).is_err());
+        assert!(mock.read_kv(&[(usize::MAX, 1)]).is_err());
+        assert_eq!(mock.read_kv(&spans).unwrap(), before);
     }
 }

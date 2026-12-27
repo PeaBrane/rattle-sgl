@@ -1,6 +1,7 @@
 use crate::{
     Backend, DeviceResult, Error, Layout, Mode,
     peer::{Peer, PeerConfig},
+    wire::Config,
 };
 use std::{
     collections::BTreeMap,
@@ -13,9 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STARTUP: Duration = Duration::from_secs(30);
+pub(super) const STARTUP: Duration = Duration::from_secs(30);
 
-fn ready(mode: Mode) -> DeviceResult<Vec<u8>> {
+pub(super) fn ready(mode: Mode) -> DeviceResult<Vec<u8>> {
     Ok(match mode {
         Mode::Compute => b"RDY2".to_vec(),
         Mode::Spec => b"SPC1".to_vec(),
@@ -31,7 +32,7 @@ fn ready(mode: Mode) -> DeviceResult<Vec<u8>> {
     })
 }
 
-fn guarded<T>(f: impl FnOnce() -> DeviceResult<T>) -> DeviceResult<T> {
+pub(super) fn guarded<T>(f: impl FnOnce() -> DeviceResult<T>) -> DeviceResult<T> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|_| Error::Panicked)?
 }
 
@@ -69,15 +70,7 @@ fn serve_inner(
 ) -> Result<(), String> {
     guarded(|| {
         let listeners = bind(mode, port, peer.is_some())?;
-        {
-            let mut stdout = io::stdout().lock();
-            write!(stdout, "DEVICE")?;
-            for listener in &listeners {
-                write!(stdout, " {}", listener.local_addr()?.port())?;
-            }
-            writeln!(stdout)?;
-            stdout.flush()?;
-        }
+        announce(&listeners)?;
         start(mode, listeners, peer, factory)
     })
     .map_err(|err| err.to_string())
@@ -85,14 +78,28 @@ fn serve_inner(
 
 fn bind(mode: Mode, port: u16, peer: bool) -> io::Result<Vec<TcpListener>> {
     let lanes = mode.lanes().len() + if peer { 2 } else { 0 };
+    bind_ports(port, lanes)
+}
+
+pub(super) fn bind_ports(port: u16, lanes: usize) -> io::Result<Vec<TcpListener>> {
     (0..lanes)
         .map(|i| TcpListener::bind((Ipv4Addr::LOCALHOST, if i == 0 { port } else { 0 })))
         .collect()
 }
 
+pub(super) fn announce(listeners: &[TcpListener]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    write!(stdout, "DEVICE")?;
+    for listener in listeners {
+        write!(stdout, " {}", listener.local_addr()?.port())?;
+    }
+    writeln!(stdout)?;
+    stdout.flush()
+}
+
 // Check established links during both accept and partial config reads.
-// Only startup polls. The first listener can wait indefinitely for a host.
-fn wait_for_lane(peers: &[TcpStream], start: Instant) -> DeviceResult<()> {
+// An unpaired local worker may wait indefinitely for its first host.
+fn wait_for_lane(peers: &[TcpStream], deadline: Instant) -> DeviceResult<()> {
     for peer in peers {
         match peer.peek(&mut [0]) {
             Ok(0) => return Err(Error::Protocol("lane closed during startup")),
@@ -101,42 +108,51 @@ fn wait_for_lane(peers: &[TcpStream], start: Instant) -> DeviceResult<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    if start.elapsed() >= STARTUP {
+    if Instant::now() >= deadline {
         return Err(Error::Protocol("timed out waiting for lane"));
     }
     thread::sleep(Duration::from_millis(2));
     Ok(())
 }
 
-fn connect(
-    mode: Mode,
+pub(super) fn accept(
     listener: TcpListener,
     peers: &[TcpStream],
-) -> DeviceResult<(TcpStream, Layout)> {
-    listener.set_nonblocking(!peers.is_empty())?;
-    let start = Instant::now();
-    let mut link = loop {
+    timeout: Option<Duration>,
+) -> DeviceResult<TcpStream> {
+    listener.set_nonblocking(timeout.is_some())?;
+    let deadline = Instant::now() + timeout.unwrap_or_default();
+    loop {
         match listener.accept() {
-            Ok((link, _)) => break link,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_lane(peers, start)?,
+            Ok((link, _)) => return Ok(link),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_lane(peers, deadline)?,
             Err(e) => return Err(e.into()),
         }
-    };
+    }
+}
+
+pub(super) fn connect(
+    expected: Config,
+    listener: TcpListener,
+    peers: &[TcpStream],
+    timeout: Option<Duration>,
+) -> DeviceResult<(TcpStream, Layout)> {
+    let mut link = accept(listener, peers, timeout)?;
     link.set_nodelay(true)?;
     link.set_nonblocking(true)?;
-    let start = Instant::now();
+    let deadline = Instant::now() + STARTUP;
     let mut config = [0; 20];
-    let n = if mode == Mode::Tier { 20 } else { 16 };
+    let n = if expected.mode == Mode::Tier { 20 } else { 16 };
     let mut got = 0;
     while got < n {
         match link.read(&mut config[got..n]) {
             Ok(0) => return Err(Error::Protocol("truncated lane config")),
             Ok(size) => got += size,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_lane(peers, start)?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_lane(peers, deadline)?,
             Err(e) => return Err(e.into()),
         }
     }
-    let layout = mode.config(peers.len(), &mut &config[..n])?;
+    let layout = expected.read(&mut &config[..n])?;
     link.set_nonblocking(false)?;
     link.set_write_timeout(Some(STARTUP))?;
     Ok((link, layout))
@@ -150,13 +166,14 @@ fn start(
 ) -> DeviceResult<()> {
     let ready = ready(mode)?;
     let mut listeners = listeners.into_iter();
-    let (mut first, layout) = connect(mode, listeners.next().unwrap(), &[])?;
+    let (mut first, layout) = connect(mode.config(0), listeners.next().unwrap(), &[], None)?;
     let backend = factory(layout).map_err(Error::Backend)?;
     first.write_all(&ready)?;
     first.set_nonblocking(true)?;
     let mut links = vec![first];
     for listener in listeners {
-        let (mut link, config) = connect(mode, listener, &links)?;
+        let (mut link, config) =
+            connect(mode.config(links.len()), listener, &links, Some(STARTUP))?;
         if config != layout {
             return Err(Error::Protocol("mismatched device layout"));
         }
@@ -170,15 +187,20 @@ fn start(
     let peer = peer
         .map(|cfg| Peer::open(cfg, &links[mode.lanes().len()..], &*backend, STARTUP))
         .transpose()?;
-    run(mode, layout, &links, &*backend, peer.as_ref())
+    run(&links, |index, link, stopped| {
+        if let Some(lane) = mode.lanes().get(index) {
+            return lane.run(BufReader::new(link), link, layout, &*backend, stopped);
+        }
+        let peer = peer
+            .as_ref()
+            .ok_or(Error::Protocol("unexpected device lane"))?;
+        peer.run(index - mode.lanes().len(), link, &*backend, stopped)
+    })
 }
 
-fn run(
-    mode: Mode,
-    layout: Layout,
+pub(super) fn run(
     links: &[TcpStream],
-    backend: &dyn Backend,
-    peer: Option<&Peer>,
+    process: impl Fn(usize, &TcpStream, &AtomicBool) -> DeviceResult<()> + Sync,
 ) -> DeviceResult<()> {
     let stopped = &AtomicBool::new(false);
     let stop = || {
@@ -192,15 +214,10 @@ fn run(
     };
     thread::scope(|scope| {
         let mut threads = Vec::new();
+        let process = &process;
         for (index, link) in links.iter().enumerate() {
             let worker = move || {
-                let result = guarded(|| {
-                    if let Some(lane) = mode.lanes().get(index) {
-                        return lane.run(BufReader::new(link), link, layout, backend, stopped);
-                    }
-                    let peer = peer.ok_or(Error::Protocol("unexpected device lane"))?;
-                    peer.run(index - mode.lanes().len(), link, backend, stopped)
-                });
+                let result = guarded(|| process(index, link, stopped));
                 // Interrupt sibling reads/writes *before* waiting for their
                 // threads. Never turn a shutdown into a backend success.
                 if stop() || !matches!(result, Err(Error::Io(_))) {

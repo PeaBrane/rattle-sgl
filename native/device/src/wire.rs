@@ -15,6 +15,11 @@ pub(super) enum Lane {
     Spec,
 }
 
+pub(super) struct Config {
+    pub magic: u32,
+    pub mode: Mode,
+}
+
 impl Mode {
     pub(super) fn lanes(self) -> &'static [Lane] {
         use Lane::*;
@@ -26,14 +31,23 @@ impl Mode {
         }
     }
 
-    pub(super) fn config(self, index: usize, r: &mut impl Read) -> DeviceResult<Layout> {
+    pub(super) fn config(self, index: usize) -> Config {
         let base = match self {
             Self::Compute => 0x53474c32,
             Self::Pd => 0x50443101,
             Self::Tier => 0x48433101,
             Self::Spec => 0x53504331,
         };
-        if word(r)? != base + index as u32 {
+        Config {
+            magic: base + index as u32,
+            mode: self,
+        }
+    }
+}
+
+impl Config {
+    pub(super) fn read(self, r: &mut impl Read) -> DeviceResult<Layout> {
+        if word(r)? != self.magic {
             return Err(Protocol("invalid device lane magic"));
         }
         let layout = Layout {
@@ -41,17 +55,17 @@ impl Mode {
             width: word(r)? as usize,
             limit: word(r)? as usize,
         };
-        if !layout.valid() || (matches!(self, Self::Tier | Self::Spec) && layout != STANDARD) {
+        if !layout.valid() || (matches!(self.mode, Mode::Tier | Mode::Spec) && layout != STANDARD) {
             return Err(Protocol("invalid device layout"));
         }
-        if self == Self::Tier && word(r)? as usize != CPU_PAGES {
+        if self.mode == Mode::Tier && word(r)? as usize != CPU_PAGES {
             return Err(Protocol("invalid host tier capacity"));
         }
         Ok(layout)
     }
 }
 
-fn exact<const N: usize>(r: &mut impl Read) -> DeviceResult<[u8; N]> {
+pub(super) fn exact<const N: usize>(r: &mut impl Read) -> DeviceResult<[u8; N]> {
     let mut bytes = [0; N];
     match r.read_exact(&mut bytes) {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -62,7 +76,7 @@ fn exact<const N: usize>(r: &mut impl Read) -> DeviceResult<[u8; N]> {
     }
 }
 
-fn word(r: &mut impl Read) -> DeviceResult<u32> {
+pub(super) fn word(r: &mut impl Read) -> DeviceResult<u32> {
     Ok(u32::from_le_bytes(exact(r)?))
 }
 
@@ -317,11 +331,25 @@ fn read_tier(
 impl Lane {
     pub(super) fn run(
         self,
+        r: impl BufRead,
+        w: impl Write,
+        layout: Layout,
+        backend: &dyn Backend,
+        stopped: &AtomicBool,
+    ) -> DeviceResult<()> {
+        self.run_with_copy(r, w, layout, backend, stopped, |source, spans| {
+            backend.copy(source, spans).map_err(Error::Backend)
+        })
+    }
+
+    pub(super) fn run_with_copy(
+        self,
         mut r: impl BufRead,
         mut w: impl Write,
         layout: Layout,
         backend: &dyn Backend,
         stopped: &AtomicBool,
+        copy: impl Fn(usize, &[(usize, usize)]) -> DeviceResult<()>,
     ) -> DeviceResult<()> {
         let mut spec = Spec::default();
         let mut out = Vec::with_capacity(layout.limit * 48);
@@ -368,7 +396,7 @@ impl Lane {
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    backend.copy(source, &spans).map_err(Error::Backend)?;
+                    copy(source, &spans)?;
                 }
             }
             if stopped.load(Ordering::Acquire) {

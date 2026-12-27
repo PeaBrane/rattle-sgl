@@ -3,9 +3,11 @@
 //! no device-wide synchronization. Errors never authorize a worker reply.
 
 mod driver;
+mod staging;
 mod tier;
 
 use driver::{Driver, Handle, check, require};
+pub use staging::Staging;
 use std::fmt;
 use std::ptr::null_mut;
 use std::sync::Arc;

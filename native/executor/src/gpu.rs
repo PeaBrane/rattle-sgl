@@ -2,7 +2,7 @@
 //! lane per GPU. Physical addresses stay on this side of the device link.
 use crate::pack::Batch;
 use pyo3::{prelude::*, types::PyByteArray};
-use sgl_cuda::{Cuda, Plane, Tier};
+use sgl_cuda::{Cuda, Plane, Staging, Tier};
 use sgl_device::{Backend, CPU_PAGES, Layout, Mode, Row, VOCAB};
 #[cfg(feature = "nixl")]
 use std::sync::Mutex;
@@ -125,10 +125,11 @@ impl Model {
 
 struct Worker {
     tier: Option<Tier>,
+    staging: Option<Staging>,
     #[cfg(feature = "nixl")]
     transfer: Option<Mutex<sgl_transfer::Transfer>>,
     models: Vec<&'static Model>,
-    counters: [AtomicU64; 7],
+    counters: [AtomicU64; 9],
 }
 
 pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>, String> {
@@ -142,6 +143,16 @@ pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>,
         models.push(owner);
     }
     let first = models[0];
+    let staging = if matches!(mode, Mode::Tier | Mode::Compute) && layout.width == 16 {
+        // SAFETY: the single-device model retains these planes in layer/K/V
+        // order. No DMA buffers or streams are allocated until a grant arrives.
+        Some(
+            unsafe { first.cuda.staging(&first.planes, layout.width) }
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let tier = if mode == Mode::Tier {
         // SAFETY: fixed contiguous planes retained above, in layer/K/V order.
         Some(
@@ -164,6 +175,7 @@ pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>,
     };
     Ok(Box::new(Worker {
         tier,
+        staging,
         #[cfg(feature = "nixl")]
         transfer,
         models,
@@ -211,11 +223,28 @@ impl Backend for Worker {
     }
 
     fn peer_format(&self) -> u64 {
-        if self.tier.is_some() { 2 } else { 0 }
+        if self.staging.is_some() { 2 } else { 0 }
     }
 
     fn peer_size(&self) -> usize {
-        self.tier.as_ref().map_or(0, Tier::peer_size)
+        self.staging.as_ref().map_or(0, Staging::peer_size)
+    }
+
+    fn read_kv(&self, ranges: &[(usize, usize)]) -> Result<Vec<u8>, String> {
+        let stage = self.staging.as_ref().ok_or("no KV staging lane")?;
+        // SAFETY: the host pins initialized source slots until transfer completion.
+        let bytes = unsafe { stage.read_kv(ranges) }.map_err(|e| e.to_string())?;
+        self.counters[7].fetch_add(bytes.len() as u64, Relaxed);
+        Ok(bytes)
+    }
+
+    fn write_kv(&self, ranges: &[(usize, usize)], bytes: &[u8]) -> Result<(), String> {
+        let stage = self.staging.as_ref().ok_or("no KV staging lane")?;
+        // SAFETY: the paired session checks the layout and identical grants.
+        // The host holds unpublished destinations exclusively through completion.
+        unsafe { stage.write_kv(ranges, bytes) }.map_err(|e| e.to_string())?;
+        self.counters[8].fetch_add(bytes.len() as u64, Relaxed);
+        Ok(())
     }
 
     fn peer_export(&self, slot: usize) -> Result<Vec<u8>, String> {
@@ -254,8 +283,23 @@ impl Drop for Worker {
         if let Some(transfer) = self.transfer.take() {
             self.models[0].cuda.with_current(|| drop(transfer));
         }
-        let [forward, decode, pd, dp, spill, restore, scrub] =
-            self.counters.each_ref().map(|c| c.load(Relaxed));
+        let [
+            forward,
+            decode,
+            pd,
+            dp,
+            spill,
+            restore,
+            scrub,
+            read,
+            written,
+        ] = self.counters.each_ref().map(|c| c.load(Relaxed));
+        if read != 0 || written != 0 {
+            eprintln!(
+                "split receipts pid={} read_bytes={read} written_bytes={written}",
+                std::process::id()
+            );
+        }
         eprintln!(
             "device receipts forward={forward} decode={decode} pd={pd} dp={dp} spill={spill} restore={restore} scrub={scrub}"
         );

@@ -8,8 +8,9 @@ use sgl_device::{Backend, Layout, Mock, Mode};
 use std::{collections::BTreeMap, net::SocketAddr, process::ExitCode};
 
 const USAGE: &str =
-    "usage: sgl-executor --model mock|DIRECTORY [--mode compute|tier|spec|pd|peer] [--port PORT]
-    peer mode only (trusted private network): --peer-listen IP:PORT [--peer HOSTPORT=IP:PORT]...";
+    "usage: sgl-executor --model mock|DIRECTORY [--mode compute|tier|spec|pd|peer|prefill|decode] [--port PORT]
+    peer and prefill (trusted private network): --peer-listen IP:PORT [--peer HOSTPORT=IP:PORT]...
+    prefill also requires --decode-port TRANSFER_PORT";
 
 fn address(value: &str) -> Result<SocketAddr, String> {
     value
@@ -35,26 +36,66 @@ impl Peers {
         self.donors.insert(port, address(addr)?);
         Ok(())
     }
+}
+
+enum Worker {
+    Local(Mode),
+    Decode,
+    Peer(SocketAddr, BTreeMap<u16, SocketAddr>, Option<u16>),
+}
+
+impl Worker {
+    fn parse(name: &str, peers: Peers, decode: Option<u16>) -> Result<Self, String> {
+        let Peers { listen, donors } = peers;
+        match (name, listen, decode) {
+            ("peer", Some(addr), None) | ("prefill", Some(addr), Some(1..)) => {
+                Ok(Self::Peer(addr, donors, decode))
+            }
+            (_, None, None) if donors.is_empty() => match name {
+                "compute" => Ok(Self::Local(Mode::Compute)),
+                "tier" => Ok(Self::Local(Mode::Tier)),
+                "spec" => Ok(Self::Local(Mode::Spec)),
+                "pd" => Ok(Self::Local(Mode::Pd)),
+                "decode" => Ok(Self::Decode),
+                _ => Err(USAGE.into()),
+            },
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    #[cfg(any(feature = "gpu", test))]
+    fn mode(&self) -> Mode {
+        match self {
+            Self::Local(mode) => *mode,
+            Self::Decode => Mode::Compute,
+            Self::Peer(..) => Mode::Tier,
+        }
+    }
 
     fn serve(
         self,
-        mode: Mode,
         port: u16,
         factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
     ) -> Result<(), String> {
-        match self.listen {
-            Some(listen) => sgl_device::serve_peer(port, listen, self.donors, factory),
-            None => sgl_device::serve(mode, port, factory),
+        match self {
+            Self::Local(mode) => sgl_device::serve(mode, port, factory),
+            Self::Decode => sgl_device::serve_decode(port, factory),
+            Self::Peer(listen, donors, None) => {
+                sgl_device::serve_peer(port, listen, donors, factory)
+            }
+            Self::Peer(listen, donors, Some(decode)) => {
+                sgl_device::serve_prefill(port, decode, listen, donors, factory)
+            }
         }
     }
 }
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let mut mode = Mode::Compute;
+    let mut mode = None;
     let mut port = 0;
     let mut model = None;
-    let mut peer_mode = false;
+    let mut decode = None;
     let mut peers = Peers::default();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(USAGE)?;
@@ -63,35 +104,26 @@ fn run() -> Result<(), String> {
             "--port" => port = value.parse().map_err(|_| USAGE)?,
             "--peer-listen" if peers.listen.is_none() => peers.listen = Some(address(&value)?),
             "--peer" => peers.add(&value)?,
-            "--mode" => {
-                peer_mode = value == "peer";
-                mode = match value.as_str() {
-                    "compute" => Mode::Compute,
-                    "tier" | "peer" => Mode::Tier,
-                    "spec" => Mode::Spec,
-                    "pd" => Mode::Pd,
-                    _ => return Err(USAGE.into()),
-                }
-            }
+            "--mode" if mode.is_none() => mode = Some(value),
+            "--decode-port" if decode.is_none() => decode = Some(value.parse().map_err(|_| USAGE)?),
             _ => return Err(USAGE.into()),
         }
     }
-    if peer_mode != peers.listen.is_some() || (!peer_mode && !peers.donors.is_empty()) {
-        return Err(USAGE.into());
-    }
+    let worker = Worker::parse(mode.as_deref().unwrap_or("compute"), peers, decode)?;
     let model = model.ok_or(USAGE)?;
     if model == "mock" {
-        return peers.serve(mode, port, |layout| Ok(Box::new(Mock::new(layout))));
+        return worker.serve(port, |layout| Ok(Box::new(Mock::new(layout))));
     }
     #[cfg(not(feature = "gpu"))]
     return Err("build with --features gpu to load a model".into());
     #[cfg(feature = "gpu")]
     {
+        let mode = worker.mode();
         #[cfg(not(feature = "nixl"))]
         if mode == Mode::Pd {
             return Err("PD requires --features nixl".into());
         }
-        peers.serve(mode, port, |layout| {
+        worker.serve(port, |layout| {
             // A panic can interrupt the plugin between submission and its
             // fence. No unwinding may release live buffers on another lane.
             let report = std::panic::take_hook();
@@ -102,6 +134,30 @@ fn run() -> Result<(), String> {
             gpu::start(&model, mode, layout)
         })
     }
+}
+
+#[test]
+fn split_roles_require_distinct_options_and_single_device_backends() {
+    let peer = || Peers {
+        listen: Some(address("127.0.0.1:9012").unwrap()),
+        ..Peers::default()
+    };
+    assert_eq!(
+        Worker::parse("decode", Peers::default(), None)
+            .unwrap()
+            .mode(),
+        Mode::Compute
+    );
+    assert_eq!(
+        Worker::parse("prefill", peer(), Some(100)).unwrap().mode(),
+        Mode::Tier
+    );
+    assert!(Worker::parse("prefill", peer(), None).is_err());
+    assert!(Worker::parse("prefill", peer(), Some(0)).is_err());
+    assert!(Worker::parse("prefill", Peers::default(), Some(100)).is_err());
+    assert!(Worker::parse("decode", peer(), None).is_err());
+    assert!(Worker::parse("peer", peer(), Some(100)).is_err());
+    assert!(Worker::parse("pd", Peers::default(), Some(100)).is_err());
 }
 
 fn main() -> ExitCode {

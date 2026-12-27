@@ -8,12 +8,14 @@
 mod mock;
 mod peer;
 mod server;
+mod split;
 mod wire;
 
 use std::{fmt, io};
 
 pub use mock::Mock;
 pub use server::{serve, serve_peer};
+pub use split::{serve_decode, serve_prefill};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -87,6 +89,17 @@ pub trait Backend: Send + Sync {
     /// Bytes per full host page, fixed for the lifetime of this backend.
     fn peer_size(&self) -> usize {
         0
+    }
+    /// Read exact (physical slot, count) spans from device zero in order.
+    /// Split workers agree on peer_format and peer_size / page width bytes
+    /// per slot. Never include an ungranted prefix, suffix or gap.
+    fn read_kv(&self, _ranges: &[(usize, usize)]) -> Result<Vec<u8>, String> {
+        Err("split KV read unavailable".into())
+    }
+    /// Apply the matching packed image to just the granted device-zero spans.
+    /// Both operations must fence every submitted access before success.
+    fn write_kv(&self, _ranges: &[(usize, usize)], _bytes: &[u8]) -> Result<(), String> {
+        Err("split KV write unavailable".into())
     }
     /// Copy one pinned host page to private storage. Both peer operations
     /// must be quiescent even on Err, which is treated as a recoverable miss.

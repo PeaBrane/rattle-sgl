@@ -11,7 +11,7 @@ struct Fake {
     log: Vec<&'static str>,
     fail: Option<&'static str>,
     streams: usize,
-    host: Vec<u8>,
+    hosts: Vec<Vec<u8>>,
     pending: Vec<(*const u8, *mut u8, usize)>,
     captured: bool,
     pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
@@ -77,13 +77,14 @@ extern "C" fn stream_destroy(_: Handle) -> i32 {
 }
 extern "C" fn alloc(out: *mut Handle, bytes: usize, _: u32) -> i32 {
     state(|s| {
-        s.host.resize(bytes, 0);
-        unsafe { *out = s.host.as_mut_ptr().cast() };
+        let mut host = vec![0; bytes];
+        unsafe { *out = host.as_mut_ptr().cast() };
+        s.hosts.push(host);
     });
     call("alloc")
 }
-extern "C" fn free(_: Handle) -> i32 {
-    state(|s| s.host.clear());
+extern "C" fn free(host: Handle) -> i32 {
+    state(|s| s.hosts.retain(|buf| buf.as_ptr().cast() != host));
     call("free")
 }
 extern "C" fn event_create(out: *mut Handle, _: u32) -> i32 {
@@ -216,10 +217,109 @@ fn copy_remaps_both_planes_and_fans_out_only_after_completion() {
     assert_eq!(k, [5, 6, 5, 6, 1, 2]);
     assert_eq!(v, [12, 13, 12, 13, 8, 9]);
     state(|s| {
-        assert_eq!(s.host, [0, 0, 0, 0, 1, 2, 8, 9, 0, 0, 0, 0, 5, 6, 12, 13]);
+        assert_eq!(
+            s.hosts[0],
+            [0, 0, 0, 0, 1, 2, 8, 9, 0, 0, 0, 0, 5, 6, 12, 13]
+        );
         for name in ["spill event", "restore event"] {
             assert!(s.log.windows(2).any(|w| w == [name, "wait"]));
         }
+    });
+}
+
+#[test]
+fn staging_matches_host_page_and_transfers_only_granted_slots_in_order() {
+    let cuda = cuda();
+    let mut k = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut v = std::array::from_fn::<_, 16, _>(|i| 11 + i as u8);
+    let planes = [plane(&mut k, 1), plane(&mut v, 2)];
+    let stage = unsafe { cuda.staging(&planes, 4).unwrap() };
+    state(|s| assert!(s.log.is_empty()));
+    let tier = unsafe { cuda.tier(&planes, 4, 1).unwrap() };
+    assert_eq!(stage.peer_size(), tier.peer_size());
+    let ranges = [(6, 2), (1, 3)];
+    unsafe {
+        tier.copy(false, &[(1, 0)]).unwrap();
+        assert_eq!(
+            stage.read_kv(&[(4, 4)]).unwrap(),
+            tier.peer_export(0).unwrap()
+        );
+        let mut snapshot = stage.read_kv(&ranges).unwrap();
+        assert_eq!(
+            snapshot,
+            [7, 8, 23, 24, 25, 26, 2, 3, 4, 13, 14, 15, 16, 17, 18]
+        );
+        snapshot.iter_mut().for_each(|b| *b += 100);
+        stage.write_kv(&ranges, &snapshot).unwrap();
+        snapshot.fill(0);
+        state(|s| s.log.clear());
+        assert_eq!(stage.read_kv(&[(1, 1)]).unwrap(), [102, 113, 114]);
+    }
+    assert_eq!(k, [1, 102, 103, 104, 5, 6, 107, 108]);
+    assert_eq!(
+        v,
+        [
+            11, 12, 113, 114, 115, 116, 117, 118, 19, 20, 21, 22, 123, 124, 125, 126
+        ]
+    );
+    state(|s| {
+        assert!(!s.log.contains(&"alloc"));
+        assert!(s.pending.is_empty());
+        assert_eq!(s.hosts.len(), 3);
+    });
+    drop(stage);
+    drop(tier);
+    state(|s| assert!(s.hosts.is_empty()));
+}
+
+#[test]
+fn staging_rejects_bad_grants_and_payloads_before_allocating_or_enqueuing() {
+    let cuda = cuda();
+    let mut buf = [3; 16];
+    let planes = [plane(&mut buf, 2)];
+    unsafe {
+        assert!(cuda.staging(&planes, 3).is_err());
+        let stage = cuda.staging(&planes, 4).unwrap();
+        for bad in [
+            &[][..],
+            &[(0, 0)],
+            &[(1, 1), (8, 1)],
+            &[(6, 1), (5, 2)],
+            &[(0, 1), (7, usize::MAX)],
+            &[(usize::MAX, 1)],
+        ] {
+            assert!(stage.read_kv(bad).is_err());
+        }
+        assert!(stage.write_kv(&[(2, 2), (1, 2)], &[5; 8]).is_err());
+        for size in [0, 5, 7] {
+            assert!(stage.write_kv(&[(7, 1), (2, 2)], &vec![4; size]).is_err());
+        }
+    }
+    state(|s| assert!(s.log.is_empty()));
+    assert_eq!(buf, [3; 16]);
+}
+
+#[test]
+fn staging_drains_failed_submissions_before_reusing_or_freeing_scratch() {
+    let cuda = cuda();
+    let mut buf = [1, 2, 3, 4];
+    let stage = unsafe { cuda.staging(&[plane(&mut buf, 1)], 2).unwrap() };
+    state(|s| s.fail = Some("restore"));
+    unsafe {
+        assert!(stage.write_kv(&[(3, 1), (0, 1)], &[9, 8]).is_err());
+        assert_eq!(buf, [1, 2, 3, 9]);
+        state(|s| {
+            assert!(s.pending.is_empty());
+            assert!(s.log.windows(2).any(|w| w == ["restore", "drain"]));
+            s.fail = Some("restore event");
+        });
+        assert!(stage.read_kv(&[(0, 2)]).is_err());
+    }
+    drop(stage);
+    state(|s| {
+        assert!(s.pending.is_empty());
+        assert!(s.log.windows(2).any(|w| w == ["restore event", "drain"]));
+        assert!(s.hosts.is_empty());
     });
 }
 
