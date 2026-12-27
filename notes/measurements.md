@@ -14,7 +14,8 @@ The client sent token IDs and read the complete, non-streamed reply.
 | p50 latency, ms | 79.40 | 61.42 | 0.769 | 0.764–0.784 |
 | p95 latency, ms | 80.81 | 63.62 | 0.790 | 0.762–0.796 |
 
-The native Rust frontend, checked Rattle host and PyTorch plugin ran
+This earlier comparison used the Python device worker. The native Rust
+frontend, checked Rattle host and PyTorch plugin ran
 alongside SGLang on one L4. Only one arm received requests at a time.
 Each pair used the same prompts, generation settings and cache budget.
 Absolute columns give medians over 12 arms per engine, each with 64
@@ -182,6 +183,26 @@ tokens and a 1,025-token query, the checked Rattle path took **20% less
 time with one leaf and 29% less with 64 leaves** than SGLang 0.5.6.post2.
 Misses were slower. The primary, equally weighted lookup mix took **11%
 more time**. The earlier asyncio streaming runs failed their controls.
+
+## Reply polling on a CPU mock
+
+On a macOS checksum workload, the host drained up to eight ready replies
+per turn instead of one. At eight clients, paired median host CPU time per
+output fell 38.85% and wall time per output fell 7.35%. The single-client
+ratios were 1.004 and 1.000. These are measurements of a Rust mirror of
+`e7f35f3` with proof syntax removed. They measure host polling cost in
+isolation from model execution and give no GPU throughput estimate.
+
+The initial two-pair instrumentation check missed its single-client CPU
+gate. After warmup, eight balanced instrumentation and eight A/A pairs
+passed per concurrency. The eight-client A/A CPU ratios ranged from
+0.980 to 1.020. Twelve balanced comparison pairs per concurrency
+covered ten waves per arm and 128 outputs per request. All 276,480
+scored outputs passed byte, ID, batch-size, terminal and drain checks.
+CPU covers the host process lifetime. Wall time starts on blocker release
+and ends at the last EOF. Both include blocker overhead. Eight-client
+paired CPU ratios ranged from 0.588 to 0.717. The private receipts are
+`control/swarm10/perf/run2/{tap,AA,AB}.json`.
 
 ## CPU lookup
 

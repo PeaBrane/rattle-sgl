@@ -1,5 +1,39 @@
 # Single-engine L4 comparisons
 
+## Native executor concurrency pilot
+
+Use the Linux checked host, frontend and guard scripts described below.
+Build the [GPU executor](device.md) against the image's Python ABI.
+The older sequential comparisons use the Python worker.
+
+```sh
+.venv/bin/python -B -m unittest tests.native_bench tests.scale
+modal run tools/validate.py --mode native-scale-smoke --binary "$BINARY" \
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/scale-smoke
+# Proceed only after both executor.json and pilot/summary.json pass.
+modal run tools/validate.py --mode native-scale --binary "$BINARY" \
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/scale
+```
+
+[Email cleanup](../bench/scale.py) asks for the original message without
+quoted correspondence. The smoke test uses one client and 16 tokens.
+The full pilot crosses one and four clients with 16 and 32 tokens. Each
+cell runs two SGLang control pairs and two engine comparisons with both
+orders. Each arm primes one prefix, warms four requests and times 20.
+Each client reuses one connection. Throughput includes client gaps from
+the first timed POST through the last body. Latency covers the full
+response, with no per-token timing.
+
+The warm suffix of every request must fit Rattle's 128-token row.
+[SGLang shares its chunk budget across the batch](https://github.com/sgl-project/sglang/blob/v0.5.6.post2/python/sglang/srt/managers/schedule_policy.py#L439-L449).
+The launcher sets that budget to 128 for smoke and 512 for the full
+pilot. Cold prefill may differ. Prime time is excluded.
+
+Check the expected answer text, paired outputs, actual token counts,
+cache accounting, batch occupancy, Rust executor row count and final drain.
+A mismatch invalidates the comparison. Preserve the entire run including
+its failed arms. Passing this pilot supports descriptive results only.
+
 ## Native warm-prefix completions
 
 [The native comparison](../bench/native.py) measures sequential

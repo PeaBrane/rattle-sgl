@@ -227,7 +227,8 @@ def check_completion(response, arm, prime, output_tokens=1, *, shared=PREFIX_TOK
 def completion(connection, query, trace, epoch_ns):
     socket = connection.sock
     start = time.perf_counter_ns()
-    trace["start_s"] = (start - epoch_ns) / 1e9
+    trace["start_ns"] = start - epoch_ns
+    trace["start_s"] = trace["start_ns"] / 1e9
     try:
         connection.request("POST", "/v1/completions", body=query.body, headers=JSON_HEADERS)
         with connection.getresponse() as response:

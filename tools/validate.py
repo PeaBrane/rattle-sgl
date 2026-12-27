@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import site
 import subprocess
 import sys
 import tempfile
@@ -24,7 +26,8 @@ BLOCKS = {
     "dsa": ("dsa", "dsa"),
     "delta": ("delta", "delta"),
 }
-BENCHMARKS = {"native", "native-eight", "native-tickets", "resources"}
+SCALE = {"native-scale", "native-scale-smoke"}
+BENCHMARKS = {"native", "native-eight", "native-tickets", "resources"} | SCALE
 RADIX = {"radix", "radix-confirm", "radix-text"}
 TWO_GPU = {"hybrid", "split", "mla-split", "tp-native", "ranks", "moe", "ep"}
 ONE_GPU = BENCHMARKS | RADIX | set(BLOCKS) | {"gpu", "reactor", "spec-native", "tier-native", "mla-tier"}
@@ -107,6 +110,9 @@ def gpu(files, mode):
             cmd = ["bench.native_run", model, {"native-eight": "8", "native-tickets": "tickets"}.get(mode, "1")]
             if mode == "resources":
                 cmd = ["bench.resource_run", model]
+            if mode in SCALE:
+                (root / "executor").chmod(0o700)
+                cmd = ["bench.native_run", model, mode.removeprefix("native-")]
         elif mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
         elif mode == "spec-native":
@@ -125,7 +131,11 @@ def gpu(files, mode):
                 cmd.extend(["--guard", "./" + mode])
         else:
             raise ValueError(f"unknown GPU mode: {mode}")
-        code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, timeout=1100).returncode
+        env = None
+        if mode in SCALE:
+            # Embedded PyTorch uses the same packages as the comparison server.
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([d, *site.getsitepackages()])}
+        code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, env=env, timeout=1100).returncode
         return code, {str(f.relative_to(results)): f.read_bytes()
                       for f in results.rglob("*") if f.is_file()}
 
@@ -234,7 +244,7 @@ def check_tp(folder):
 
 @app.local_entrypoint()
 def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: str = "",
-         controller: str = "", frontend: str = "", delta: str = ""):
+         controller: str = "", frontend: str = "", delta: str = "", executor: str = ""):
     if mode not in ONE_GPU | TWO_GPU | {"cpu", "route"}:
         raise ValueError(f"unknown validation mode: {mode}")
     if mode == "cpu" and seeds < 1:
@@ -262,6 +272,10 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         if not frontend or not guards:
             raise ValueError("native requires a release frontend and host guards")
         files["front"] = Path(frontend).read_bytes()
+        if mode in SCALE:
+            if not executor:
+                raise ValueError(f"{mode} requires a release GPU --executor")
+            files["executor"] = Path(executor).read_bytes()
     if mode == "cpu":
         if delta:
             files["delta"] = checked(Path(delta))

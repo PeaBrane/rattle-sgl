@@ -77,16 +77,20 @@ run_case() {
     timeout --kill-after=10s 180s "$python" -B -u "$@" </dev/null 2>&1 | tee "$out/$name.log"
 }
 
-run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources
+run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources tests.scale
 run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
-for suite in reactor pd_reactor tier_reactor tp_reactor modes_ledger; do
+for suite in peer_interleave reactor pd_reactor tier_reactor tp_reactor modes_ledger; do
     run_case "$suite" -m "tests.$suite" --binary "$binary"
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
+run_case lane_overlap -m tests.lane_overlap --binary "$binary" --worker "$worker"
 for mode in compute tier spec pd; do
     run_case "device-$mode" -m tests.device_parity --binary "$binary" --worker "$worker" \
         --model mock --mode "$mode" --rounds 1 --report "$out/device-$mode.json"
 done
 run_case pd-replay -m tests.device_parity --binary "$binary" --worker "$worker" \
     --model mock --mode pd --replay-pd --rounds 5 --report "$out/pd-replay.json"
+run_case trace-faults -m tests.trace_faults "$out/pd-replay.json"
+run_case pd-diagnostic -m tests.device_parity --binary "$binary" --model mock --mode pd \
+    --diagnose-pd --rounds 5 --report "$out/pd-diagnostic.json"
