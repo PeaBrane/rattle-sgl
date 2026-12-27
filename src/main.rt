@@ -72,12 +72,18 @@ impl Scheduler {
             return false;
         }
         if self.active[i].ticket == 0 {
-            self.pool.release(&self.active.remove(i).table);
+            self.retire(i, 0);
         } else {
             // Cancellation is logical. The issued write still owns its pages.
             self.active[i].cancelled = true;
         }
         true
+    }
+
+    fn retire(&mut self, i: usize, completed: u64) {
+        let r = &self.active[i];
+        self.pool.release(&r.table, r.ticket, completed);
+        self.active.remove(i);
     }
 
     fn committed(&self) -> usize {
@@ -161,21 +167,22 @@ impl Scheduler {
         if action.0 == 5 {
             return action;
         }
-        r.ticket = 0;
         if action.0 == 3 {
-            self.pool.release(&self.active.remove(i).table);
+            self.retire(i, ticket);
             return action;
         }
         self.pool.publish(&r.table, &r.tokens, r.ready, r.issued);
         r.ready = r.issued;
+        if action.0 == 2 || action.0 == 4 {
+            self.retire(i, ticket);
+            return action;
+        }
+        r.ticket = 0;
         if action.0 == 0 {
             assert_eq!(r.tokens.len() - r.ready, pending);
             return action;
         }
-        if action.0 != 1 {
-            self.pool.release(&self.active.remove(i).table);
-            return action;
-        }
+        assert_eq!(action.0, 1);
         assert_eq!(r.left - 1, left);
         r.left = left;
         r.tokens.push(token);

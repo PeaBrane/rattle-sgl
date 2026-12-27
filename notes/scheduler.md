@@ -8,7 +8,7 @@ the calling protocol. Their composition needs tests and review.
 | --- | --- | --- |
 | `admit::needed`, `reserve` | Minimal page count, exact capacity test with credit and no overbooking in the arithmetic | Count only distinct pinned pages already covered by the pool |
 | `admit::reserve_prefix`, `consume` | An idle pool admits a fitting request. An accepted prefix charges unpinned hits plus future suffix demand. Allocating a reserved page trades one unit of future demand for one pin. | Track the true pinned count, overlap and remaining suffixes. Establish that an available unpinned slot is free or reclaimable. |
-| `pages::pin`, `release` | Exact update and frame, including rejection paths | Select the right page and stop using it before dropping its last pin |
+| `pages::pin`, `release` | Exact reference update and distinct-pin delta. Release rejects unequal tickets without changing references. | Supply a coherent initial count, the actual table and live ticket. Acknowledgement must cover every user. Zero on both sides means the request was idle. |
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
 | `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
@@ -46,6 +46,23 @@ A hung GPU can therefore block progress. The service has no worker recovery
 protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
+
+The integrated host now keeps the live ticket through the last release.
+The release function checks it against the reply on every page. Its
+return value updates the distinct-pin counter used by admission. This
+connects two pieces of the accounting. The caller still has to walk the
+right table once, remove exactly that request and maintain the forest.
+There is no whole-pool induction proof yet.
+
+The build with SHA-256
+`e8b1dde61406583f14cde9301478016d0920fa735d1b899c98a0dcb651c5dc08`
+rejected nine mutations and reproduced the original verdict after restoration.
+In the [loopback test](../tests/reactor.py), two requests held nine shared
+prefix pages and one private page each. A crossed reply left all eleven
+pages pinned. The cancelled request's matching reply reduced the count to
+ten. A duplicate left ten and the survivor's completion reduced it to zero.
+The survivor matched isolated recomputation. These were CPU tests. The
+[L4 result](../docs/reactor.md) belongs to the preceding build.
 
 The initial checked executable SHA-256 was
 `13549379109a425bbdf684854af687531f0bb112ccb3765b53f90015196acc1c`.

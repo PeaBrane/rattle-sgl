@@ -98,6 +98,8 @@ syntax error, wrong goal or unexpected success fails the run.
 | Allow output after Stop | `stream_gate-transition` | `returns-clause-stopped` |
 | Decide a second terminal on late acknowledgement | `stream_gate-settle` | `returns-clause-late` |
 | Leave a pin count unchanged on success | `pages-pin` | `returns-clause-accepted` |
+| Release without matching the outstanding ticket | `pages-release` | `returns-clause-fence` |
+| Subtract a distinct pin while another reader holds the page | `pages-release` | `returns-clause-accepted` |
 | Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
 
 The script restores the original inputs, verifies their hashes, rebuilds,

@@ -18,6 +18,15 @@ device buffers. The [scheduler contracts](scheduler.md) and
 The [upstream review](upstream.md) records design choices and potential
 native transport libraries.
 
+The target is a serving control plane that runs without Python. Keep a
+checked Rattle executable in charge of admission, scheduling, request and
+cache lifetimes, handoffs, speculative commits, routing and publication.
+Use ordinary Rust libraries for HTTP, gRPC, templates, tokenization, parsing
+and instrumentation. Keep PyTorch as a replaceable worker that owns its
+tensors, allocator, streams and graphs. Prefer existing kernels and native
+bindings to project-specific C++. The measure of progress is how many
+decisions on one real request preserve the same checked invariant.
+
 ## Current checkpoint
 
 Real Qwen supports separate prefill/decode, asynchronous host copies and

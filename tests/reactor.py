@@ -218,6 +218,34 @@ def check_cancellation(port, worker):
     return final
 
 
+def check_shared_cancellation(port, worker, baseline):
+    prompt = list(range(1000, 1145))
+    # Hold a different ticket so both hits join the same batch.
+    with (
+        generate(port, 10, [50], 1) as barrier,
+        generate(port, 11, prompt, 1) as stopped,
+        generate(port, 12, prompt, 1) as survivor,
+    ):
+        complete_stream(worker, barrier, worker.batch()[10], expected_tokens([50], 1), 1)
+        rows = worker.batch()
+        assert rows.keys() == {11, 12}, rows
+        a, b = rows[11], rows[12]
+        assert a.start == b.start == 144
+        assert a.pages[:-1] == b.pages[:-1] and a.pages[-1] != b.pages[-1]
+        both = wait_metrics(port, active=2, inflight=2, pinned=11, committed=11)
+        request_json(port, "DELETE", "/generate/11")
+        finish(stopped, 11, "cancelled")
+        worker.link.sendall(struct.pack("<QQII", a.rid, b.ticket, 99, 0))
+        wait_metrics(port, stale=both["stale"] + 1, pinned=11, committed=11, inflight=2)
+        replay = worker.complete(a)
+        wait_metrics(port, active=1, pinned=10, committed=10, inflight=1)
+        worker.link.sendall(replay)
+        wait_metrics(port, stale=both["stale"] + 2, pinned=10, inflight=1)
+        complete_stream(worker, survivor, b, expected_tokens(prompt, 1), len(prompt))
+    return wait_metrics(port, **IDLE, hits=baseline["hits"] + 288,
+                        cancelled=baseline["cancelled"] + 1, terminals=baseline["terminals"] + 3)
+
+
 def check_pressure(port, worker, baseline):
     stopped = baseline["cancelled"] + 128
     terminals = baseline["terminals"] + 128
@@ -277,6 +305,7 @@ def run(binary):
                 wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
                 check_prefix_and_batch(port, worker)
                 baseline = check_cancellation(port, worker)
+                baseline = check_shared_cancellation(port, worker, baseline)
                 final = check_pressure(port, worker, baseline)
                 check_drain(port, worker, process, final["terminals"])
         finally:

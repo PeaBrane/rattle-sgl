@@ -55,6 +55,14 @@ check_rejection missed_pin pages \
     '    refs[page] = count + 1;' \
     '    refs[page] = count + 0;' \
     pages-pin returns-clause-accepted
+check_rejection premature_release pages \
+    '    if issued != completed || page >= refs.len() || pinned == 0 || pinned > refs.len() {' \
+    '    if page >= refs.len() || pinned == 0 || pinned > refs.len() {' \
+    pages-release returns-clause-fence
+check_rejection shared_release pages \
+    '    if count == 1 { Some(pinned - 1) } else { Some(pinned) }' \
+    '    if count >= 1 { Some(pinned - 1) } else { Some(pinned) }' \
+    pages-release returns-clause-accepted
 check_rejection false_contract pages \
     '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 0) × (get_elem? children.now p ≡ Some 0)' \
     '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 1) × (get_elem? children.now p ≡ Some 0)' \

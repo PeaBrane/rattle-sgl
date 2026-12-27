@@ -30,22 +30,18 @@ impl Pool {
     }
 
     pub fn acquire(&mut self, p: usize) {
-        if self.refs[p] == 0 {
-            self.pinned += 1;
-        }
-        assert!(pages::pin(&mut self.refs, p));
+        self.pinned = pages::pin(&mut self.refs, p, self.pinned)
+            .expect("invalid pin accounting");
         self.tick += 1;
         self.ages[p] = self.tick;
     }
 
-    pub fn release(&mut self, table: &[usize]) {
+    pub fn release(&mut self, table: &[usize], issued: u64, completed: u64) {
         for &p in table {
-            assert!(pages::release(&mut self.refs, p));
-            if self.refs[p] == 0 {
-                self.pinned -= 1;
-                if self.keys[p].is_empty() {
-                    self.free.push(p);
-                }
+            self.pinned = pages::release(&mut self.refs, p, self.pinned, issued, completed)
+                .expect("unconfirmed or invalid page release");
+            if self.refs[p] == 0 && self.keys[p].is_empty() {
+                self.free.push(p);
             }
         }
     }

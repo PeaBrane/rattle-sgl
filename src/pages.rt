@@ -6,52 +6,75 @@ ghost { from native.List use get_elem?, set };
 
 pub const MAX_REFS: usize = usize::MAX;
 
+/// A private first pin consumes one distinct slot. Sharing a resident page
+/// only increments its reference count. Reject inconsistent local accounting.
 #[total]
-pub fn pin(refs: &mut [usize], page: usize) -> bool
+pub fn pin(refs: &mut [usize], page: usize, pinned: usize) -> Option<usize>
     ensures accepted {
-        result ≡ true →
-        (page < length refs.old) × ((n : ℕ) → get_elem? refs.old page ≡ Some n →
-        (n < types.pages-MAX_REFS) × (refs.new ≡ set refs.old page (n + 1)))
+        (k : ℕ) → result ≡ Some k →
+        (page < length refs.old) × (pinned ≤ k) × (k ≤ length refs.old) ×
+        ((n : ℕ) → get_elem? refs.old page ≡ Some n →
+        (n < types.pages-MAX_REFS) × (refs.new ≡ set refs.old page (n + 1)) ×
+        (n ≡ 0 → k ≡ pinned + 1) × (0 < n → (0 < pinned) × (k ≡ pinned)))
     }
-    ensures complete {
+    ensures first {
+        page < length refs.old → get_elem? refs.old page ≡ Some 0 →
+        pinned < length refs.old → result ≡ Some (pinned + 1)
+    }
+    ensures shared {
         (n : ℕ) → page < length refs.old → get_elem? refs.old page ≡ Some n →
-        n < types.pages-MAX_REFS → result ≡ true
+        0 < n → n < types.pages-MAX_REFS → 0 < pinned → pinned ≤ length refs.old →
+        result ≡ Some pinned
     }
-    ensures unchanged { result ≡ false → refs.new ≡ refs.old }
+    ensures unchanged { result ≡ None → refs.new ≡ refs.old }
 {
-    if page >= refs.len() {
-        return false;
+    if page >= refs.len() || pinned > refs.len() {
+        return None;
     }
     let count = refs[page];
-    if count == MAX_REFS {
-        return false;
+    if count == MAX_REFS || (count == 0 && pinned == refs.len()) || (count != 0 && pinned == 0) {
+        return None;
     }
     refs[page] = count + 1;
-    true
+    if count == 0 { Some(pinned + 1) } else { Some(pinned) }
 }
 
+/// The scheduler supplies the live ticket and the acknowledged ticket.
+/// Zero means no pending device work on an idle cancellation.
 #[total]
-pub fn release(refs: &mut [usize], page: usize) -> bool
+pub fn release(refs: &mut [usize], page: usize, pinned: usize,
+               issued: u64, completed: u64) -> Option<usize>
+    ensures fence {
+        issued ≢ completed → (result ≡ None) × (refs.new ≡ refs.old)
+    }
     ensures accepted {
-        result ≡ true →
-        (page < length refs.old) × ((n : ℕ) → get_elem? refs.old page ≡ Some n →
-        (0 < n) × (refs.new ≡ set refs.old page (n - 1)))
+        (k : ℕ) → result ≡ Some k →
+        (issued ≡ completed) × (page < length refs.old) ×
+        (0 < pinned) × (k ≤ pinned) × (pinned ≤ length refs.old) ×
+        ((n : ℕ) → get_elem? refs.old page ≡ Some n →
+        (0 < n) × (refs.new ≡ set refs.old page (n - 1)) ×
+        (n ≡ 1 → k + 1 ≡ pinned) × (1 < n → k ≡ pinned))
     }
-    ensures complete {
-        (n : ℕ) → page < length refs.old → get_elem? refs.old page ≡ Some n →
-        0 < n → result ≡ true
+    ensures last {
+        issued ≡ completed → page < length refs.old → get_elem? refs.old page ≡ Some 1 →
+        0 < pinned → pinned ≤ length refs.old → result ≡ Some (pinned - 1)
     }
-    ensures unchanged { result ≡ false → refs.new ≡ refs.old }
+    ensures shared {
+        (n : ℕ) → issued ≡ completed → page < length refs.old →
+        get_elem? refs.old page ≡ Some n → 1 < n →
+        0 < pinned → pinned ≤ length refs.old → result ≡ Some pinned
+    }
+    ensures unchanged { result ≡ None → refs.new ≡ refs.old }
 {
-    if page >= refs.len() {
-        return false;
+    if issued != completed || page >= refs.len() || pinned == 0 || pinned > refs.len() {
+        return None;
     }
     let count = refs[page];
     if count == 0 {
-        return false;
+        return None;
     }
     refs[page] = count - 1;
-    true
+    if count == 1 { Some(pinned - 1) } else { Some(pinned) }
 }
 
 /// Among eligible pages, prefer the lowest index on a timestamp tie.
