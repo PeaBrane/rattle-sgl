@@ -9,22 +9,37 @@ use std::io::{stdin, stdout, BufRead, Write};
 fn main() {
     let mut lines = stdin().lock().lines();
     let Some(first) = lines.next() else { return; };
-    let epoch = first.unwrap().parse::<u64>().unwrap();
+    let header = first.unwrap();
+    let mode = header.strip_prefix("ep ");
+    let epoch = mode.unwrap_or(header.as_str()).parse::<u64>().unwrap();
     assert_ne!(epoch, 0);
     let mut plan: protocol::Plan = (epoch, 0, 0, 0);
     let mut cursor: protocol::Cursor = (0, 4, 4, false, 2);
+    let mut splits: protocol::Splits = (0, 0, 0, 0);
     let mut out = stdout().lock();
     for line in lines {
         let words: Vec<u64> = line.unwrap().split_whitespace()
             .map(|s| s.parse::<u64>().unwrap()).collect();
-        assert_eq!(words.len(), 7);
+        assert_eq!(words.len(), if mode.is_some() { 12 } else { 7 });
         let p = (words[2], words[3], words[4], words[5]);
-        let next = protocol::step(plan, cursor, p, words[0], words[1], words[6]);
-        let changed = next != (plan, cursor);
-        (plan, cursor) = next;
-        writeln!(out, "{} {} {} {} {} {} {} {} {} {}", changed as u64,
+        let next = if mode.is_some() {
+            assert!(words[11] <= 1);
+            let w = (words[7], words[8], words[9], words[10]);
+            protocol::ep_step(plan, cursor, splits, p, words[0], words[1], words[6],
+                              w, words[11] == 1)
+        } else {
+            let (id, state) = protocol::step(plan, cursor, p, words[0], words[1], words[6]);
+            (id, state, splits)
+        };
+        let changed = next != (plan, cursor, splits);
+        (plan, cursor, splits) = next;
+        write!(out, "{} {} {} {} {} {} {} {} {} {}", changed as u64,
                  plan.0, plan.1, plan.2, plan.3, cursor.0, cursor.1, cursor.2,
                  cursor.3 as u64, cursor.4).unwrap();
+        if mode.is_some() {
+            write!(out, " {} {} {} {}", splits.0, splits.1, splits.2, splits.3).unwrap();
+        }
+        writeln!(out).unwrap();
         out.flush().unwrap();
     }
 }

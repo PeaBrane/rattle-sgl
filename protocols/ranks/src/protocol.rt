@@ -147,3 +147,99 @@ pub fn step(old: Plan, s: Cursor, p: Plan, op: u64, rank: u64, index: u64) -> (P
     }
     (old, s)
 }
+
+// EP2. A plan covers one MoE layer. Matrix entries are assignment counts
+// (source 0 to owners 0,1 then source 1 to owners 0,1), including self.
+pub type Splits = (u64, u64, u64, u64);
+
+#[total]
+fn ep_fits(m: Splits) -> bool
+    ensures exact { result ≡ specs.epFits m }
+    ensures totals {
+        result ≡ true → (m.0 + m.1 < 2147483648) × (m.2 + m.3 < 2147483648) ×
+        (m.0 + m.2 < 2147483648) × (m.1 + m.3 < 2147483648)
+    }
+{
+    m.0 < 1073741824 && m.1 < 1073741824 && m.2 < 1073741824 && m.3 < 1073741824
+}
+
+// Local wire order is send[0], send[1], receive[0], receive[1].
+#[total]
+fn ep_ports(m: Splits, rank: u64, i: u64) -> Splits
+    ensures exact { result ≡ specs.ports m rank i }
+    ensures inverse {
+        i ≡ 1 → result ≡ ((specs.ports m rank 0).2, (specs.ports m rank 0).3,
+                            (specs.ports m rank 0).0, (specs.ports m rank 0).1)
+    }
+{
+    if rank == 0 {
+        if i == 0 { return (m.0, m.1, m.0, m.2); }
+        return (m.0, m.2, m.0, m.1);
+    }
+    if i == 0 { return (m.2, m.3, m.1, m.3); }
+    (m.1, m.3, m.2, m.3)
+}
+
+#[total]
+fn ep_matches(a: Splits, b: Splits) -> bool
+    ensures exact { result ≡ specs.countsMatch a b }
+    ensures agreement { result ≡ true → a ≡ b }
+{
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+#[total]
+fn ep_evidence(op: u64, rank: u64, i: u64, m: Splits, w: Splits, quiet: bool) -> bool
+    ensures exact { result ≡ specs.epEvidence op rank i m w quiet }
+    ensures ready { op ≡ 1 → result ≡ true → w ≡ m }
+    ensures counts { ((op ≡ 2) ⊎ (op ≡ 3)) → result ≡ true → w ≡ specs.ports m rank i }
+    ensures drained { op ≡ 3 → result ≡ true → quiet ≡ true }
+{
+    if op == 1 { return ep_matches(m, w); }
+    if op != 2 && op != 3 { return true; }
+    if op == 3 && !quiet { return false; }
+    ep_matches(ep_ports(m, rank, i), w)
+}
+
+// Dispatch includes expert execution. Combine includes inverse scatter and
+// reduction. A done receipt fences every stream using that ordinal's buffers.
+#[total]
+pub fn ep_step(
+    old: Plan, s: Cursor, m: Splits, p: Plan, op: u64, rank: u64, index: u64,
+    w: Splits, quiet: bool,
+) -> (Plan, Cursor, Splits)
+    ensures propose {
+        op ≡ 0 → result ≡ cond (eqb p.3 2 && specs.epFits w && specs.installable old p s rank)
+            (p, (0, 0, 0, false, 0), w) (old, s, m)
+    }
+    ensures stale { 0 < op → specs.same old p ≡ false → result ≡ (old, s, m) }
+    ensures retained { 0 < op → (result.0 ≡ old) × (result.2 ≡ m) }
+    ensures blocked {
+        0 < op → specs.epEvidence op rank index m w quiet ≡ false → result ≡ (old, s, m)
+    }
+    ensures leader {
+        ((op ≡ 4) ⊎ (op ≡ 5)) → specs.same old p ≡ true →
+        result.1 ≡ specs.close s op rank p.3
+    }
+    ensures member {
+        0 < op → op ≢ 4 → op ≢ 5 → specs.same old p ≡ true →
+        specs.epEvidence op rank index m w quiet ≡ true →
+        result.1 ≡ cond (eqb rank 0) (specs.ack s op index p.3)
+            (cond (eqb rank 1) (specs.flip (specs.ack (specs.flip s) op index p.3)) s)
+    }
+    ensures prepared { op ≡ 1 → result.1 ≢ s → w ≡ m }
+    ensures physical { op ≡ 3 → result.1 ≢ s → quiet ≡ true }
+    ensures traffic {
+        ((op ≡ 2) ⊎ (op ≡ 3)) → result.1 ≢ s → w ≡ specs.ports m rank index
+    }
+{
+    if op == 0 {
+        if p.3 != 2 || !ep_fits(w) { return (old, s, m); }
+        let (plan, cursor) = step(old, s, p, op, rank, index);
+        if plan.1 == old.1 { return (old, s, m); }
+        return (plan, cursor, w);
+    }
+    if !ep_evidence(op, rank, index, m, w, quiet) { return (old, s, m); }
+    let (plan, cursor) = step(old, s, p, op, rank, index);
+    (plan, cursor, m)
+}

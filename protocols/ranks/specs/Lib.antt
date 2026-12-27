@@ -42,3 +42,25 @@ close s op rank n =
     (cond (eqb rank 0 && eqb s.4 0 && eqb op 5 && eqb s.1 1 && eqb s.2 1 &&
            eqb s.0 n && not s.3)
         (s.0, 1, 1, false, 1) s))
+
+abbrev pub Splits : Type 0
+Splits = ℕ × ℕ × ℕ × ℕ
+
+-- One row and one column of the dispatch matrix, reversed for combine.
+abbrev pub ports : Splits → ℕ → ℕ → Splits
+ports m r i =
+    let d : Splits = cond (eqb r 0) (m.0, m.1, m.0, m.2) (m.2, m.3, m.1, m.3) in
+    cond (eqb i 0) d (d.2, d.3, d.0, d.1)
+
+abbrev pub countsMatch : Splits → Splits → Bool
+countsMatch a b = eqb a.0 b.0 && eqb a.1 b.1 && eqb a.2 b.2 && eqb a.3 b.3
+
+abbrev pub epEvidence : ℕ → ℕ → ℕ → Splits → Splits → Bool → Bool
+epEvidence op rank i m w quiet =
+    cond (eqb op 1) (countsMatch m w)
+    (cond (eqb op 2 || eqb op 3)
+        (countsMatch (ports m rank i) w && (eqb op 2 || quiet)) true)
+
+abbrev pub epFits : Splits → Bool
+epFits m = ltb m.0 1073741824 && ltb m.1 1073741824 &&
+           ltb m.2 1073741824 && ltb m.3 1073741824
