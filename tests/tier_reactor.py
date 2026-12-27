@@ -4,16 +4,15 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
-import socket
 import struct
-import subprocess
 from typing import NamedTuple
 
 from serving.compute_worker import COUNT, REPLY, _read_batch
 from serving.driver import Mock
 from tests.reactor import (
-    HOST, IDLE, TIMEOUT, expected_tokens, finish, generate, listen_port, read_event,
-    malformed_receipt, request_json, wait_metrics,
+    IDLE, TIMEOUT, accept_lane, cancel, check_events, check_prefix_cache as cache,
+    expected_tokens, generate, listen_port, listener, malformed_receipt, read_event,
+    reject_receipt, request_json, start_process, wait_metrics,
 )
 
 
@@ -34,13 +33,10 @@ class Move(NamedTuple):
 
 class Lane:
     def __init__(self, stack, listener, magic):
-        link, _ = listener.accept()
-        self.link = stack.enter_context(link)
-        link.settimeout(TIMEOUT)
-        self.reader = stack.enter_context(link.makefile("rb"))
+        self.link, self.reader = accept_lane(stack, listener)
         config = CONFIG.unpack(self.reader.read(CONFIG.size))
         assert config == (magic, PAGES, WIDTH, LIMIT, CPU_PAGES), config
-        link.sendall(b"RDY3" + bytes([1]) * 16)
+        self.link.sendall(b"RDY3" + bytes([1]) * 16)
 
     def one(self):
         # Each barrier admits exactly one eligible request on this lane.
@@ -95,27 +91,12 @@ class Device:
         cache(port, [])
 
 
-def cache(port, prefix):
-    actual = request_json(port, "GET", "/cache")
-    assert actual == [[i, prefix[i * WIDTH:(i + 1) * WIDTH]]
-                      for i in range(len(prefix) // WIDTH)], actual
-
-
 def stale(port, lane, op):
-    before = request_json(port, "GET", "/metrics")
-    lane.link.sendall(op.ack())
-    after = wait_metrics(port, stale=before["stale"] + 1)
-    assert after == {**before, "stale": before["stale"] + 1}, (before, after)
-
-
-def cancel(port, rid, stream):
-    assert request_json(port, "DELETE", f"/generate/{rid}") == {"cancelled": True}
-    finish(stream, rid, "cancelled")
+    reject_receipt(port, lane.link, op.ack())
 
 
 def last(stream, rid, prompt):
-    assert read_event(stream) == {"id": rid, "token": expected_tokens(prompt, 1)[0]}
-    finish(stream, rid, "length")
+    check_events(stream, rid, expected_tokens(prompt, 1))
 
 
 def check_roundtrip(port, dev):
@@ -260,60 +241,35 @@ def check_drain(port, dev):
 
 def reject_mixed_workers(binary, mode, lanes, layout):
     with ExitStack() as stack:
-        listeners = [stack.enter_context(socket.socket()) for _ in range(lanes)]
-        for listener in listeners:
-            listener.bind((HOST, 0))
-            listener.listen(1)
-            listener.settimeout(TIMEOUT)
-        ports = [str(listener.getsockname()[1]) for listener in listeners]
-        process = subprocess.Popen([binary, mode, "0", *ports], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            for index, listener in enumerate(listeners):
-                link = stack.enter_context(listener.accept()[0])
-                link.settimeout(TIMEOUT)
-                with link.makefile("rb") as reader:
-                    assert len(reader.read(layout)) == layout
-                worker = 2 if index == lanes - 1 else 1
-                link.sendall(b"RDY3" + bytes([worker]) * 16)
-            output, error = process.communicate(timeout=TIMEOUT)
-            assert process.returncode != 0 and b"mixed worker incarnations" in error, error
-            assert not output, "server listened on mismatched worker pools"
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=TIMEOUT)
+        listeners = [listener(stack) for _ in range(lanes)]
+        ports = [str(sock.getsockname()[1]) for sock in listeners]
+        process = start_process(stack, binary, mode, "0", *ports, capture_stderr=True)
+        for index, sock in enumerate(listeners):
+            link, reader = accept_lane(stack, sock)
+            assert len(reader.read(layout)) == layout
+            worker = 2 if index == lanes - 1 else 1
+            link.sendall(b"RDY3" + bytes([worker]) * 16)
+        output, error = process.communicate(timeout=TIMEOUT)
+        assert process.returncode != 0 and b"mixed worker incarnations" in error, error
+        assert not output, "server listened on mismatched worker pools"
 
 
 def run(binary):
     reject_mixed_workers(binary, "--serve-hicache", 3, CONFIG.size)
     reject_mixed_workers(binary, "--serve-pd", 4, 16)
     with ExitStack() as stack:
-        listeners = [stack.enter_context(socket.socket()) for _ in range(3)]
-        for listener in listeners:
-            listener.bind((HOST, 0))
-            listener.listen(1)
-            listener.settimeout(TIMEOUT)
-        ports = [str(listener.getsockname()[1]) for listener in listeners]
-        process = subprocess.Popen(
-            [binary, "--serve-hicache", "0", *ports, "--kv-events"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
-        )
-        try:
-            dev = Device(stack, listeners)
-            port = listen_port(process.stdout)
-            wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0, dma=0, cpu_cached=0)
-            prefix, first, second = check_roundtrip(port, dev)
-            idle = check_cancellation(port, dev, prefix, first, second)
-            check_drain(port, dev)
-            assert process.wait(timeout=TIMEOUT) == 0, process.returncode
-            for lane in (dev.compute, dev.spill, dev.restore):
-                assert lane.reader.read(1) == b"", "unexpected extra device work"
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=TIMEOUT)
-            process.stdout.close()
+        listeners = [listener(stack) for _ in range(3)]
+        ports = [str(sock.getsockname()[1]) for sock in listeners]
+        process = start_process(stack, binary, "--serve-hicache", "0", *ports, "--kv-events")
+        dev = Device(stack, listeners)
+        port = listen_port(process.stdout)
+        wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0, dma=0, cpu_cached=0)
+        prefix, first, second = check_roundtrip(port, dev)
+        idle = check_cancellation(port, dev, prefix, first, second)
+        check_drain(port, dev)
+        assert process.wait(timeout=TIMEOUT) == 0, process.returncode
+        for lane in (dev.compute, dev.spill, dev.restore):
+            assert lane.reader.read(1) == b"", "unexpected extra device work"
     print("HiCache reactor passed, pre-drain metrics", json.dumps(idle, sort_keys=True))
 
 

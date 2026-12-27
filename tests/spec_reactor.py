@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import socket
 import struct
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -16,6 +15,7 @@ from serving.compute_worker import CONFIG, COUNT, ProtocolError, _read_batch, _r
 from serving.driver import Mock, Row
 from serving.spec_device import GRANT, MAGIC, REPLY, Worker
 from tests import reactor as http
+from tests.reactor import check_events
 from tests.reactor_worker import child, reference, sample
 
 
@@ -54,12 +54,6 @@ class Device:
         self.link.sendall(b"".join(frames))
 
 
-def check_events(stream, rid, tokens, reason="length"):
-    for t in tokens:
-        assert http.read_event(stream) == {"id": rid, "token": t}
-    http.finish(stream, rid, reason)
-
-
 def worker_fences():
     model = Mock(4, 16)
     sync = []
@@ -93,16 +87,12 @@ def worker_fences():
 
 @contextmanager
 def fixture(binary):
-    with socket.socket() as listener, ExitStack() as stack:
-        listener.bind((http.HOST, 0))
-        listener.listen(1)
-        listener.settimeout(http.TIMEOUT)
+    with ExitStack() as stack:
+        listener = http.listener(stack, http.TIMEOUT)
         proc = stack.enter_context(child(
             binary, "--serve-spec", "0", str(listener.getsockname()[1]), "--kv-events",
         ))
-        link = stack.enter_context(listener.accept()[0])
-        link.settimeout(http.TIMEOUT)
-        device = Device(link, stack.enter_context(link.makefile("rb")))
+        device = Device(*http.accept_lane(stack, listener, http.TIMEOUT))
         yield http.listen_port(proc.stdout), device
         assert proc.wait(timeout=http.TIMEOUT) == 0
 
@@ -335,21 +325,11 @@ def device_process(model, observed):
     with parent, remote:
         parent.settimeout(120)
         fd = remote.fileno()
-        proc = subprocess.Popen(
-            [sys.executable, "-B", "-m", "tests.spec_reactor", "--observe-worker", str(fd),
-             "--model", model],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0, pass_fds=(fd,),
-        )
-        remote.close()
-        try:
+        with child(sys.executable, "-B", "-m", "tests.spec_reactor", "--observe-worker", str(fd),
+                   "--model", model, pass_fds=(fd,)) as proc:
+            remote.close()
             with parent.makefile("rwb") as control:
                 yield proc, control
-            assert proc.wait(timeout=10) == 0
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
-            proc.stdout.close()
 
 
 def late_stop(port, prompt, expected, control):

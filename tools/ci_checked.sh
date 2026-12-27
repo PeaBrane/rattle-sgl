@@ -79,8 +79,12 @@ run_case() {
 
 run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources tests.scale
 run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
-for suite in peer_interleave reactor pd_reactor tier_reactor tp_reactor modes_ledger; do
+for suite in peer_interleave reactor reactor_worker pd_reactor tier_reactor tier_pressure tp_reactor modes_ledger; do
     run_case "$suite" -m "tests.$suite" --binary "$binary"
+done
+for suite in pd_qwen tier_qwen; do
+    run_case "$suite" -m "tests.$suite" --binary "$binary" --model mock \
+        --out "$out/$suite.json" --deadline 135
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"

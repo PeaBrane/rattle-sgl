@@ -1,6 +1,5 @@
 """Exercise native HiCache with one CUDA device or the causal checksum worker."""
 
-import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -8,8 +7,6 @@ from itertools import combinations
 import json
 from math import isfinite
 from pathlib import Path
-import select
-import signal
 import socket
 import subprocess
 import sys
@@ -105,23 +102,11 @@ def device_child(model, trace):
             gates[lane] = stack.enter_context(gate)
             peers.append(stack.enter_context(peer))
         fds = [peer.fileno() for peer in peers]
-        worker = subprocess.Popen(
-            [sys.executable, "-B", "-m", "tests.tier_qwen", "_device", model, trace, *map(str, fds)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0, pass_fds=fds,
-        )
-        try:
+        with child(sys.executable, "-B", "-m", "tests.tier_qwen", "_device",
+                   model, trace, *map(str, fds), pass_fds=fds) as worker:
             for peer in peers:
                 peer.close()
-            assert select.select([worker.stdout], [], [], reactor.TIMEOUT)[0], "tier worker startup timeout"
-            tag, *ports = worker.stdout.readline(128).decode("ascii").split()
-            assert tag == "DEVICE" and len(ports) == len(set(ports)) == 3, ports
-            yield ports, gates
-            assert worker.wait(timeout=10) == 0, worker.returncode
-        finally:
-            if worker.poll() is None:
-                worker.kill()
-                worker.wait(timeout=10)
-            worker.stdout.close()
+            yield pd_qwen.device_ports(worker, 3), gates
 
 
 def drop(port):
@@ -171,18 +156,7 @@ def cancel_pair(port, base, retry, peer, gates, report):
 
 
 def exercise(port, model, gates, report):
-    if model != "mock":
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
-
-    def prompt(text, size):
-        if model == "mock":
-            return list((text.encode() * size)[:size])
-        ids = tokenizer.encode(text * size, add_special_tokens=False)
-        assert len(ids) >= size
-        return ids[:size]
-
+    prompt = pd_qwen.prompt_encoder(model)
     cases = report["requests"]
     base = prompt(" red blue green", 157)
     distinct = prompt(" gold silver copper", 193)
@@ -402,42 +376,10 @@ def run(binary, model, trace, report):
     report["passed"] = True
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--model", required=True, help="mock or local Qwen3-0.6B directory")
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--deadline", type=float, default=510, help="wall deadline in seconds")
-    args = parser.parse_args()
-    if not isfinite(args.deadline) or args.deadline <= 0:
-        parser.error("--deadline must be a finite positive number of seconds")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    trace = args.out.with_suffix(".trace.jsonl")
-    report = dict(model="mock" if args.model == "mock" else "Qwen3-0.6B", trace=trace.name,
-                  deadline_seconds=args.deadline, passed=False, requests=[])
-
-    def expire(_signum, _frame):
-        raise TimeoutError(f"HiCache test exceeded its {args.deadline:g}s deadline")
-
-    previous = signal.signal(signal.SIGALRM, expire)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, args.deadline)
-        run(args.binary.resolve(), args.model, trace, report)
-    except BaseException as exc:
-        report["passed"] = False
-        report["error"] = dict(type=type(exc).__name__, message=str(exc))
-        raise
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        args.out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({k: v for k, v in report.items() if k != "requests"}), flush=True)
-
-
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_device"]:
         run_device(sys.argv[2], Path(sys.argv[3]), sys.argv[4:])
     elif sys.argv[1:2] == ["_replay"]:
         private_replay(sys.argv[2], Path(sys.argv[3]))
     else:
-        main()
+        pd_qwen.run_cli(__doc__, "HiCache", run)

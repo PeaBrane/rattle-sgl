@@ -21,14 +21,12 @@ def hints(port, pressure, count):
 
 def check_retract(binary):
     with ExitStack() as stack:
-        listener = tp.listener(stack)
+        listener = http.listener(stack)
         proc = stack.enter_context(child(
             binary, "--serve-spec", "0", str(listener.getsockname()[1]),
             "--route-epoch", "99", "--kv-events",
         ))
-        link = stack.enter_context(listener.accept()[0])
-        link.settimeout(http.TIMEOUT)
-        d = Device(link, stack.enter_context(link.makefile("rb")))
+        d = Device(*http.accept_lane(stack, listener, http.TIMEOUT))
         port = http.listen_port(proc.stdout)
         base = list(range(800, 816))
         prompt = base + ([88, 89, 90, 91, 92] * 3)[:14]

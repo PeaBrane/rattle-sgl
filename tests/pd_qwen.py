@@ -11,7 +11,6 @@ from pathlib import Path
 import select
 import signal
 import socket
-import subprocess
 import sys
 from threading import Event
 from time import monotonic_ns
@@ -54,22 +53,17 @@ def device_child(model, trace):
     with gate, device_gate:
         gate.settimeout(GATE_TIMEOUT)
         fd = device_gate.fileno()
-        worker = subprocess.Popen(
-            [sys.executable, "-B", "-m", "tests.pd_qwen", "_device", str(fd), model, trace],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0, pass_fds=(fd,),
-        )
-        try:
+        with child(sys.executable, "-B", "-m", "tests.pd_qwen", "_device",
+                   str(fd), model, trace, pass_fds=(fd,)) as worker:
             device_gate.close()
-            yield worker, gate
-            code = worker.wait(timeout=10)
-            assert code == 0, ("PD device worker failed", code)
-        finally:
-            try:
-                if worker.poll() is None:
-                    worker.kill()
-                    worker.wait(timeout=10)
-            finally:
-                worker.stdout.close()
+            yield device_ports(worker, 4), gate
+
+
+def device_ports(worker, count):
+    assert select.select([worker.stdout], [], [], reactor.TIMEOUT)[0], "missing device ports"
+    tag, *ports = worker.stdout.readline(128).decode("ascii").split()
+    assert tag == "DEVICE" and len(ports) == len(set(ports)) == count, ports
+    return ports
 
 
 def cancel_held_decode(port, response, gate, record):
@@ -126,7 +120,7 @@ def stream(port, rid, case, prompt, limit, *, started=None, cancel_gate=None):
     return record
 
 
-def exercise(port, model, report, cancel_gate):
+def prompt_encoder(model):
     if model != "mock":
         from transformers import AutoTokenizer
 
@@ -139,6 +133,11 @@ def exercise(port, model, report, cancel_gate):
         assert len(ids) >= size
         return ids[:size]
 
+    return prompt
+
+
+def exercise(port, model, report, cancel_gate):
+    prompt = prompt_encoder(model)
     cases = report["requests"]
     base = prompt(" red blue green", 157)
     cold = stream(port, 1, "cold", base, 12)
@@ -334,10 +333,7 @@ def replay(model, batches, cases):
 
 def run(binary, model, trace, report):
     reactor.TIMEOUT = 1200
-    with device_child(model, trace) as (worker, cancel_gate):
-        assert select.select([worker.stdout], [], [], reactor.TIMEOUT)[0], "missing device ports"
-        tag, *ports = worker.stdout.readline(128).decode().split()
-        assert tag == "DEVICE" and len(ports) == len(set(ports)) == 4, ports
+    with device_child(model, trace) as (ports, cancel_gate):
         with child(binary, "--serve-pd", "0", *ports, "--kv-events") as host:
             port = reactor.listen_port(host.stdout)
             reactor.TIMEOUT = 150
@@ -366,8 +362,8 @@ def run(binary, model, trace, report):
     report["passed"] = True
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_cli(description, label, run_test):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--model", required=True, help="mock or local Qwen3-0.6B directory")
     parser.add_argument("--out", required=True, type=Path)
@@ -381,12 +377,12 @@ def main():
                   deadline_seconds=args.deadline, passed=False, requests=[])
 
     def expire(_signum, _frame):
-        raise TimeoutError(f"PD test exceeded its {args.deadline:g}s wall deadline")
+        raise TimeoutError(f"{label} test exceeded its {args.deadline:g}s wall deadline")
 
     previous = signal.signal(signal.SIGALRM, expire)
     try:
         signal.setitimer(signal.ITIMER_REAL, args.deadline)
-        run(args.binary.resolve(), args.model, trace, report)
+        run_test(args.binary.resolve(), args.model, trace, report)
     except BaseException as exc:
         report["passed"] = False
         report["error"] = dict(type=type(exc).__name__, message=str(exc))
@@ -403,4 +399,4 @@ if __name__ == "__main__":
         _, _, fd, model, trace = sys.argv
         run_device(model, Path(trace), int(fd))
     else:
-        main()
+        run_cli(__doc__, "PD", run)

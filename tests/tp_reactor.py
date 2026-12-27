@@ -6,13 +6,12 @@ import json
 from pathlib import Path
 import socket
 import struct
-import subprocess
 
 from serving.compute_worker import CONFIG, _read_batch, _read_exact
 from serving.driver import Mock
 from tests.reactor import (
-    HOST, IDLE, TIMEOUT, expected_tokens, finish, generate, listen_port, read_event,
-    request_json, wait_metrics,
+    IDLE, TIMEOUT, accept_lane, cancel, expected_tokens, finish, generate, listen_port,
+    listener, read_event, reject_receipt, request_json, start_process, wait_metrics,
 )
 
 HEADER = struct.Struct("<QII")
@@ -26,10 +25,8 @@ class Lane:
     def __init__(self, stack, listener, rank, incarnation, timeout=TIMEOUT):
         self.rank = rank
         self.seq = 0
-        self.link = stack.enter_context(listener.accept()[0])
-        self.link.settimeout(timeout)
+        self.link, self.reader = accept_lane(stack, listener, timeout)
         self.link.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.reader = stack.enter_context(self.link.makefile("rb"))
         config = CONFIG.unpack(_read_exact(self.reader, CONFIG.size))
         assert config == (0x54503200 + rank, PAGES, WIDTH, LIMIT), config
         self.link.sendall(b"RDY3" + incarnation)
@@ -56,29 +53,10 @@ class Lane:
         return packet
 
 
-def listener(stack, timeout=TIMEOUT):
-    sock = stack.enter_context(socket.socket())
-    sock.bind((HOST, 0))
-    sock.listen(1)
-    sock.settimeout(timeout)
-    return sock
-
-
 def start(stack, binary, ports):
-    proc = subprocess.Popen(
-        [binary, "--serve-tp2", "0", *map(str, ports), "--kv-events"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    return start_process(
+        stack, binary, "--serve-tp2", "0", *map(str, ports), "--kv-events", capture_stderr=True,
     )
-    stack.callback(proc.stdout.close)
-    stack.callback(proc.stderr.close)
-
-    def cleanup():
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=TIMEOUT)
-
-    stack.callback(cleanup)
-    return proc
 
 
 @contextmanager
@@ -106,10 +84,7 @@ def command(lanes, op, arg):
 
 
 def reject(port, lane, packet):
-    before = request_json(port, "GET", "/metrics")
-    lane.link.sendall(packet)
-    after = wait_metrics(port, stale=before["stale"] + 1)
-    assert after == {**before, "stale": before["stale"] + 1}, (before, after)
+    reject_receipt(port, lane.link, packet)
 
 
 def finish_plan(lanes, rows, *, diverge=False):
@@ -140,8 +115,7 @@ def check_abort(port, lanes):
                 command(lanes, PERMIT, 0)
                 a.model.forward([row])
                 a.event(DONE, 0)
-            assert request_json(port, "DELETE", f"/generate/{rid}") == {"cancelled": True}
-            finish(stream, rid, "cancelled")
+            cancel(port, rid, stream)
             wait_metrics(port, active=1, pinned=8, committed=9, inflight=1, terminals=rid)
             if rid == 1:
                 # Wait for the last READY, then abort without a first launch.

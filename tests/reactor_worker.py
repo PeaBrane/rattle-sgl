@@ -1,26 +1,21 @@
 """Real device adapter over the same nonblocking loopback wire as the fault suite."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 from . import reactor
 
 
 @contextmanager
-def child(*cmd):
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
-    try:
+def child(*cmd, pass_fds=()):
+    with ExitStack() as stack:
+        proc = reactor.start_process(stack, *cmd, pass_fds=pass_fds)
         yield proc
-        assert proc.wait(timeout=10) == 0, cmd[0]
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
-        proc.stdout.close()
+        code = proc.wait(timeout=10)
+        assert code == 0, (cmd[0], code)
 
 
 def sample(port, rid, prompt, count):

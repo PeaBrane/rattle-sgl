@@ -15,11 +15,11 @@ from serving import pd_device, tier_device
 from serving.compute_worker import CONFIG, COUNT, REPLY, _read_batch, _read_exact
 from tests.native_device import MODES, device_ports
 from tests.reactor import (
-    HOST, IDLE, TIMEOUT, expected_tokens, finish, generate, listen_port, read_event,
-    request_json, wait_metrics,
+    HOST, IDLE, TIMEOUT, accept_lane, cancel, expected_tokens, finish, generate, listen_port,
+    listener, read_event, request_json, wait_metrics,
 )
 from tests.reactor_worker import child
-from tests.tier_reactor import cache, cancel, last
+from tests.tier_reactor import cache, last
 
 
 class Lane:
@@ -27,9 +27,7 @@ class Lane:
 
     def __init__(self, stack, listener, target, config, name):
         self.name = name
-        self.host = stack.enter_context(listener.accept()[0])
-        self.host.settimeout(TIMEOUT)
-        self.plans = stack.enter_context(self.host.makefile("rb"))
+        self.host, self.plans = accept_lane(stack, listener)
         self.device = stack.enter_context(socket.create_connection((HOST, target), TIMEOUT))
         self.replies = stack.enter_context(self.device.makefile("rb"))
         self.device.sendall(_read_exact(self.plans, config.size))
@@ -233,15 +231,11 @@ def run(binary, worker, mode):
     command = [worker, "--mode", mode] if worker else [sys.executable, "-B", "-m", module.__name__]
     with child(*command, "--model", "mock") as device, ExitStack() as stack:
         targets = device_ports(device, count)
-        listeners = [stack.enter_context(socket.socket()) for _ in targets]
-        for listener in listeners:
-            listener.bind((HOST, 0))
-            listener.listen(1)
-            listener.settimeout(TIMEOUT)
-        ports = [str(listener.getsockname()[1]) for listener in listeners]
+        listeners = [listener(stack) for _ in targets]
+        ports = [str(sock.getsockname()[1]) for sock in listeners]
         host = stack.enter_context(child(binary, flag, "0", *ports, "--kv-events"))
         config = CONFIG if mode == "pd" else tier_device.CONFIG
-        lanes = [Lane(stack, listener, target, config, name) for listener, target, name
+        lanes = [Lane(stack, sock, target, config, name) for sock, target, name
                  in zip(listeners, targets, module.LANES, strict=True)]
         port = listen_port(host.stdout)
         report = (split if mode == "pd" else tier)(port, *lanes)

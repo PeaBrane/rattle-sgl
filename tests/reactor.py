@@ -58,6 +58,38 @@ class Worker:
         return reply
 
 
+def listener(stack, timeout=TIMEOUT):
+    sock = stack.enter_context(socket.socket())
+    sock.bind((HOST, 0))
+    sock.listen(1)
+    sock.settimeout(timeout)
+    return sock
+
+
+def accept_lane(stack, listener, timeout=TIMEOUT):
+    link = stack.enter_context(listener.accept()[0])
+    link.settimeout(timeout)
+    return link, stack.enter_context(link.makefile("rb"))
+
+
+def start_process(stack, *command, capture_stderr=False, pass_fds=(), timeout=TIMEOUT):
+    proc = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if capture_stderr else None, bufsize=0, pass_fds=pass_fds,
+    )
+    stack.callback(proc.stdout.close)
+    if proc.stderr is not None:
+        stack.callback(proc.stderr.close)
+
+    def stop():
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=timeout)
+
+    stack.callback(stop)
+    return proc
+
+
 def listen_port(stdout, expected=b"LISTEN"):
     deadline = monotonic() + TIMEOUT
     line = b""
@@ -108,6 +140,25 @@ def finish(response, rid, reason):
     assert response.read(1) == b""
 
 
+def check_events(stream, rid, tokens, reason="length"):
+    for token in tokens:
+        assert read_event(stream) == {"id": rid, "token": token}
+    finish(stream, rid, reason)
+
+
+def cancel(port, rid, stream):
+    assert request_json(port, "DELETE", f"/generate/{rid}") == {"cancelled": True}
+    finish(stream, rid, "cancelled")
+
+
+def check_prefix_cache(port, prefix):
+    # These fixtures use 16-token pages and an unbranched published prefix.
+    edges = request_json(port, "GET", "/cache")
+    width = 16
+    assert edges == [[i, prefix[i * width:(i + 1) * width]]
+                     for i in range(len(prefix) // width)], edges
+
+
 def wait_metrics(port, **expected):
     deadline = monotonic() + TIMEOUT
     while True:
@@ -118,15 +169,25 @@ def wait_metrics(port, **expected):
         sleep(0.01)
 
 
+def wait_stale(port, before):
+    after = wait_metrics(port, stale=before["stale"] + 1)
+    assert after == {**before, "stale": before["stale"] + 1}, (before, after)
+    return after
+
+
+def reject_receipt(port, link, frame):
+    before = request_json(port, "GET", "/metrics")
+    link.sendall(frame)
+    wait_stale(port, before)
+
+
 def malformed_receipt(port, link, row, *, token, eos):
     before = request_json(port, "GET", "/metrics")
     frame = struct.pack("<QQII", row.rid, row.ticket, token, eos)
     link.sendall(frame[:-1])
     assert request_json(port, "GET", "/metrics") == before
     link.sendall(frame[-1:])
-    after = wait_metrics(port, stale=before["stale"] + 1)
-    assert after == {**before, "stale": before["stale"] + 1}, (before, after)
-    return after
+    return wait_stale(port, before)
 
 
 def expected_tokens(prompt, limit):
@@ -212,8 +273,7 @@ def check_cancellation(port, worker):
         assert rows.keys() == {5, 6}, rows
         before = wait_metrics(port, active=2, inflight=2, waiting=0, cancelled=1)
         assert before["pinned"] == len(rows[5].pages) + len(rows[6].pages), before
-        assert request_json(port, "DELETE", "/generate/5") == {"cancelled": True}
-        finish(stopped, 5, "cancelled")
+        cancel(port, 5, stopped)
         after = wait_metrics(port, cancelled=2)
         assert after == {**before, "cancelled": 2, "terminals": 5}, (before, after)
         request_json(port, "DELETE", "/generate/5", status=404)
@@ -292,8 +352,7 @@ def check_pressure(port, worker, baseline):
         with generate(port, 228, [228], 1, status=429):
             pass
         assert request_json(port, "GET", "/metrics") == full
-        assert request_json(port, "DELETE", "/generate/100") == {"cancelled": True}
-        finish(running, 100, "cancelled")
+        cancel(port, 100, running)
         # Ending the HTTP stream alone cannot free an outstanding scheduler slot.
         with generate(port, 228, [228], 1, status=429):
             pass
@@ -354,39 +413,27 @@ def check_visibility(port, worker):
 
 
 def run(binary, *, events=False):
-    with socket.socket() as listener:
-        listener.bind((HOST, 0))
-        listener.listen(1)
-        listener.settimeout(TIMEOUT)
-        worker_port = listener.getsockname()[1]
-        process = subprocess.Popen(
-            [binary, "--serve", "0", str(worker_port), *(["--kv-events"] if events else ["--route-epoch", "1"])],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
+    with ExitStack() as stack:
+        sock = listener(stack, TIMEOUT)
+        flags = ["--kv-events"] if events else ["--route-epoch", "1"]
+        process = start_process(
+            stack, binary, "--serve", "0", str(sock.getsockname()[1]), *flags, timeout=TIMEOUT,
         )
-        try:
-            link, _ = listener.accept()
-            with link, link.makefile("rb") as reader:
-                link.settimeout(TIMEOUT)
-                worker = Worker(link, reader)
-                port = listen_port(process.stdout)
-                wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
-                if events:
-                    check_visibility(port, worker)
-                    request_json(port, "POST", "/drain", status=202)
-                    assert process.wait(timeout=TIMEOUT) == 0
-                    print("KV snapshot cancellation, acknowledgment and fork passed")
-                    return
-                assert request_json(port, "GET", "/cache", status=404) == {}
-                check_prefix_and_batch(port, worker)
-                baseline = check_cancellation(port, worker)
-                baseline = check_shared_cancellation(port, worker, baseline)
-                final = check_pressure(port, worker, baseline)
-                check_drain(port, worker, process, final["terminals"])
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=TIMEOUT)
-            process.stdout.close()
+        worker = Worker(*accept_lane(stack, sock, TIMEOUT))
+        port = listen_port(process.stdout)
+        wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
+        if events:
+            check_visibility(port, worker)
+            request_json(port, "POST", "/drain", status=202)
+            assert process.wait(timeout=TIMEOUT) == 0
+            print("KV snapshot cancellation, acknowledgment and fork passed")
+            return
+        assert request_json(port, "GET", "/cache", status=404) == {}
+        check_prefix_and_batch(port, worker)
+        baseline = check_cancellation(port, worker)
+        baseline = check_shared_cancellation(port, worker, baseline)
+        final = check_pressure(port, worker, baseline)
+        check_drain(port, worker, process, final["terminals"])
     print("Rattle reactor integration passed", json.dumps(final, sort_keys=True))
 
 
