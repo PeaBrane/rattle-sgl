@@ -39,7 +39,8 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 [Qwen3 Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) ·
 [Deployment and validation](demo/README.md) ·
 [Synthetic TP2 hybrid test](docs/hybrid-lab.md) ·
-[DeepSeek-V3 attention test](docs/mla.md)
+[DeepSeek-V3 attention test](docs/mla.md) ·
+[Attention, FP8 and distributed expert tests](docs/blocks.md)
 
 The public demo runs a checked Rattle scheduler with native Transformers
 on free ZeroGPU. The default Nemotron replays full history each turn.
@@ -65,7 +66,7 @@ separate reference configurations.
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
 | [Concurrent prefill and decode](docs/disagg.md) | Rattle dispatches four independent lanes, orders copies, fences cancellation and gates shared page publication. |
 | [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
-| [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, separate from chat serving |
+| [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, plus [expert dispatch and combine](docs/blocks.md#expert-parallel-dispatch-and-combine) with cancellation |
 
 Start with [the checked Linux build](docs/build.md), then run the
 [CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
@@ -95,7 +96,8 @@ eventually acknowledging each issued batch.
 ## Reproduce a run on Modal
 
 Use a configured Modal CLI with the checked Linux executable. Use a new output
-directory for each trial. GPU runs download the model inside the remote job.
+directory for each trial. Checkpoint runs download weights inside the remote job.
+The [synthetic layer tests](docs/blocks.md) generate their weights on the worker.
 
 ```sh
 modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu

@@ -16,6 +16,12 @@ gpu_image = modal.Image.from_registry(
     "lmsysorg/sglang:v0.5.6.post2"
 ).entrypoint([]).env({"HF_HUB_DISABLE_XET": "1", "MAX_JOBS": "4", "OMP_NUM_THREADS": "1"})
 MODEL = "c1899de289a04d12100db370d81485cdf75e47ca"
+BLOCKS = {
+    "mla": ("mla", "mla"),
+    "mla-projected": ("mla", "mla_projected"),
+    "gqa": ("gqa", "gqa"),
+    "fp8": ("fp8", "fp8"),
+}
 PROTOCOLS = {
     "pd": ("disagg", "disagg"),
     "hicache": ("hicache", "hicache"),
@@ -74,7 +80,7 @@ def gpu(files, mode):
             with (results / "host.txt").open("w") as log:
                 subprocess.run(["bash", "host_preflight.sh"], cwd=d, stdout=log, check=True)
         model = "-"
-        if mode != "mla" and not mode.startswith("radix"):
+        if mode not in BLOCKS and not mode.startswith("radix"):
             model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
@@ -86,8 +92,9 @@ def gpu(files, mode):
                 cmd = ["bench.resource_run", model]
         if mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
-        if mode == "mla":
-            cmd = ["tests.mla", "--binary", "./sgl", "--out", "results/mla.json"]
+        if mode in BLOCKS:
+            _, test = BLOCKS[mode]
+            cmd = ["tests." + test, "--binary", "./sgl", "--out", f"results/{test}.json"]
         if mode == "tier":
             for binary in ("route", "hicache"):
                 (root / binary).chmod(0o700)
@@ -133,9 +140,10 @@ def hybrid(files, mode):
             else:
                 (root / "pd").chmod(0o700)
                 command = [sys.executable, "-m", "tests.disagg", model, "./sgl", "./pd"]
-        elif mode == "ranks":
+        elif mode in {"ranks", "moe", "ep"}:
             (root / "ranks").chmod(0o700)
-            command[-2:] = ["tests.ranks", "./sgl", "./ranks"]
+            test = {"moe": "tests.moe_lab", "ep": "tests.ep_lab"}.get(mode, "tests.ranks")
+            command[-2:] = [test, "./sgl", "./ranks"]
         try:
             code = subprocess.run(command, cwd=d, timeout=budget + 40 if mode == "split" else 555).returncode
         except subprocess.TimeoutExpired:
@@ -161,6 +169,24 @@ def checked(binary):
     return data
 
 
+def check_moe(folder):
+    reports = [json.loads((folder / f"moe-{r}.json").read_text()) for r in range(2)]
+    for rank, report in enumerate(reports):
+        if not report["passed"] or report["rank"] != rank or not report["cases"]:
+            raise ValueError(f"invalid rank {rank} receipt")
+        expected = [(case, decision) for case in report["cases"]
+                    for decision in ["abort"] + ["commit"] * 5]
+        if [(p["case"], p["decision"]) for p in report["plans"]] != expected:
+            raise ValueError(f"incomplete rank {rank} run")
+    a, b = reports
+    if a["cases"] != b["cases"] or a["seed"] != b["seed"]:
+        raise ValueError("different MoE inputs")
+    for left, right in zip(a["plans"], b["plans"], strict=True):
+        for key in ("case", "shape", "start", "plan", "decision", "events", "payload", "rows"):
+            if left[key] != right[key]:
+                raise ValueError(f"ranks disagree on {key} in {left['case']}")
+
+
 @app.local_entrypoint()
 def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: str = "",
          controller: str = "", index: str = "", frontend: str = ""):
@@ -168,11 +194,15 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
              for f in (root/pkg).glob("*.py")}
     files["sgl"] = checked(Path(binary))
-    if mode == "mla":
-        files = {name: files[name] for name in (
-            "sgl", "serving/__init__.py", "serving/driver.py", "serving/mla.py",
-            "tests/__init__.py", "tests/mla.py",
-        )}
+    if mode in BLOCKS:
+        worker, test = BLOCKS[mode]
+        names = ["sgl", "serving/__init__.py", "serving/driver.py", f"serving/{worker}.py",
+                 "tests/__init__.py", f"tests/{test}.py"]
+        if mode == "mla-projected":
+            names.append("tests/mla.py")
+        files = {name: files[name] for name in names}
+        if mode == "gqa":
+            files["tests/gqa_configs.json"] = (root / "tests/gqa_configs.json").read_bytes()
     if mode in {"native", "native-eight", "native-tickets", "resources"}:
         if not frontend or not guards:
             raise ValueError("native requires a release frontend and host guards")
@@ -185,13 +215,17 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
             "serving/__init__.py", "serving/compute_worker.py", "serving/driver.py", "serving/qwen.py",
         )}
         files["sgl"] = checked(Path(binary))
-    if mode in PROTOCOLS or mode == "tier":
-        lane = "hicache" if mode == "tier" else mode
+    if mode in PROTOCOLS or mode in {"tier", "moe", "ep"}:
+        lane = {"tier": "hicache", "moe": "ranks", "ep": "ranks"}.get(mode, mode)
         runtime, test = PROTOCOLS[lane]
         names = ["serving/driver.py", "serving/__init__.py", "tests/__init__.py",
                  f"serving/{runtime}.py", f"tests/{test}.py"]
         if mode == "route":
             names.extend(["serving/http_server.py", "tests/http_smoke.py"])
+        elif mode in {"moe", "ep"}:
+            names.extend(["serving/moe.py", "tests/moe_lab.py"])
+            if mode == "ep":
+                names.extend(["serving/ep.py", "tests/ep_lab.py", "tests/ep_check.py"])
         elif mode == "ranks":
             names.extend(["tests/hybrid_lab.py", "tests/hybrid_kernels.py"])
         else:
@@ -230,13 +264,19 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     if mode in {"cpu", "route"}:
         code = cpu.remote(files, seeds)
     else:
-        runner = hybrid if mode in {"hybrid", "pd", "split", "ranks"} else gpu
+        runner = hybrid if mode in {"hybrid", "pd", "split", "ranks", "moe", "ep"} else gpu
         code, evidence = runner.remote(files, mode)
         for name, blob in evidence.items():
             (folder/name).parent.mkdir(parents=True, exist_ok=True)
             (folder/name).write_bytes(blob)
     if mode == "hybrid" and not code:
         code = subprocess.run([sys.executable, str(checker), str(folder)]).returncode
+    if mode == "moe" and not code:
+        try:
+            check_moe(folder)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"MoE receipt error: {exc}", file=sys.stderr)
+            code = 1
     receipt = dict(mode=mode, exit_code=code, seconds=time.monotonic()-start)
     if mode == "hybrid":
         receipt["seed"] = 20261226
