@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+//! A rank-zero controller owns a single ordered TP2 collective stream. Both
+//! ranks must agree on the exact script before READY. The tag names the first
+//! unique row ticket. It is not evidence that two descriptors compare equal.
+
+use crate::{device::Device, protocol, rank_gate, Scheduler};
+
+pub const LEADER: u8 = 20;
+pub const FOLLOWER: u8 = 21;
+// This wire version describes the Nemotron-H TP2 worker.
+pub const VOCAB: u32 = 131072;
+
+const READY: u32 = 1;
+const PERMIT: u32 = 2;
+const DONE: u32 = 3;
+const CANCEL: u32 = 4;
+const FINISH: u32 = 5;
+const RELEASE: u32 = 6;
+const COMMIT: u64 = 1;
+
+type Reply = (u64, u64, u32, bool);
+
+struct Row {
+    id: u64,
+    ticket: u64,
+    predictions: [Option<(u32, bool)>; 2],
+}
+
+pub struct Group {
+    plan: protocol::Plan,
+    cursor: protocol::Cursor,
+    seq: u64,
+    ready: [Option<u32>; 2],
+    rows: Vec<Row>,
+}
+
+impl Group {
+    pub fn new(incarnation: [u8; 16]) -> Self {
+        let epoch = u64::from_le_bytes(incarnation[..8].try_into().unwrap());
+        assert_ne!(epoch, 0);
+        Self {
+            plan: (epoch, 0, 0, 0), cursor: (0, 4, 4, false, 2),
+            seq: 0, ready: [None; 2], rows: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, op: u32, rank: usize, index: u64) -> bool {
+        let (plan, next) = protocol::step(
+            self.plan, self.cursor, self.plan, op as u64, rank as u64, index,
+        );
+        assert_eq!(plan, self.plan);
+        let changed = next != self.cursor;
+        self.cursor = next;
+        changed
+    }
+
+    fn accept(&mut self, rank: usize, packet: (u64, u64, u64, u32, u32)) -> bool {
+        let (seq, id, value, op, flags) = packet;
+        let sender = (flags >> 1) as u64;
+        let bit = flags & 1 != 0;
+        if id != 0 {
+            // Both predictions are withheld until the entire group releases.
+            if seq != self.seq || sender != rank as u64 || self.plan.1 != seq || self.cursor.4 != COMMIT {
+                return false;
+            }
+            let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.ticket == value) else {
+                return false;
+            };
+            if op >= VOCAB || row.predictions[rank].is_some() {
+                return false;
+            }
+            row.predictions[rank] = Some((op, bit));
+            return true;
+        }
+        if !rank_gate::receipt(self.seq, seq, rank as u64, sender, op, bit) {
+            return false;
+        }
+        if op == READY {
+            if self.ready[rank].is_some() || value == 0 || value > u32::MAX as u64 {
+                return false;
+            }
+            self.ready[rank] = Some(value as u32);
+            return true;
+        }
+        if self.plan.1 != self.seq {
+            return false;
+        }
+        if op == DONE {
+            return self.step(DONE, rank, value);
+        }
+        if op != RELEASE || self.cursor.4 != value || value == 0 {
+            return false;
+        }
+        if value == COMMIT && self.rows.iter().any(|r| r.predictions[rank].is_none()) {
+            return false;
+        }
+        self.step(RELEASE, rank, 0)
+    }
+
+    fn advance(&mut self, s: &Scheduler, devices: &mut [Device]) {
+        if self.plan.1 != self.seq {
+            let [Some(n), Some(peer)] = self.ready else { return; };
+            assert_eq!(n, peer, "rank script length disagreement");
+            let proposal = (self.plan.0, self.seq, self.rows[0].ticket, n as u64);
+            (self.plan, self.cursor) = protocol::step(self.plan, self.cursor, proposal, 0, 0, 0);
+            assert_eq!(self.plan, proposal);
+            assert!(self.step(READY, 0, 0) && self.step(READY, 1, 0));
+        }
+        if self.cursor.4 != 0 {
+            return;
+        }
+        // Stop one row without stranding its batchmates. Stop the whole
+        // plan only once every row is cancelled. Drain issued permits even
+        // if the peer hasn't read its grant yet.
+        if !self.cursor.3 && s.active.iter().all(|r| r.cancelled) {
+            assert!(self.step(CANCEL, 0, 0));
+        }
+        if self.cursor.1 != 1 || self.cursor.2 != 1 {
+            return;
+        }
+        let i = self.cursor.0;
+        if self.cursor.3 || i == self.plan.3 {
+            assert!(self.step(FINISH, 0, 0));
+            Device::rank_command(devices, self.seq, FINISH, self.cursor.4 as u32, s);
+            return;
+        }
+        assert!(self.step(PERMIT, 0, i) && self.step(PERMIT, 1, i));
+        Device::rank_command(devices, self.seq, PERMIT, i as u32, s);
+    }
+
+    fn take(&mut self, s: &Scheduler) -> Vec<Reply> {
+        if self.plan.1 != self.seq || self.cursor.1 != 4 || self.cursor.2 != 4 {
+            return Vec::new();
+        }
+        // Check every row before handing even the first one to the registry.
+        assert_eq!(s.active.len(), self.rows.len());
+        let mut replies = Vec::with_capacity(self.rows.len());
+        for (mut saved, live) in self.rows.drain(..).zip(&s.active) {
+            assert_eq!(saved.id, live.id);
+            assert_eq!(saved.predictions[0], saved.predictions[1], "rank output disagreement");
+            let ticket = rank_gate::retire(
+                &mut saved.ticket, live.ticket, live.cancelled, self.plan.3, self.cursor,
+            );
+            assert_ne!(ticket, 0, "unreleased TP ticket");
+            let (token, eos) = if self.cursor.4 == COMMIT {
+                saved.predictions[0].expect("missing leader prediction")
+            } else {
+                (0, false)
+            };
+            replies.push((live.id, ticket, token, eos));
+        }
+        replies
+    }
+
+    pub fn tick(&mut self, s: &mut Scheduler, devices: &mut [Device], stale: &mut usize)
+        -> (bool, Vec<Reply>)
+    {
+        if self.rows.is_empty() {
+            if s.active.is_empty() && s.waiting.is_empty() {
+                return (false, Vec::new());
+            }
+            self.seq = self.seq.checked_add(1).expect("rank sequence exhausted");
+            self.ready = [None; 2];
+            s.issue();
+            assert!(!s.active.is_empty());
+            for r in &s.active {
+                self.rows.push(Row { id: r.id, ticket: r.ticket, predictions: [None; 2] });
+            }
+            Device::rank_command(devices, self.seq, 0, 0, s);
+            return (true, Vec::new());
+        }
+        let mut busy = false;
+        for (rank, device) in devices.iter_mut().enumerate() {
+            if let Some(packet) = device.poll_rank() {
+                if !self.accept(rank, packet) {
+                    *stale += 1;
+                }
+                busy = true;
+            }
+        }
+        self.advance(s, devices);
+        (busy, self.take(s))
+    }
+}

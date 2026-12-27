@@ -4,4 +4,86 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Prefix
 pub mod SpecBatch
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use zero, suc
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_set_same, at_set_other, at_bound, drop_next, at_front, at_end
+from Rattle.sgl.crate.needs use ledger-grow-returns-clause-ownership-goal, pages-release_table-loop-i-preserved-goal
+from Rattle.sgl.specs use occupied, live, overlap, releasable
+from RattleGenerated.Prelude use
+    List, Some, [], drop, length, refl, inl, inr, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set, drop-length, length-append
+from std.Path use ap, sym, ◌∙◌
+
+pub occupancy_write : (xs : List ℕ) (p old new : ℕ) → get_elem? xs p ≡ Some old →
+    occupied (set xs p new) + live old ≡ occupied xs + live new
+occupancy_write [] zero old new present = grind
+occupancy_write [] (suc p) old new present = grind
+occupancy_write (n ∷ xs) zero old new present = grind
+occupancy_write (n ∷ xs) (suc p) old new present = omega (occupancy_write xs p old new present)
+
+pub drop_initial : (xs : List ℕ) → drop 0 xs ≡ xs
+drop_initial [] = refl
+drop_initial (p ∷ xs) = refl
+
+pub overlap_step : (refs table : List ℕ) (i p n : ℕ) →
+    get_elem? table i ≡ Some p → get_elem? refs p ≡ Some n →
+    overlap refs (drop i table) ≡ live n + overlap refs (drop (i + 1) table)
+overlap_step refs table i p n slot count =
+    let same : get_or refs p 0 ≡ n = grind (get_elem?-eq-get_or refs 0 (at_bound refs p count)) in
+    ap (overlap refs) (drop_next table i slot) ∙
+    ap (λ v. live v + overlap refs (drop (i + 1) table)) same
+
+-- A fresh page is absent from the old row. In the extended row it occurs
+-- at exactly the new last index, and no old member moves.
+location : (refs row : List ℕ) (p : ℕ) → get_elem? refs p ≡ Some 0 →
+    releasable refs row → (i q : ℕ) → i < length (row ++ [ p ]) →
+    get_elem? (row ++ [ p ]) i ≡ Some q →
+    ((i < length row) × (get_elem? row i ≡ Some q) × (q ≢ p)) ⊎ ((i ≡ length row) × (q ≡ p))
+location refs row p fresh ok i q bound found =
+    let ways : (i < length row) ⊎ (i ≡ length row) = omega (length-append row [ p ]) in
+    elim ways [
+        inl earlier ↦
+            let here = sym (at_front row [ p ] i earlier) ∙ found in
+            let prior = ok i q earlier here in
+            inl (earlier, here, λ same. prior.1 (ap (get_elem? refs) same ∙ fresh))
+      | inr last ↦ inr (last, grind (at_end row p))
+    ]
+
+extend : (refs row : List ℕ) (p : ℕ) → get_elem? refs p ≡ Some 0 →
+    releasable refs row → releasable (set refs p 1) (row ++ [ p ])
+extend refs row p fresh ok i q bound found =
+    let place = location refs row p fresh ok in
+    let size = length-set refs p 1 in
+    elim (place i q bound found) [
+        inl earlier ↦
+            let prior = ok i q earlier.0 earlier.1 in
+            (omega prior.0,
+             λ absent. prior.1 (sym (at_set_other refs p q 1 earlier.2) ∙ absent),
+             λ j lim at_j. elim (place j q lim at_j) [
+                 inl old ↦ prior.2 j old.0 old.1
+               | inr new ↦ absurd (earlier.2 new.1)
+             ])
+      | inr last ↦
+            let valid = at_bound refs p fresh in
+            (grind, grind (at_set_same refs p 1 valid),
+             λ j lim at_j. elim (place j q lim at_j) [
+                 inl old ↦ absurd (old.2 last.1)
+               | inr new ↦ last.0 ∙ sym new.0
+             ])
+    ]
+
+pub ledger-grow-returns-clause-ownership {𝓁} : ledger-grow-returns-clause-ownership-goal {𝓁}
+ledger-grow-returns-clause-ownership known accepted =
+    let a = known.args in
+    let write : a.refs.new ≡ set a.refs.old a.page 1 = grind (auto) in
+    let append : a.table.new ≡ a.table.old ++ [ a.page ] = grind (auto) in
+    let free : get_elem? a.refs.old a.page ≡ Some 0 = grind in
+    (write, append, λ ok. rw (write, append) (extend a.refs.old a.table.old a.page free ok))
+
+pub pages-release_table-loop-i-preserved {𝓁} : pages-release_table-loop-i-preserved-goal {𝓁}
+pages-release_table-loop-i-preserved known =
+    grind (auto, at_set_same, at_set_other, length-set, occupancy_write)
+
+pub ruleset default_tactic = (auto, at_set_same, at_set_other, length-set, occupancy_write,
+    drop_initial, drop-length, overlap_step, length-append)

@@ -15,12 +15,13 @@ files beside the executables for validation.
 RATTLE=/path/to/rattle-checkout
 run=$(mktemp -d)
 CONTROLLERS="$run/controllers"
-tools/build_protocols.sh "$RATTLE" "$CONTROLLERS" pd hicache spec route ranks
+tools/build_protocols.sh "$RATTLE" "$CONTROLLERS" pd hicache spec route ranks delta dsa
 (cd "$CONTROLLERS" && sha256sum -c protocols.sha256)
 ```
 
 The following scheduler build also produces the `sgl` executable used by
-all five [protocol checks](../notes/protocols.md).
+the original [protocol checks](../notes/protocols.md) and the newer
+[architecture fixtures](blocks.md).
 
 ```bash
 RATTLE=/path/to/rattle-checkout
@@ -105,6 +106,17 @@ syntax error, wrong goal or unexpected success fails the run.
 | Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
 | Accept a reply from a different HiCache lane | `tier_gate-ack` | `returns-clause-fence` |
 | Settle speculative output without quiescence | `spec_batch-settle` | `returns-clause-consume` |
+| Claim an extra pin on table release | `pages-release_table` and its caller `ledger-retire` | `returns-clause-effect` and `returns-clause-charge` respectively |
+| Count dormant prefix pages as shared | `ledger-count_shared` | `loop-i-preserved` |
+| Skip a prefix reference increment | `ledger-acquire` | `loop-i-preserved` |
+| Discard outstanding reservations at admission | `ledger-reserve` | `returns-clause-charge` |
+| Understate the new pin count | `ledger-grow` | `returns-clause-charge` |
+| Leave unused demand charged on retirement | `ledger-retire` | `returns-clause-charge` |
+| Accept a stale suffix cleanup ticket | `ledger-retract` | `returns-clause-exact` |
+| Return a suffix held by another reader | `ledger-last_readers` | `loop-i-preserved` |
+| Fail to restore reservation credit after rollback | `ledger-retract` | `returns-clause-charge` |
+| Accept another rank's control receipt | `rank_gate-receipt` | `returns-clause-identity` |
+| Skip the wider cleanup after a late Stop | `spec_gate-phase` | `returns-clause-settle` |
 
 The script restores the original inputs, verifies their hashes, rebuilds,
 repeats the smoke test and compares the resulting binary with the baseline

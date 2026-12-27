@@ -1,0 +1,48 @@
+#![dialect(Rattle)]
+
+//! Route only a reply for the live request, launch and current scrub grant.
+//! 0 ignores the reply, 1 verifies logits, 2 settles, 3 widens the scrub.
+//! The worker must truthfully attest to quiescence and the cleared interval.
+
+#[total]
+pub fn phase(
+    owner: u64, id: u64, current: u64, launch: u64, grant: u64, received: u64,
+    quiet: bool, cancelled: bool, base: usize, keep: usize, end: usize,
+    cleared: usize, until: usize,
+) -> u8
+    ensures identity {
+        result ≢ 0 → (owner ≡ id) × (0 < current) × (current ≡ launch) ×
+        (grant ≡ received) × (quiet ≡ true)
+    }
+    ensures verify {
+        (result ≡ 1) ↔ ((owner ≡ id) × (0 < current) × (current ≡ launch) ×
+        (grant ≡ 0) × (received ≡ 0) × (quiet ≡ true))
+    }
+    ensures receipt {
+        2 ≤ result → (launch < grant) × (cleared ≡ keep) × (until ≡ end)
+    }
+    ensures settle {
+        result ≡ 2 → cancelled ≡ true → cleared ≡ base
+    }
+    ensures retry {
+        result ≡ 3 → (cancelled ≡ true) × (base < keep)
+    }
+    ensures complete {
+        owner ≡ id → 0 < current → current ≡ launch → launch < grant → grant ≡ received →
+        quiet ≡ true → cleared ≡ keep → until ≡ end → base ≤ keep →
+        (cancelled ≡ false → result ≡ 2) ×
+        (cancelled ≡ true → base ≡ keep → result ≡ 2) ×
+        (cancelled ≡ true → base < keep → result ≡ 3)
+    }
+{
+    if owner != id || current == 0 || current != launch || grant != received || !quiet {
+        return 0;
+    }
+    if grant == 0 {
+        return 1;
+    }
+    if grant <= launch || cleared != keep || until != end || keep < base {
+        return 0;
+    }
+    if cancelled && base < keep { 3 } else { 2 }
+}

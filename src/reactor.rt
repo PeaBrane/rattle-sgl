@@ -1,9 +1,11 @@
 #![dialect(Rust)]
 
 use crate::device::Device;
+use crate::spec_native::Event;
 use crate::wire::Input;
 use crate::{Scheduler, cache, handoff, stream_gate, wire};
 use std::collections::HashSet;
+use std::fmt::Write as FmtWrite;
 use std::io::{stdout, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -89,6 +91,9 @@ impl Client {
 
 struct Registry {
     events: bool,
+    vocab: u32,
+    route_epoch: u64,
+    route_seq: u64,
     clients: Vec<Client>,
     // Clients must choose unique IDs for this process lifetime. Never evict
     // tombstones: a delayed DELETE must not cancel a different request.
@@ -98,6 +103,27 @@ struct Registry {
     cancelled: usize,
     stale: usize,
     max_batch: usize,
+    speculative: SpecCounts,
+}
+
+#[derive(Default)]
+struct SpecCounts {
+    rounds: usize,
+    proposed: usize,
+    accepted: usize,
+    rescrubs: usize,
+}
+
+impl SpecCounts {
+    fn metrics(&self) -> String {
+        if self.rounds == 0 {
+            return String::new();
+        }
+        format!(
+            ",\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{},\"spec_rescrubs\":{}",
+            self.rounds, self.proposed, self.accepted, self.rescrubs,
+        )
+    }
 }
 
 fn inflight(s: &Scheduler) -> usize {
@@ -105,6 +131,66 @@ fn inflight(s: &Scheduler) -> usize {
 }
 
 impl Registry {
+    fn device_event(&mut self, s: &mut Scheduler, lane: u8, event: Event) {
+        match event {
+            Event::Ordinary(row) => self.acknowledge(s, lane, row),
+            Event::Stale => self.stale += 1,
+            Event::Scrub(_, true) => self.speculative.rescrubs += 1,
+            Event::Scrub(n, false) => {
+                self.speculative.rounds += 1;
+                self.speculative.proposed += n;
+            }
+            Event::Settled(_, 3, _, _) => {}
+            Event::Settled(id, code, accepted, tokens) => {
+                self.speculative.accepted += accepted;
+                let client = self.clients.iter_mut().find(|c| c.id == Some(id) && !c.closing)
+                    .expect("missing speculative stream");
+                // All SSE events in a settled window share one bounded queue
+                // credit. Never expose just the beginning of an unqueued round.
+                if !tokens.is_empty() && client.frames.len() >= FRAMES {
+                    if code == 1 {
+                        assert!(s.cancel(id));
+                    }
+                    client.queue(wire::done(id, "slow_client"), true);
+                    self.cancelled += 1;
+                    self.terminals += 1;
+                    return;
+                }
+                let mut frame = Vec::new();
+                for token in tokens {
+                    frame.extend(wire::event(id, token));
+                }
+                if code != 1 {
+                    let reason = if code == 4 { "stop" } else { "length" };
+                    frame.extend(wire::done(id, reason));
+                    self.terminals += 1;
+                }
+                client.queue(frame, code != 1);
+            }
+        }
+    }
+
+    // One event-loop turn captures both tiers and pressure. Every poll is a
+    // complete snapshot, so sequence gaps between independent readers are fine.
+    fn routing(&mut self, s: &Scheduler) -> Vec<u8> {
+        if self.route_epoch == 0 {
+            return wire::response(404, "{}");
+        }
+        if self.draining || self.route_seq == u64::MAX {
+            return wire::response(503, "{}");
+        }
+        self.route_seq += 1;
+        let gpu = s.pool.hints();
+        let cpu = s.tier.as_ref().map_or_else(HashSet::new, |tier| tier.hints(&gpu));
+        let mut body = format!("[1,{},{},{},{},{},{}", s.pool.width, self.route_epoch,
+                               self.route_seq, s.active.len() + s.waiting.len(), gpu.len(), cpu.len());
+        for key in gpu.iter().chain(cpu.iter()) {
+            write!(body, ",{key}").unwrap();
+        }
+        body.push(']');
+        wire::response(200, &body)
+    }
+
     fn stop(&mut self, s: &mut Scheduler, id: u64) -> bool {
         let slot = self.clients.iter().position(|c| c.id == Some(id) && !c.closing);
         let ticket = s.active.iter().find(|r| r.id == id).map_or(0, |r| r.ticket);
@@ -121,6 +207,10 @@ impl Registry {
     }
 
     fn acknowledge(&mut self, s: &mut Scheduler, lane: u8, row: (u64, u64, u32, bool)) {
+        if row.2 >= self.vocab {
+            self.stale += 1;
+            return;
+        }
         if lane == 0 {
             self.complete(s, row);
             return;
@@ -201,6 +291,7 @@ impl Registry {
         let reply = match input {
             Input::More => return,
             Input::Bad => wire::response(400, "{}"),
+            Input::Routing => self.routing(s),
             Input::Cache => {
                 if self.events {
                     wire::response(200, &s.pool.snapshot())
@@ -222,10 +313,10 @@ impl Registry {
             }
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
-                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}}}",
+                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}}}",
                 s.active.len(), s.waiting.len(), s.pool.pinned, s.committed(), s.pool.hits,
                 inflight(s), self.terminals, self.cancelled, self.stale, self.max_batch,
-                s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()),
+                s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()), self.speculative.metrics(),
             )),
             Input::Drain => {
                 self.draining = true;
@@ -246,7 +337,7 @@ impl Registry {
                 } else if s.waiting.len() + s.active.len() >= STREAMS
                     || self.clients.iter().filter(|c| c.id.is_some()).count() >= STREAMS {
                     wire::response(429, "{}")
-                } else if !s.submit(id, limit, tokens) {
+                } else if tokens.iter().any(|&token| token >= self.vocab) || !s.submit(id, limit, tokens) {
                     wire::response(400, "{}")
                 } else {
                     self.ids.insert(id);
@@ -292,16 +383,19 @@ impl Registry {
     }
 }
 
-pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events: bool) {
+pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events: bool,
+           epoch: u64, mut ranks: Option<crate::rank_native::Group>) {
     scheduler.limit = scheduler.limit.min(8);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     listener.set_nonblocking(true).unwrap();
     println!("LISTEN {}", listener.local_addr().unwrap().port());
     stdout().flush().unwrap();
     let mut registry = Registry {
-        events,
+        vocab: if ranks.is_some() { crate::rank_native::VOCAB } else { wire::VOCAB },
+        events, route_epoch: epoch, route_seq: 0,
         clients: Vec::new(), ids: HashSet::new(), draining: false,
         terminals: 0, cancelled: 0, stale: 0, max_batch: 0,
+        speculative: SpecCounts::default(),
     };
     loop {
         // Keep cancellation and metrics reachable during drain while device
@@ -321,6 +415,21 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
             });
         }
         let mut busy = registry.service(&mut scheduler);
+        if let Some(group) = &mut ranks {
+            let (work, receipts) = group.tick(&mut scheduler, &mut devices, &mut registry.stale);
+            registry.max_batch = registry.max_batch.max(scheduler.active.len());
+            for row in receipts {
+                registry.complete(&mut scheduler, row);
+            }
+            if registry.draining && registry.clients.is_empty()
+                && scheduler.active.is_empty() && scheduler.waiting.is_empty() {
+                break;
+            }
+            if !busy && !work {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            continue;
+        }
         for device in &mut devices {
             // Forward a packed set of ready replies together. Bound even stale
             // traffic so clients and the other lanes get a turn.
@@ -329,8 +438,8 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
                 if !device.busy(&scheduler) {
                     break;
                 }
-                let Some(row) = device.poll() else { break; };
-                registry.acknowledge(&mut scheduler, device.lane, row);
+                let Some(event) = device.poll(&mut scheduler) else { break; };
+                registry.device_event(&mut scheduler, device.lane, event);
                 busy = true;
             }
         }
@@ -349,7 +458,7 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
                 let count = scheduler.dispatch(device.lane);
                 if count != 0 {
                     registry.max_batch = registry.max_batch.max(count);
-                    device.submit(&scheduler, count);
+                    device.submit(&mut scheduler, count);
                     busy = true;
                 }
             }

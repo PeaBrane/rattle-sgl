@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{cache, page, pages, tier_gate, Request};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const COMPUTE: u8 = 5;
 pub const SPILL: u8 = 6;
@@ -22,6 +22,7 @@ pub struct HiCache {
     gpu: Vec<page::Page>,
     cpu: Vec<page::Page>,
     index: HashMap<Vec<u32>, usize>,
+    hints: Vec<u64>,
     ages: Vec<u64>,
     flights: HashMap<u64, Flight>,
     spills: usize,
@@ -29,16 +30,22 @@ pub struct HiCache {
 }
 
 impl HiCache {
-    pub fn new(gpu: usize, cpu: usize) -> Self {
+    pub fn new(gpu: usize, cpu: usize, routing: bool) -> Self {
         Self {
             gpu: vec![page::vacant(); gpu], cpu: vec![page::vacant(); cpu],
-            index: HashMap::new(), ages: vec![0; cpu], flights: HashMap::new(),
+            index: HashMap::new(), hints: if routing { vec![0; cpu] } else { Vec::new() },
+            ages: vec![0; cpu], flights: HashMap::new(),
             spills: 0, restores: 0,
         }
     }
 
     pub fn capacity(&self) -> usize {
         self.cpu.len()
+    }
+
+    // The exact index decides membership, never the lifetime of a cached fingerprint.
+    pub fn hints(&self, gpu: &HashSet<u64>) -> HashSet<u64> {
+        self.index.values().map(|&slot| self.hints[slot]).filter(|k| !gpu.contains(k)).collect()
     }
 
     pub fn metrics(&self) -> String {
@@ -88,7 +95,7 @@ impl HiCache {
 
     pub fn dispatch(
         &mut self, lane: u8, active: &mut [Request], pool: &mut cache::Pool,
-        committed: usize, serial: &mut u64,
+        serial: &mut u64,
     ) -> usize {
         let width = pool.width;
         let mut count = 0;
@@ -109,7 +116,7 @@ impl HiCache {
             }
             if lane != SPILL {
                 // Stop at one page so no new edge becomes visible ahead of its copy.
-                r.prepare(pool, committed, width - r.ready % width);
+                r.prepare(pool, width - r.ready % width);
             }
             r.lane = lane;
             if lane == COMPUTE {
@@ -175,6 +182,9 @@ impl HiCache {
                 r.prediction = (0, false);
             } else {
                 self.spills += 1;
+                if !self.hints.is_empty() {
+                    self.hints[f.cpu] = cache::extend_hint(cache::ROOT_HINT, prefix);
+                }
                 assert!(self.index.insert(prefix.to_vec(), f.cpu).is_none());
             }
         }

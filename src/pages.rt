@@ -10,6 +10,10 @@ pub const MAX_REFS: usize = usize::MAX;
 /// only increments its reference count. Reject inconsistent local accounting.
 #[total]
 pub fn pin(refs: &mut [usize], page: usize, pinned: usize) -> Option<usize>
+    ensures balance {
+        (k : ℕ) → result ≡ Some k →
+        specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k
+    }
     ensures accepted {
         (k : ℕ) → result ≡ Some k →
         (page < length refs.old) × (pinned ≤ k) × (k ≤ length refs.old) ×
@@ -44,6 +48,10 @@ pub fn pin(refs: &mut [usize], page: usize, pinned: usize) -> Option<usize>
 #[total]
 pub fn release(refs: &mut [usize], page: usize, pinned: usize,
                issued: u64, completed: u64) -> Option<usize>
+    ensures balance {
+        (k : ℕ) → result ≡ Some k →
+        specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k
+    }
     ensures fence {
         issued ≢ completed → (result ≡ None) × (refs.new ≡ refs.old)
     }
@@ -75,6 +83,69 @@ pub fn release(refs: &mut [usize], page: usize, pinned: usize,
     }
     refs[page] = count - 1;
     if count == 1 { Some(pinned - 1) } else { Some(pinned) }
+}
+
+/// Scratch may contain arbitrary ranks from earlier requests, even after a
+/// failed traversal. Trust a rank only when it points back into this prefix.
+#[total]
+pub fn index_table(refs: &[usize], table: &[usize], ranks: &mut [usize], blocked: usize) -> bool
+    requires workspace { length ranks.old ≡ length refs.now }
+    ensures exact { (result ≡ true) ↔ specs.eligible refs.now table.now blocked }
+{
+    let mut i = 0;
+    while i < table.len() {
+        let page = table[i];
+        if page >= refs.len() || refs[page] == blocked {
+            return false;
+        }
+        let previous = ranks[page];
+        if previous < i && table[previous] == page {
+            return false;
+        }
+        ranks[page] = i;
+        i += 1;
+    }
+    true
+}
+
+/// Validate the whole row before touching any counts. A checked release
+/// consumes exactly one reader per member, including shared prefix pages.
+#[total]
+pub fn release_table(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: usize, issued: u64, completed: u64,
+) -> Option<usize>
+    ensures exact {
+        (result ≢ None) ↔ ((issued ≡ completed) × (length table.now ≤ pinned) ×
+        (pinned ≤ length refs.old) × (length ranks.old ≡ length refs.old) ×
+        specs.releasable refs.old table.now)
+    }
+    ensures unchanged { result ≡ None → refs.new ≡ refs.old }
+    ensures effect {
+        (k : ℕ) → result ≡ Some k → (k ≤ pinned) ×
+        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    if issued != completed || table.len() > pinned || pinned > refs.len() || ranks.len() != refs.len() {
+        return None;
+    }
+    if !index_table(refs, table, ranks, 0) {
+        return None;
+    }
+    let mut i = 0;
+    let mut left = pinned;
+    while i < table.len() {
+        let page = table[i];
+        let count = refs[page];
+        prove! { 0 < count };
+        match release(refs, page, left, issued, completed) {
+            Some(k) => left = k,
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(left)
 }
 
 /// Among eligible pages, prefer the lowest index on a timestamp tie.

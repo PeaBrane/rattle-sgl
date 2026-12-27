@@ -9,6 +9,11 @@ the calling protocol. Their composition needs tests and review.
 | `admit::needed`, `reserve` | Minimal page count, exact capacity test with credit and no overbooking in the arithmetic | Count only distinct pinned pages already covered by the pool |
 | `admit::reserve_prefix`, `consume` | An idle pool admits a fitting request. An accepted prefix charges unpinned hits plus future suffix demand. Allocating a reserved page trades one unit of future demand for one pin. | Track the true pinned count, overlap and remaining suffixes. Establish that an available unpinned slot is free or reclaimable. |
 | `pages::pin`, `release` | Exact reference update and distinct-pin delta. Release rejects unequal tickets without changing references. | Supply a coherent initial count, the actual table and live ticket. Acknowledgement must cover every user. Zero on both sides means the request was idle. |
+| `pages::release_table` | Preflight rejects aliases, invalid pages and unequal tickets without changing any reference. Success decrements each member once, preserves every nonmember and accounts for the last reader. | Pass the complete owning table once. A copied table with a reused ticket could consume another reader. |
+| `ledger::reserve` | Measure overlap on the real reference slice. Pin exactly the distinct prefix members and charge demand less the already pinned overlap, within capacity. | Bind the table to the requested prefix, supply the true demand and install the admitted row. |
+| `ledger::grow` | Append exactly one previously unpinned page to the actual row, keeping commitments fixed. Preserve valid table membership and the remaining demand of peers. | Use the owning row and demand. Detach any old radix entry before allocation. |
+| `ledger::retire` | Release a validated table against the supplied ticket and subtract exactly its unused suffix from outstanding demand. Preserve distinct-pin accounting. | Establish physical quiescence, remove that row once and update the free list. |
+| `ledger::retract` | For a matching nonzero ticket, check the cleared interval against the page geometry and release exactly the single-reader suffix. Commitments stay fixed while the removed pins become future demand. | Authenticate the cleanup grant, private ownership and quiescence. Truncate the table and return those pages to the free list once. |
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
 | `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
@@ -26,18 +31,28 @@ A sampled final token never needs a slot. Early stopping or cancellation
 can shorten service. The loop models one request with the same chunk and
 advance functions used by the server. It does not model the whole queue.
 
-The following is a design argument for the integration. The pool counts
-distinct pinned pages plus each active request's still-unallocated demand.
+The pool records distinct pinned pages plus each active request's
+still-unallocated demand. The [checked transitions](../src/ledger.rt)
+preserve the following accounting relations from coherent inputs.
 An admission adds its full demand less overlap with **already pinned**
 prefix pages. A dormant hit saves computation but uses capacity. Growing
-an active table trades one reserved page for a pin. A table's locked
+an active table trades one reserved page for a pin. The proof counts
+occupied physical slots independently of the number of readers. It
+preserves the difference between that count and the recorded pin count.
+An initially correct count therefore stays correct across these calls.
+Rejection leaves both counters and all reference counts unchanged.
+The reverse lookup used for duplicate detection is scratch space.
+
+The following liveness argument still depends on the caller. A table's locked
 prefix includes its ancestors, so a pinned descendant cannot trap an
 unpinned ancestor. In a finite acyclic cache, if a reserved allocation
 needs eviction, an unpinned leaf is available. Two cold writers can run
 independently. Only the first acknowledged identical edge is published.
 
 FIFO prevents new arrivals overtaking a blocked head. Every active request
-gets a row each round. Once earlier work drains, any accepted request fits
+gets a row each round in aggregate mode. Asynchronous modes additionally
+need fair lane dispatch and responses for their outstanding work.
+Once earlier work drains, any accepted request fits
 alone. Identical prompts need no traffic exclusion. This reasoning assumes
 a consistent page forest and counters, no integer exhaustion, finite
 requests, a running event loop, and eventual completion of issued batches.
@@ -46,6 +61,25 @@ A hung GPU can therefore block progress. The service has no worker recovery
 protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
+
+The combined Linux host in `modesProof6` matched its Rattle verdict at
+SHA-256 `50c69db49ee446f603b40c3dbc61673ce3193218a3cd3cf35e5557c0ea84dfbe`.
+`modesCPU6` ran that executable on 432 bounded fork histories and seeds
+0–1023. It also checked 682 speculative pairs and 120 event orders,
+mixed-worker startup, idle and in-flight cancellation, and a live rollback
+with a shared prefix. The native speculative fault test rejected 18 bad
+frames. The two-rank test rejected 25. Both ended with zero pins and
+commitments. [Hardware](../docs/tp_native.md) and [GPU cleanup](../docs/spec-native.md)
+tests exercise specific model paths. These checks do not prove the entire
+request loop or physical completion.
+
+`modesNeg6` rejected all 24 [deliberate changes](../docs/build.md)
+at the expected proof goals. Adding one to the claimed table-release
+pin count failed both the release postcondition and the retirement
+accounting proof that uses it. Restoring the sources reproduced the
+same binary byte for byte.
+
+### Earlier builds
 
 The asynchronous HiCache and speculative settlement build in `comboPins2`
 has SHA-256

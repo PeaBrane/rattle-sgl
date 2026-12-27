@@ -101,10 +101,7 @@ pub fn prepare(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &
     }
     let original = r.table.len();
     while r.table.len() * s.pool.width < keep {
-        let next = crate::admit::consume(s.pool.refs.len(), committed, s.pool.pinned)
-            .expect("missing speculative reservation");
-        r.table.push(s.pool.allocate());
-        assert_eq!(next, s.pool.pinned);
+        s.pool.allocate(&mut r.table, r.demand);
     }
     assert!(r.table.len() <= r.demand);
     s.serial += 1;

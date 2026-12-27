@@ -1,7 +1,15 @@
 #![dialect(Rust)]
 
-use crate::{pages, prefix};
+use crate::{ledger, pages, prefix};
+use std::collections::HashSet;
 use std::fmt::Write;
+
+// Private route-v1 fingerprint. Work from the parent, never from a physical slot.
+pub fn extend_hint(parent: u64, tokens: &[u32]) -> u64 {
+    tokens.iter().fold(parent, |key, &t| (key ^ u64::from(t)).wrapping_mul(0x100000001b3))
+}
+
+pub const ROOT_HINT: u64 = 0xcbf29ce484222325;
 
 /// A page can outlive its writer as an immutable radix edge. The sentinel
 /// parent (capacity) has no storage, just a list of root edges.
@@ -9,9 +17,11 @@ pub struct Pool {
     pub width: usize,
     pub refs: Vec<usize>,
     pub pinned: usize,
+    pub committed: usize,
     pub cached: usize,
     pub hits: usize,
     pub free: Vec<usize>,
+    ranks: Vec<usize>,
     keys: Vec<Vec<u32>>,
     parent: Vec<usize>,
     next: Vec<Vec<usize>>,
@@ -23,31 +33,62 @@ pub struct Pool {
 impl Pool {
     pub fn new(n: usize, width: usize) -> Self {
         Self {
-            width, refs: vec![0; n], pinned: 0, cached: 0, hits: 0,
+            width, refs: vec![0; n], pinned: 0, committed: 0, cached: 0, hits: 0,
             free: (0..n).rev().collect(), keys: vec![Vec::new(); n],
             parent: vec![n; n], next: vec![Vec::new(); n + 1],
+            ranks: vec![0; n],
             children: vec![0; n], ages: vec![0; n], tick: 0,
         }
     }
 
-    pub fn acquire(&mut self, p: usize) {
-        self.pinned = pages::pin(&mut self.refs, p, self.pinned)
-            .expect("invalid pin accounting");
+    fn touch(&mut self, p: usize) {
         self.tick += 1;
         self.ages[p] = self.tick;
     }
 
-    pub fn release(&mut self, table: &[usize], issued: u64, completed: u64) {
+    pub fn reserve(&mut self, table: &[usize], demand: usize) -> bool {
+        if !ledger::reserve(
+            &mut self.refs, table, &mut self.ranks, &mut self.pinned, &mut self.committed, demand,
+        ) {
+            return false;
+        }
         for &p in table {
-            self.pinned = pages::release(&mut self.refs, p, self.pinned, issued, completed)
-                .expect("unconfirmed or invalid page release");
+            self.touch(p);
+        }
+        true
+    }
+
+    pub fn release(&mut self, table: &[usize], demand: usize, issued: u64, completed: u64) {
+        assert!(ledger::retire(
+            &mut self.refs, table, &mut self.ranks, &mut self.pinned, &mut self.committed,
+            demand, issued, completed,
+        ));
+        for &p in table {
             if self.refs[p] == 0 && self.keys[p].is_empty() {
                 self.free.push(p);
             }
         }
     }
 
-    pub fn allocate(&mut self) -> usize {
+    // The caller has authenticated the scrub grant. Transfer the certified
+    // suffix to the free list without an intermediate reservation change.
+    pub fn retract(
+        &mut self, table: &mut Vec<usize>, keep: usize, issued: u64, completed: u64,
+        quiet: bool, cleared: usize, until: usize,
+    ) -> bool {
+        let Some(tail) = table.get(keep..) else { return false; };
+        let private = tail.iter().all(|&p| p < self.keys.len() && self.keys[p].is_empty());
+        if !ledger::retract(
+            &mut self.refs, table, &mut self.ranks, &mut self.pinned, self.committed,
+            keep, issued, completed, private, quiet, self.width, cleared, until,
+        ) {
+            return false;
+        }
+        self.free.extend(table.drain(keep..));
+        true
+    }
+
+    pub fn allocate(&mut self, table: &mut Vec<usize>, demand: usize) {
         let p = match self.free.pop() {
             Some(p) => p,
             None => {
@@ -64,8 +105,10 @@ impl Pool {
                 p
             }
         };
-        self.acquire(p);
-        p
+        assert!(ledger::grow(
+            &mut self.refs, table, &mut self.pinned, self.committed, demand, p,
+        ));
+        self.touch(p);
     }
 
     /// A consistent, parent-first view of acknowledged edges only. IDs are
@@ -89,10 +132,23 @@ impl Pool {
         body
     }
 
+    // Traverse published edges only. A hash collision can change a score, never a lookup.
+    pub fn hints(&self) -> HashSet<u64> {
+        let mut pending = vec![(self.refs.len(), ROOT_HINT)];
+        let mut keys = HashSet::new();
+        while let Some((parent, prefix)) = pending.pop() {
+            for &page in &self.next[parent] {
+                let key = extend_hint(prefix, &self.keys[page]);
+                keys.insert(key);
+                pending.push((page, key));
+            }
+        }
+        keys
+    }
+
     /// A hit on a dormant page still needs a capacity reservation.
-    pub fn lookup(&self, prompt: &[u32]) -> (Vec<usize>, usize) {
+    pub fn lookup(&self, prompt: &[u32]) -> Vec<usize> {
         let mut table = Vec::new();
-        let mut shared = 0;
         let mut parent = self.refs.len();
         loop {
             let mut hit = None;
@@ -105,12 +161,9 @@ impl Pool {
             }
             let Some(p) = hit else { break; };
             table.push(p);
-            if self.refs[p] > 0 {
-                shared += 1;
-            }
             parent = p;
         }
-        (table, shared)
+        table
     }
 
     /// Publish only complete, acknowledged pages. If two cold writers race

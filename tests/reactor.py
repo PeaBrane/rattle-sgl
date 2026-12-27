@@ -161,8 +161,9 @@ def check_prefix_and_batch(port, worker):
             before = wait_metrics(port, active=2, inflight=2, max_batch=2, terminals=0, stale=0)
             # Duplicate a completed ticket and pair a live ticket with someone else's ID.
             worker.link.sendall(previous_reply + struct.pack("<QQII", 1, rows[2].ticket, 99, 0))
-            after = wait_metrics(port, stale=2)
-            assert after == {**before, "stale": 2}, (before, after)
+            worker.link.sendall(struct.pack("<QQII", 2, rows[2].ticket, 151936, 1))
+            after = wait_metrics(port, stale=3)
+            assert after == {**before, "stale": 3}, (before, after)
             complete_stream(worker, peer, rows[2], expected_tokens(peer_prompt, 1), len(peer_prompt))
             complete_stream(worker, cold, rows[1], expected, len(prompt))
 
@@ -212,7 +213,7 @@ def check_cancellation(port, worker):
         wait_metrics(port, active=1, inflight=1, pinned=len(rows[5].pages), terminals=6)
         worker.complete(rows[5])
 
-    final = wait_metrics(port, **IDLE, terminals=6, cancelled=2, stale=2, max_batch=2)
+    final = wait_metrics(port, **IDLE, terminals=6, cancelled=2, stale=3, max_batch=2)
     with generate(port, 5, [2], 1, status=409):
         pass
     return final

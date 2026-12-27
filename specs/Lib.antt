@@ -1,0 +1,61 @@
+pub mod Ranks
+pub from Rattle.sgl.specs.Ranks use
+    installable, same, flip, ack, close, epFits, ports, countsMatch, epEvidence
+
+from RattleGenerated.Prelude use List, Some, [], cond, eqb, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or
+
+-- Count physical slots, independent of the total number of readers.
+abbrev pub live : ℕ → ℕ
+live n = cond (eqb n 0) 0 1
+
+abbrev pub occupied : List ℕ → ℕ
+occupied [] = 0
+occupied (n ∷ xs) = live n + occupied xs
+
+abbrev pub eligible : List ℕ → List ℕ → ℕ → Type 0
+eligible refs table blocked =
+    (i p : ℕ) → i < length table → get_elem? table i ≡ Some p →
+        (p < length refs) × (get_elem? refs p ≢ Some blocked) ×
+        ((j : ℕ) → j < length table → get_elem? table j ≡ Some p → i ≡ j)
+
+abbrev pub releasable : List ℕ → List ℕ → Type 0
+releasable refs table = eligible refs table 0
+
+-- The reverse index is valid only on pages visited in this traversal.
+abbrev pub indexed : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+indexed refs table ranks stop blocked =
+    (i p : ℕ) → i < stop → get_elem? table i ≡ Some p →
+        (p < length refs) × (get_elem? refs p ≢ Some blocked) × (get_elem? ranks p ≡ Some i)
+
+abbrev pub overlap : List ℕ → List ℕ → ℕ
+overlap refs [] = 0
+overlap refs (p ∷ rest) = live (get_or refs p 0) + overlap refs rest
+
+abbrev pub granted : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+granted before after table stop =
+    ((i p n : ℕ) → i < stop → get_elem? table i ≡ Some p →
+        get_elem? before p ≡ Some n → get_elem? after p ≡ Some (n + 1)) ×
+    ((p : ℕ) → ((i : ℕ) → i < stop → get_elem? table i ≢ Some p) →
+        get_elem? after p ≡ get_elem? before p)
+
+abbrev pub released : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+released before after table stop =
+    ((i p n : ℕ) → i < stop → get_elem? table i ≡ Some p →
+        get_elem? before p ≡ Some n → get_elem? after p ≡ Some (n - 1)) ×
+    ((p : ℕ) → ((i : ℕ) → i < stop → get_elem? table i ≢ Some p) →
+        get_elem? after p ≡ get_elem? before p)
+
+abbrev pub exclusive : List ℕ → List ℕ → ℕ → ℕ → Type 0
+exclusive refs table keep stop =
+    (i p : ℕ) → keep ≤ i → i < stop → get_elem? table i ≡ Some p →
+        get_elem? refs p ≡ Some 1
+
+abbrev pub trimmed : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+trimmed before after table keep stop =
+    ((i p : ℕ) → keep ≤ i → i < stop → get_elem? table i ≡ Some p →
+        get_elem? after p ≡ Some 0) ×
+    ((i p : ℕ) → i < keep → get_elem? table i ≡ Some p →
+        get_elem? after p ≡ get_elem? before p) ×
+    ((p : ℕ) → ((i : ℕ) → keep ≤ i → i < stop → get_elem? table i ≢ Some p) →
+        get_elem? after p ≡ get_elem? before p)

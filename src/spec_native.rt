@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! Single packed device lane. The scheduler owns launch IDs, proposals,
+//! tentative pages, scrub grants and commits. Each row settles independently.
+
+use crate::{Request, Scheduler, spec_batch, spec_gate, wire};
+
+pub const MAGIC: u32 = 0x53504331;
+const WIDTH: usize = 4;
+pub const REPLY: usize = 24 + 4 * (WIDTH + 2);
+
+pub enum Event {
+    Stale,
+    Ordinary((u64, u64, u32, bool)),
+    Scrub(usize, bool),
+    Settled(u64, u8, usize, Vec<u32>),
+}
+
+fn eos(token: u32) -> bool {
+    token == 151643 || token == 151645
+}
+
+// Continue the longest recently repeated suffix. Keep the last output
+// slot for the first mismatch or bonus token. Never propose an EOS.
+fn propose(r: &Request) -> Vec<u32> {
+    if r.issued != r.tokens.len() || r.left <= 1 {
+        return Vec::new();
+    }
+    let n = r.tokens.len();
+    let width = WIDTH.min(r.left - 1);
+    for size in (1..=8.min(n - 1)).rev() {
+        let suffix = &r.tokens[n - size..];
+        for end in (size.max(n.saturating_sub(512))..n).rev() {
+            if &r.tokens[end - size..end] == suffix {
+                return r.tokens[end..n.min(end + width)].iter()
+                    .copied().take_while(|&t| !eos(t)).collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+struct Round {
+    id: u64,
+    launch: u64,
+    draft: Vec<u32>,
+    grant: u64,
+    end: usize,
+    keep: usize,
+    accepted: usize,
+    stop: bool,
+    predictions: Vec<u32>,
+}
+
+impl Round {
+    fn grant(&mut self, s: &mut Scheduler, i: usize, out: &mut Vec<u8>, retry: bool) -> Event {
+        let r = &s.active[i];
+        let accepted = if r.cancelled { 0 } else { self.accepted };
+        let keep = if r.cancelled { r.ready } else { r.issued + accepted };
+        let end = spec_batch::window(
+            r.ready, r.issued, r.tokens.len(), r.left, self.draft.len(),
+            accepted, keep, r.cancelled,
+        ).expect("invalid speculative cleanup span");
+        assert_eq!(end, self.end);
+        s.serial = s.serial.checked_add(1).unwrap();
+        self.grant = s.serial;
+        self.keep = keep;
+        self.accepted = accepted;
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for value in [self.id, self.launch, self.grant] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [keep, end] {
+            out.extend_from_slice(&(value as u32).to_le_bytes());
+        }
+        Event::Scrub(self.draft.len(), retry)
+    }
+}
+
+pub struct Lane {
+    rounds: Vec<Round>,
+}
+
+impl Lane {
+    pub fn new() -> Self {
+        Self { rounds: Vec::new() }
+    }
+
+    pub fn issue(&mut self, s: &mut Scheduler, out: &mut Vec<u8>) {
+        assert!(self.rounds.is_empty() && s.active.len() <= s.limit);
+        let committed = s.committed();
+        for r in &mut s.active {
+            let draft = propose(r);
+            let mut end = r.issued;
+            if !draft.is_empty() {
+                end = spec_batch::window(
+                    r.ready, r.issued, r.tokens.len(), r.left, draft.len(), 0, r.issued, false,
+                ).expect("invalid speculative launch");
+                // These destinations come from the row's existing reservation.
+                // They stay private until settle certifies cleanup and quiescence.
+                while r.table.len() * s.pool.width < end {
+                    s.pool.allocate(&mut r.table, r.demand);
+                }
+                assert!(r.table.len() <= r.demand);
+            }
+            out.extend_from_slice(&(draft.len() as u32).to_le_bytes());
+            self.rounds.push(Round {
+                id: r.id, launch: r.ticket, draft, grant: 0, end, keep: r.ready,
+                accepted: 0, stop: false, predictions: Vec::new(),
+            });
+        }
+        assert_eq!(committed, s.committed());
+    }
+
+    pub fn draft(&self, row: usize) -> &[u32] {
+        &self.rounds[row].draft
+    }
+
+    pub fn receive(&mut self, s: &mut Scheduler, b: &[u8], out: &mut Vec<u8>) -> Event {
+        let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let launch = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let grant = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        let words: Vec<u32> = b[24..].chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let Some(j) = self.rounds.iter().position(|p| p.launch == launch) else {
+            return Event::Stale;
+        };
+        let p = &mut self.rounds[j];
+        let Some(i) = s.active.iter().position(|r| r.id == p.id) else {
+            return Event::Stale;
+        };
+        let r = &mut s.active[i];
+        let quiet = if grant == 0 {
+            let n = p.draft.len() + 1;
+            words[0] as usize == n && words[1..=n].iter().all(|&t| t < wire::VOCAB)
+                && words[n + 1..].iter().all(|&t| t == 0)
+        } else {
+            words[0] == 1 && words[3..].iter().all(|&t| t == 0)
+        };
+        let cleared = words[1] as usize;
+        let until = words[2] as usize;
+        let phase = spec_gate::phase(
+            r.id, id, r.ticket, launch, p.grant, grant, quiet, r.cancelled,
+            r.ready, p.keep, p.end, cleared, until,
+        );
+        if phase == 0 {
+            return Event::Stale;
+        }
+        if phase == 1 {
+            if p.draft.is_empty() {
+                self.rounds.swap_remove(j);
+                return Event::Ordinary((id, launch, words[1], eos(words[1])));
+            }
+            let target = &words[1..=p.draft.len() + 1];
+            let accepted = p.draft.iter().zip(target).take_while(|(a, b)| a == b).count();
+            if !spec_batch::certify(&p.draft, target, accepted) {
+                return Event::Stale;
+            }
+            p.accepted = accepted;
+            p.stop = eos(target[accepted]);
+            p.predictions.extend_from_slice(&target[..=accepted]);
+            return p.grant(s, i, out, false);
+        }
+        if phase == 3 {
+            // Stop raced the first cleanup. Keep every pin and replace
+            // its grant with a fresh one for the entire staged suffix.
+            return p.grant(s, i, out, true);
+        }
+        assert_eq!(phase, 2);
+        let (code, send, left) = spec_batch::settle(
+            &mut p.grant, grant, r.ticket, launch, quiet, r.cancelled, p.stop,
+            r.left, p.accepted, r.ready, p.keep, p.end, cleared, until,
+        );
+        if code == 5 {
+            return Event::Stale;
+        }
+        if code == 1 {
+            let pages = p.keep.div_ceil(s.pool.width);
+            if pages < r.table.len() {
+                assert!(s.pool.retract(&mut r.table, pages, r.ticket, launch, quiet, cleared, until));
+            }
+        }
+        let mut round = self.rounds.swap_remove(j);
+        round.predictions.truncate(send);
+        if code != 3 {
+            r.tokens.extend_from_slice(&round.predictions);
+            s.pool.publish(&r.table, &r.tokens, r.ready, round.keep);
+            r.ready = round.keep;
+        }
+        if code == 1 {
+            assert_eq!(r.tokens.len(), r.ready + 1);
+            r.issued = r.ready;
+            r.left = left;
+            r.ticket = 0;
+        } else {
+            s.retire(i, launch);
+        }
+        Event::Settled(id, code, round.accepted, round.predictions)
+    }
+}

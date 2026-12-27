@@ -14,14 +14,16 @@ check_rejection() {
     (( bazel_exit == 1 )) || die "$label returned $bazel_exit, expected a failed proof"
 
     # A different error (including malformed source) is not evidence for this control.
-    awk -v fn="$function_name" -v goal="$goal" '
+    awk -v fn="$function_name" -v goal="$goal" -v caller="${7-}" -v extra="${8-}" '
         /error executing RattleTheorem command/ { theorem = 1 }
         /^error:/ {
             errors++
             expected = ($2 == "`" fn "`" && $3 == "has" && $4 == "goals")
+            propagated = (caller != "" && $2 == "`" caller "`" && $3 == "has" && $4 == "goals")
         }
         expected && $1 == "goal" && $2 == goal "," { found = 1 }
-        END { exit !(theorem && errors == 1 && found) }
+        propagated && $1 == "goal" && $2 == extra "," { also = 1 }
+        END { exit !(theorem && found && (caller == "" ? errors == 1 : errors == 2 && also)) }
     ' "$out/$label.log" || die "$label expected $function_name $goal, see $out/$label.log"
     cp -- "$scratch/$label.orig" "$file"
     printf 'Rejected %s at %s %s\n' "$label" "$function_name" "$goal"
@@ -31,6 +33,46 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+check_rejection stale_retract ledger \
+    '    if issued == 0 || issued != completed || !quiet || !private || cleared >= until {' \
+    '    if issued == 0 || !quiet || !private || cleared >= until {' \
+    ledger-retract returns-clause-exact
+check_rejection shared_retract ledger \
+    '        if refs[table[i]] != 1 {' \
+    '        if refs[table[i]] == 0 {' \
+    ledger-last_readers loop-i-preserved
+check_rejection lost_retract_debt ledger \
+    '    *pinned -= table.len() - keep;' \
+    '    *pinned -= 0;' \
+    ledger-retract returns-clause-charge
+check_rejection dormant_credit ledger \
+    '        if refs[table[i]] != 0 {' \
+    '        if refs[table[i]] == 0 {' \
+    ledger-count_shared loop-i-preserved
+check_rejection lost_prefix_pin ledger \
+    '        refs[page] = count + 1;' \
+    '        refs[page] = count;' \
+    ledger-acquire loop-i-preserved
+check_rejection lost_reservation ledger \
+    '            *committed = next;' \
+    '            *committed = *pinned;' \
+    ledger-reserve returns-clause-charge
+check_rejection lost_new_pin ledger \
+    '                *pinned = next;' \
+    '                *pinned = next - 1;' \
+    ledger-grow returns-clause-charge
+check_rejection stranded_suffix ledger \
+    '            *committed = left + (debt - suffix);' \
+    '            *committed = left + debt;' \
+    ledger-retire returns-clause-charge
+check_rejection wrong_rank rank_gate \
+    '    if expected == 0 || expected != received || lane != rank || rank > 1 {' \
+    '    if expected == 0 || expected != received || rank > 1 {' \
+    rank_gate-receipt returns-clause-identity
+check_rejection narrow_scrub spec_gate \
+    '    if cancelled && base < keep { 3 } else { 2 }' \
+    '    if cancelled && base < keep { 2 } else { 2 }' \
+    spec_gate-phase returns-clause-settle
 check_rejection overbook admit \
     '    if extra > capacity - committed {' \
     '    if extra > capacity {' \
@@ -84,6 +126,10 @@ check_rejection spec_busy spec_batch \
     '        !quiet || cleared != required || until != end || accepted >= left {' \
     '        cleared != required || until != end || accepted >= left {' \
     spec_batch-settle returns-clause-consume
+check_rejection wrong_table_pin pages \
+    '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×' \
+    '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k + 1) ×' \
+    pages-release_table returns-clause-effect ledger-retire returns-clause-charge
 check_positive restored
 cmp -- "$scratch/baseline.verdict" "$binary"
 publish_checked

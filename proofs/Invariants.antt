@@ -1,9 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.sgl.crate.given use pages-victim-given, drain-count-given
-from RattleGenerated.Prelude use Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌+◌, ◌/◌
+from Rattle.sgl.crate.given use pages-victim-given, drain-count-given, pages-index_table-given, pages-release_table-given,
+    ledger-count_shared-given, ledger-acquire-given, ledger-last_readers-given, ledger-drop_tail-given
+from RattleGenerated.Prelude use Some, length, drop, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌+◌, ◌/◌
 from native.List use get_elem?
+from Rattle.sgl.specs use indexed, occupied, released, releasable, overlap, eligible, granted, exclusive, trimmed
+from Rattle.sgl.types use pages-MAX_REFS
 
 abbrev pub pages-victim {𝓁} : pages-victim-given {𝓁, _}
 pages-victim = record {
@@ -29,4 +32,75 @@ drain-count = record {
     (now.partial < now.args.pending) ×
     (now.partial + (now.p - 1) / now.budget ≡ (now.args.pending - 1) / now.budget);
   loop-p-measure = λ now. now.p + now.l;
+}
+
+abbrev pub pages-index_table {𝓁} : pages-index_table-given {𝓁, _}
+pages-index_table = record {
+  loop-i = λ now.
+    (now.i ≤ length now.table.now) ×
+    (length now.ranks.old ≡ length now.refs.now) ×
+    indexed now.refs.now now.table.now now.ranks.old now.i now.blocked;
+  loop-i-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub ledger-count_shared {𝓁} : ledger-count_shared-given {𝓁, _}
+ledger-count_shared = record {
+  loop-i = λ now.
+    (now.i ≤ length now.table.now) × (now.shared ≤ now.i) ×
+    (now.shared + overlap now.refs.now (drop now.i now.table.now) ≡
+        overlap now.refs.now now.table.now);
+  loop-i-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub ledger-acquire {𝓁} : ledger-acquire-given {𝓁, _}
+ledger-acquire = record {
+  loop-i = λ now.
+    (now.i ≤ length now.table.now) ×
+    (length now.refs.old ≡ length now.args.refs.old) ×
+    eligible now.args.refs.old now.table.now pages-MAX_REFS ×
+    (occupied now.refs.old + overlap now.args.refs.old now.table.now ≡
+        occupied now.args.refs.old + now.i + overlap now.args.refs.old (drop now.i now.table.now)) ×
+    ((j p : ℕ) → now.i ≤ j → j < length now.table.now → get_elem? now.table.now j ≡ Some p →
+        get_elem? now.refs.old p ≡ get_elem? now.args.refs.old p) ×
+    ((j p : ℕ) → j < now.i → get_elem? now.table.now j ≡ Some p →
+        get_elem? now.refs.old p ≢ Some 0) ×
+    granted now.args.refs.old now.refs.old now.table.now now.i;
+  loop-i-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub pages-release_table {𝓁} : pages-release_table-given {𝓁, _}
+pages-release_table = record {
+  loop-i = λ now.
+    (now.i ≤ length now.table.now) ×
+    (length now.refs.old ≡ length now.args.refs.old) ×
+    (length now.table.now ≤ now.left + now.i) × (now.left ≤ now.pinned) ×
+    (now.pinned ≤ length now.refs.old) × (now.issued ≡ now.completed) ×
+    (occupied now.refs.old + now.pinned ≡ occupied now.args.refs.old + now.left) ×
+    releasable now.args.refs.old now.table.now ×
+    ((j p : ℕ) → now.i ≤ j → j < length now.table.now → get_elem? now.table.now j ≡ Some p →
+        get_elem? now.refs.old p ≡ get_elem? now.args.refs.old p) ×
+    released now.args.refs.old now.refs.old now.table.now now.i;
+  loop-i-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub ledger-last_readers {𝓁} : ledger-last_readers-given {𝓁, _}
+ledger-last_readers = record {
+  loop-i = λ now.
+    (now.keep ≤ now.i) × (now.i ≤ length now.table.now) ×
+    exclusive now.refs.now now.table.now now.keep now.i;
+  loop-i-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub ledger-drop_tail {𝓁} : ledger-drop_tail-given {𝓁, _}
+ledger-drop_tail = record {
+  loop-i = λ now.
+    (now.keep ≤ now.i) × (now.i ≤ length now.table.now) ×
+    (length now.refs.old ≡ length now.args.refs.old) ×
+    (occupied now.refs.old + (now.i - now.keep) ≡ occupied now.args.refs.old) ×
+    releasable now.args.refs.old now.table.now ×
+    exclusive now.args.refs.old now.table.now now.keep (length now.table.now) ×
+    ((j p : ℕ) → now.i ≤ j → j < length now.table.now → get_elem? now.table.now j ≡ Some p →
+        get_elem? now.refs.old p ≡ get_elem? now.args.refs.old p) ×
+    trimmed now.args.refs.old now.refs.old now.table.now now.keep now.i;
+  loop-i-measure = λ now. length now.table - now.i;
 }

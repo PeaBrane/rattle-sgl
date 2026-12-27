@@ -5,7 +5,7 @@
 //! token. On transport failure the entire instance fails closed. Restart
 //! with a fresh worker and pool, never a partially completed old allocation.
 
-use crate::{tier, Scheduler};
+use crate::{rank_native, spec_native, tier, Scheduler};
 use std::io::{Read, Write, ErrorKind};
 use std::net::TcpStream;
 use std::time::Instant;
@@ -15,17 +15,26 @@ pub struct Device {
     socket: TcpStream,
     batch: Vec<u8>,
     sent: usize,
-    reply: [u8; 24],
+    spec: Option<spec_native::Lane>,
+    reply: [u8; spec_native::REPLY],
     received: usize,
     issued: Instant,
 }
 
 impl Device {
-    pub fn connect(s: &Scheduler, port: u16, lane: u8, incarnation: &mut Option<[u8; 16]>) -> Self {
+    pub fn connect(
+        s: &Scheduler, port: u16, lane: u8, speculative: bool,
+        incarnation: &mut Option<[u8; 16]>,
+    ) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         socket.set_nodelay(true).unwrap();
-        let magic = if lane == 0 {
+        let magic = if speculative {
+            assert_eq!(lane, 0);
+            spec_native::MAGIC
+        } else if lane == 0 {
             0x53474c32u32
+        } else if lane == rank_native::LEADER || lane == rank_native::FOLLOWER {
+            0x54503200u32 + (lane - rank_native::LEADER) as u32
         } else if lane >= tier::COMPUTE {
             0x48433101u32 + (lane - tier::COMPUTE) as u32
         } else {
@@ -43,7 +52,9 @@ impl Device {
         socket.set_read_timeout(Some(std::time::Duration::from_secs(480))).unwrap();
         let mut ready = [0u8; 4];
         socket.read_exact(&mut ready).unwrap();
-        if lane == 0 {
+        if speculative {
+            assert_eq!(ready, *b"SPC1");
+        } else if lane == 0 {
             assert_eq!(ready, *b"RDY2");
         } else {
             // All lanes must address the same set of physical pools.
@@ -60,7 +71,8 @@ impl Device {
         socket.set_nonblocking(true).unwrap();
         Self {
             lane, socket, batch: Vec::with_capacity(8192), sent: 0,
-            reply: [0; 24], received: 0, issued: Instant::now(),
+            spec: speculative.then(spec_native::Lane::new),
+            reply: [0; spec_native::REPLY], received: 0, issued: Instant::now(),
         }
     }
 
@@ -68,17 +80,47 @@ impl Device {
         s.active.iter().any(|r| r.lane == self.lane && r.ticket != 0)
     }
 
-    pub fn submit(&mut self, s: &Scheduler, count: usize) {
+    pub fn submit(&mut self, s: &mut Scheduler, count: usize) {
+        self.begin();
+        self.batch.extend_from_slice(&(count as u32).to_le_bytes());
+        if let Some(spec) = &mut self.spec {
+            assert_eq!(count, s.active.len());
+            spec.issue(s, &mut self.batch);
+        }
+        self.rows(s, count, self.lane);
+    }
+
+    fn begin(&mut self) {
         assert_eq!(self.sent, self.batch.len());
-        assert!(!s.active.is_empty() && s.active.len() <= s.limit);
         self.batch.clear();
         self.sent = 0;
         self.issued = Instant::now();
+    }
+
+    // The aggregate scheduler allocates each ticket once. Both ranks get
+    // the same immutable descriptor, including the page table and row order.
+    pub fn rank_command(devices: &mut [Device], seq: u64, op: u32, arg: u32, s: &Scheduler) {
+        let [leader, follower] = devices else { panic!("expected two ranks") };
+        assert_eq!((leader.lane, follower.lane), (rank_native::LEADER, rank_native::FOLLOWER));
+        leader.begin();
+        leader.batch.extend_from_slice(&seq.to_le_bytes());
+        leader.batch.extend_from_slice(&op.to_le_bytes());
+        if op == 0 {
+            leader.batch.extend_from_slice(&(s.active.len() as u32).to_le_bytes());
+            leader.rows(s, s.active.len(), 0);
+        } else {
+            leader.batch.extend_from_slice(&arg.to_le_bytes());
+        }
+        follower.begin();
+        follower.batch.extend_from_slice(&leader.batch);
+    }
+
+    fn rows(&mut self, s: &Scheduler, count: usize, logical_lane: u8) {
+        assert!(!s.active.is_empty() && s.active.len() <= s.limit);
         let b = &mut self.batch;
-        b.extend_from_slice(&(count as u32).to_le_bytes());
         let mut rows = 0;
         for r in &s.active {
-            if r.lane != self.lane || r.ticket == 0 {
+            if r.lane != logical_lane || r.ticket == 0 {
                 continue;
             }
             rows += 1;
@@ -92,20 +134,46 @@ impl Device {
                 b.extend_from_slice(&(cpu as u32).to_le_bytes());
                 continue;
             }
-            for size in [start, r.table.len(), r.issued - start] {
+            let draft = self.spec.as_ref().map_or(&[][..], |spec| spec.draft(rows - 1));
+            for size in [start, r.table.len(), r.issued - start + draft.len()] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }
             for &page in &r.table {
                 b.extend_from_slice(&(page as u32).to_le_bytes());
             }
-            for token in &r.tokens[start..r.issued] {
+            for token in r.tokens[start..r.issued].iter().chain(draft) {
                 b.extend_from_slice(&token.to_le_bytes());
             }
         }
         assert_eq!(rows, count);
     }
 
-    pub fn poll(&mut self) -> Option<(u64, u64, u32, bool)> {
+    pub fn poll(&mut self, s: &mut Scheduler) -> Option<spec_native::Event> {
+        if self.spec.is_some() {
+            self.read_frame(spec_native::REPLY)?;
+            let spec = self.spec.as_mut().unwrap();
+            return Some(spec.receive(s, &self.reply, &mut self.batch));
+        }
+        let b = self.read_frame(24)?;
+        let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let ticket = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let token = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
+        assert!(eos <= 1);
+        Some(spec_native::Event::Ordinary((id, ticket, token, eos == 1)))
+    }
+
+    pub fn poll_rank(&mut self) -> Option<(u64, u64, u64, u32, u32)> {
+        let b = self.read_frame(32)?;
+        let seq = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let id = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let value = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        let op = u32::from_le_bytes(b[24..28].try_into().unwrap());
+        let flags = u32::from_le_bytes(b[28..].try_into().unwrap());
+        Some((seq, id, value, op, flags))
+    }
+
+    fn read_frame(&mut self, size: usize) -> Option<&[u8]> {
         // Timeouts cannot release pages. No reconnect or allocation survives failure.
         assert!(self.issued.elapsed().as_secs() < 120, "device stalled");
         if self.sent < self.batch.len() {
@@ -119,22 +187,16 @@ impl Device {
                 return None;
             }
         }
-        match self.socket.read(&mut self.reply[self.received..]) {
+        match self.socket.read(&mut self.reply[self.received..size]) {
             Ok(0) => panic!("device link closed"),
             Ok(n) => self.received += n,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => return None,
             Err(_) => panic!("device read failed"),
         }
-        if self.received != self.reply.len() {
+        if self.received != size {
             return None;
         }
         self.received = 0;
-        let b = &self.reply;
-        let id = u64::from_le_bytes(b[..8].try_into().unwrap());
-        let ticket = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let token = u32::from_le_bytes(b[16..20].try_into().unwrap());
-        let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
-        assert!(eos <= 1);
-        Some((id, ticket, token, eos == 1))
+        Some(&self.reply[..size])
     }
 }

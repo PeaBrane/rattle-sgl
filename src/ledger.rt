@@ -1,0 +1,286 @@
+#![dialect(Rattle)]
+
+//! Committed pages equal distinct live slots plus all unallocated suffixes.
+//! Each operation accounts for one row and preserves the debt of its peers.
+
+use crate::{admit, pages};
+
+ghost { from native.List use get_elem?, set };
+
+#[total]
+fn count_shared(refs: &[usize], table: &[usize]) -> usize
+    requires valid { specs.eligible refs.now table.now types.pages-MAX_REFS }
+    ensures count { (result ≡ specs.overlap refs.now table.now) × (result ≤ length table.now) }
+{
+    let mut shared = 0;
+    let mut i = 0;
+    while i < table.len() {
+        if refs[table[i]] != 0 {
+            shared += 1;
+        }
+        i += 1;
+    }
+    shared
+}
+
+#[total]
+fn acquire(refs: &mut [usize], table: &[usize])
+    requires valid { specs.eligible refs.old table.now types.pages-MAX_REFS }
+    ensures ownership {
+        specs.granted refs.old refs.new table.now (length table.now) ×
+        specs.releasable refs.new table.now
+    }
+    ensures balance {
+        specs.occupied refs.new + specs.overlap refs.old table.now ≡
+        specs.occupied refs.old + length table.now
+    }
+{
+    let mut i = 0;
+    while i < table.len() {
+        let page = table[i];
+        let count = refs[page];
+        refs[page] = count + 1;
+        i += 1;
+    }
+}
+
+/// Only already live hits earn credit. Validate the entire prefix before
+/// pinning it. A rejected admission can change scratch but no ledger state.
+#[total]
+pub fn reserve(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((length ranks.old ≡ length refs.old) ×
+        specs.eligible refs.old table.now types.pages-MAX_REFS ×
+        (length table.now ≤ demand) × (specs.overlap refs.old table.now ≤ pinned.old) ×
+        (pinned.old ≤ committed.old) ×
+        (committed.old + (demand - specs.overlap refs.old table.now) ≤ length refs.old))
+    }
+    ensures unchanged {
+        result ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures charge {
+        result ≡ true → (pinned.new ≤ committed.new) × (committed.new ≤ length refs.old) ×
+        (committed.new + specs.overlap refs.old table.now ≡ committed.old + demand) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old + (demand - length table.now)) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new)
+    }
+    ensures ownership {
+        result ≡ true → specs.granted refs.old refs.new table.now (length table.now) ×
+        specs.releasable refs.new table.now
+    }
+{
+    if ranks.len() != refs.len() || !pages::index_table(refs, table, ranks, pages::MAX_REFS) {
+        return false;
+    }
+    let shared = count_shared(refs, table);
+    match admit::reserve_prefix(refs.len(), *committed, *pinned, demand, table.len(), shared) {
+        None => false,
+        Some(next) => {
+            acquire(refs, table);
+            *pinned += table.len() - shared;
+            *committed = next;
+            true
+        }
+    }
+}
+
+/// Claim one private slot, appending the exact page to the live request.
+/// A row cannot spend another row's remaining reservation.
+#[total]
+pub fn grow(
+    refs: &mut [usize], table: &mut Vec<usize>, pinned: &mut usize,
+    committed: usize, demand: usize, page: usize,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((page < length refs.old) × (get_elem? refs.old page ≡ Some 0) ×
+        (length table.old < demand) × (pinned.old ≤ committed) ×
+        (demand - length table.old ≤ committed - pinned.old) × (committed ≤ length refs.old))
+    }
+    ensures unchanged {
+        result ≡ false → (refs.new ≡ refs.old) ×
+        (table.new ≡ table.old) × (pinned.new ≡ pinned.old)
+    }
+    ensures charge {
+        result ≡ true → (pinned.new ≡ pinned.old + 1) × (pinned.new ≤ committed) ×
+        (length table.new ≤ demand) × (length table.new ≡ length table.old + 1) ×
+        (committed - pinned.new - (demand - length table.new) ≡
+         committed - pinned.old - (demand - length table.old)) ×
+        (specs.occupied refs.new ≡ specs.occupied refs.old + 1)
+    }
+    ensures ownership {
+        result ≡ true → (refs.new ≡ set refs.old page 1) ×
+        (table.new ≡ table.old ++ [ page ]) ×
+        (specs.releasable refs.old table.old → specs.releasable refs.new table.new)
+    }
+{
+    if page >= refs.len() || refs[page] != 0 || table.len() >= demand ||
+        *pinned > committed || demand - table.len() > committed - *pinned {
+        return false;
+    }
+    match admit::consume(refs.len(), committed, *pinned) {
+        None => false,
+        Some(next) => match pages::pin(refs, page, *pinned) {
+            None => false,
+            Some(_) => {
+                table.push(page);
+                *pinned = next;
+                true
+            }
+        }
+    }
+}
+
+/// Discard only this request's outstanding suffix and last-reader pins.
+/// Idle cancellation uses ticket zero on both sides.
+#[total]
+pub fn retire(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize, issued: u64, completed: u64,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((issued ≡ completed) × (length ranks.old ≡ length refs.old) ×
+        (length table.now ≤ demand) × (length table.now ≤ pinned.old) ×
+        (pinned.old ≤ committed.old) × (committed.old ≤ length refs.old) ×
+        (demand - length table.now ≤ committed.old - pinned.old) ×
+        specs.releasable refs.old table.now)
+    }
+    ensures unchanged {
+        result ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures charge {
+        result ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    if *committed > refs.len() || *pinned > *committed || table.len() > demand {
+        return false;
+    }
+    let debt = *committed - *pinned;
+    let suffix = demand - table.len();
+    if suffix > debt {
+        return false;
+    }
+    match pages::release_table(refs, table, ranks, *pinned, issued, completed) {
+        None => false,
+        Some(left) => {
+            *pinned = left;
+            *committed = left + (debt - suffix);
+            true
+        }
+    }
+}
+
+/// Verify that the retained prefix and submitted extent round to exactly
+/// the supplied page boundaries, including a partially retained last page.
+#[total]
+fn span(tokens: usize, width: usize, count: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < width) × (tokens ≡ 0 → count ≡ 0) ×
+        (0 < tokens → count ≡ 1 + (tokens - 1) / width))
+    }
+    ensures coverage {
+        result ≡ true → (tokens ≤ count * width) ×
+        (0 < count → (count - 1) * width < tokens)
+    }
+{
+    if tokens == 0 {
+        return width != 0 && count == 0;
+    }
+    match admit::needed(tokens, 1, width) {
+        Some(n) => n == count,
+        None => false,
+    }
+}
+
+#[total]
+fn last_readers(refs: &[usize], table: &[usize], keep: usize) -> bool
+    requires valid { (keep ≤ length table.now) × specs.releasable refs.now table.now }
+    ensures exact { (result ≡ true) ↔ specs.exclusive refs.now table.now keep (length table.now) }
+{
+    let mut i = keep;
+    while i < table.len() {
+        if refs[table[i]] != 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn drop_tail(refs: &mut [usize], table: &[usize], keep: usize)
+    requires valid { (keep ≤ length table.now) × specs.releasable refs.old table.now }
+    requires last { specs.exclusive refs.old table.now keep (length table.now) }
+    ensures effect { specs.trimmed refs.old refs.new table.now keep (length table.now) }
+    ensures balance { specs.occupied refs.new + (length table.now - keep) ≡ specs.occupied refs.old }
+{
+    let mut i = keep;
+    while i < table.len() {
+        let page = table[i];
+        let count = refs[page];
+        prove! { count ≡ 1 };
+        refs[page] = count - 1;
+        i += 1;
+    }
+}
+
+/// A speculative continuation retains its original reservation. The
+/// caller authenticates the grant, cleanup receipt and private-page flag,
+/// then moves exactly table[keep..] to the free list on success.
+#[total]
+pub fn retract(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: usize, keep: usize, issued: u64, completed: u64,
+    private: bool, quiet: bool, width: usize, cleared: usize, until: usize,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < issued) × (issued ≡ completed) ×
+        (quiet ≡ true) × (private ≡ true) × (0 < width) × (cleared < until) ×
+        (cleared ≡ 0 → keep ≡ 0) × (0 < cleared → keep ≡ 1 + (cleared - 1) / width) ×
+        (length table.now ≡ 1 + (until - 1) / width) ×
+        (keep < length table.now) × (length table.now ≤ pinned.old) ×
+        (pinned.old ≤ committed) × (committed ≤ length refs.old) ×
+        (length ranks.old ≡ length refs.old) × specs.releasable refs.old table.now ×
+        specs.exclusive refs.old table.now keep (length table.now))
+    }
+    ensures unchanged { result ≡ false → (refs.new ≡ refs.old) × (pinned.new ≡ pinned.old) }
+    ensures ownership {
+        result ≡ true → (cleared ≤ keep * width) × (0 < keep → (keep - 1) * width < cleared) ×
+        ((length table.now - 1) * width < until) × (until ≤ length table.now * width) ×
+        specs.trimmed refs.old refs.new table.now keep (length table.now)
+    }
+    ensures charge {
+        result ≡ true → (keep ≤ pinned.new) × (pinned.new ≤ committed) ×
+        (pinned.new + (length table.now - keep) ≡ pinned.old) ×
+        (specs.occupied refs.new + (length table.now - keep) ≡ specs.occupied refs.old) ×
+        (committed - pinned.new ≡ committed - pinned.old + (length table.now - keep)) ×
+        ((demand : ℕ) → length table.now ≤ demand →
+            committed - pinned.new - (demand - keep) ≡
+            committed - pinned.old - (demand - length table.now))
+    }
+{
+    if issued == 0 || issued != completed || !quiet || !private || cleared >= until {
+        return false;
+    }
+    if keep >= table.len() || table.len() > *pinned || *pinned > committed ||
+        committed > refs.len() || ranks.len() != refs.len() {
+        return false;
+    }
+    if !span(cleared, width, keep) || !span(until, width, table.len()) {
+        return false;
+    }
+    if !pages::index_table(refs, table, ranks, 0) || !last_readers(refs, table, keep) {
+        return false;
+    }
+    drop_tail(refs, table, keep);
+    *pinned -= table.len() - keep;
+    true
+}

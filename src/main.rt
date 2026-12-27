@@ -6,13 +6,19 @@ mod cache;
 mod device;
 mod drain;
 mod handoff;
+mod ledger;
 mod lifecycle;
 mod page;
 mod pages;
 mod prefix;
 mod progress;
+mod protocol;
+mod rank_gate;
+mod rank_native;
 mod reactor;
 mod spec_batch;
+mod spec_gate;
+mod spec_native;
 mod spec_pipe;
 mod stream_gate;
 mod tier;
@@ -49,15 +55,12 @@ struct Scheduler {
 }
 
 impl Request {
-    fn prepare(&mut self, pool: &mut cache::Pool, committed: usize, chunk: usize) {
+    fn prepare(&mut self, pool: &mut cache::Pool, chunk: usize) {
         let n = lifecycle::chunk(self.tokens.len() - self.ready, chunk);
         assert!(n > 0);
         self.issued = self.ready + n;
         while self.table.len() * pool.width < self.issued {
-            let next = admit::consume(pool.refs.len(), committed, pool.pinned)
-                .expect("missing reserved page");
-            self.table.push(pool.allocate());
-            assert_eq!(next, pool.pinned);
+            pool.allocate(&mut self.table, self.demand);
         }
         assert!(self.table.len() <= self.demand);
     }
@@ -109,41 +112,27 @@ impl Scheduler {
 
     fn retire(&mut self, i: usize, completed: u64) {
         let r = &self.active[i];
-        self.pool.release(&r.table, r.ticket, completed);
+        self.pool.release(&r.table, r.demand, r.ticket, completed);
         self.active.remove(i);
     }
 
     fn committed(&self) -> usize {
-        let mut n = self.pool.pinned;
-        for r in &self.active {
-            n += r.demand - r.table.len();
-        }
-        n
+        self.pool.committed
     }
 
-    fn admit_fifo(&mut self) -> usize {
-        let mut used = self.committed();
+    fn admit_fifo(&mut self) {
         while self.active.len() < self.limit && !self.waiting.is_empty() {
-            let (table, credit) = self.pool.lookup(&self.waiting[0].tokens);
-            let Some(next) = admit::reserve_prefix(
-                self.pool.refs.len(), used, self.pool.pinned,
-                self.waiting[0].demand, table.len(), credit,
-            ) else {
+            let table = self.pool.lookup(&self.waiting[0].tokens);
+            if !self.pool.reserve(&table, self.waiting[0].demand) {
                 break;
-            };
-            let mut r = self.waiting.remove(0);
-            for &p in &table {
-                self.pool.acquire(p);
             }
+            let mut r = self.waiting.remove(0);
             r.ready = table.len() * self.pool.width;
             self.pool.hits += r.ready;
             r.table = table;
             self.active.push(r);
-            used = next;
         }
-        assert_eq!(used, self.committed());
         assert!(self.waiting.is_empty() || !self.active.is_empty());
-        used
     }
 
     fn issue(&mut self) {
@@ -154,9 +143,8 @@ impl Scheduler {
 
     // Lane zero is the aggregate device. Split lanes progress independently.
     fn dispatch(&mut self, lane: u8) -> usize {
-        let committed = self.committed();
         if let Some(tier) = &mut self.tier {
-            return tier.dispatch(lane, &mut self.active, &mut self.pool, committed, &mut self.serial);
+            return tier.dispatch(lane, &mut self.active, &mut self.pool, &mut self.serial);
         }
         let mut count = 0;
         for r in &mut self.active {
@@ -173,7 +161,7 @@ impl Scheduler {
                 r.pending = 0;
                 continue;
             }
-            r.prepare(&mut self.pool, committed, self.chunk);
+            r.prepare(&mut self.pool, self.chunk);
         }
         count
     }
@@ -237,31 +225,43 @@ fn main() {
     if let Some(mode) = args.next() {
         let split = mode == "--serve-pd";
         let hicache = mode == "--serve-hicache";
-        assert!(mode == "--serve" || split || hicache);
+        let speculative = mode == "--serve-spec";
+        let tp2 = mode == "--serve-tp2";
+        assert!(mode == "--serve" || split || hicache || speculative || tp2);
         let port: u16 = args.next().unwrap().parse().unwrap();
         let mut ports = Vec::new();
-        for _ in 0..if split { 4 } else if hicache { 3 } else { 1 } {
+        for _ in 0..if split { 4 } else if hicache { 3 } else if tp2 { 2 } else { 1 } {
             let worker: u16 = args.next().unwrap().parse().unwrap();
             assert!(worker != 0 && !ports.contains(&worker));
             ports.push(worker);
         }
-        let events = match args.next() {
-            Some(flag) => { assert_eq!(flag, "--kv-events"); true }
-            None => false,
-        };
-        assert!(args.next().is_none());
+        let mut events = false;
+        let mut epoch = 0u64;
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--kv-events" if !events => events = true,
+                "--route-epoch" if epoch == 0 => {
+                    epoch = args.next().unwrap().parse().unwrap();
+                    assert!(epoch > 0);
+                }
+                _ => panic!("invalid host flag"),
+            }
+        }
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
-            tier: if hicache { Some(tier::HiCache::new(256, 512)) } else { None },
+            tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
             limit: 8, chunk: 128, serial: 0,
         };
         let mut devices = Vec::new();
         let mut incarnation = None;
         for (i, worker) in ports.into_iter().enumerate() {
-            let lane = if hicache { tier::COMPUTE + i as u8 } else if split { i as u8 + 1 } else { 0 };
-            devices.push(device::Device::connect(&scheduler, worker, lane, &mut incarnation));
+            let lane = if tp2 { rank_native::LEADER + i as u8 }
+                else if hicache { tier::COMPUTE + i as u8 }
+                else if split { i as u8 + 1 } else { 0 };
+            devices.push(device::Device::connect(&scheduler, worker, lane, speculative, &mut incarnation));
         }
-        reactor::run(scheduler, port, devices, events);
+        let ranks = tp2.then(|| rank_native::Group::new(incarnation.unwrap()));
+        reactor::run(scheduler, port, devices, events, epoch, ranks);
         return;
     }
     let mut reader = stdin().lock();
@@ -296,7 +296,7 @@ fn main() {
                     let limit = words.next().unwrap().parse().unwrap();
                     out.push(if scheduler.submit(id, limit, tokens) { '1' } else { '0' });
                 } else {
-                    let count = scheduler.pool.lookup(&tokens).0.len() * scheduler.pool.width;
+                    let count = scheduler.pool.lookup(&tokens).len() * scheduler.pool.width;
                     write!(&mut out, "{}", count).unwrap();
                 }
             }
@@ -341,7 +341,7 @@ fn main() {
             }
             "L" => {
                 let prompt: Vec<u32> = words.map(|s| s.parse::<u32>().unwrap()).collect();
-                let count = scheduler.pool.lookup(&prompt).0.len() * scheduler.pool.width;
+                let count = scheduler.pool.lookup(&prompt).len() * scheduler.pool.width;
                 write!(&mut out, "{}", count).unwrap();
             }
             "M" => {

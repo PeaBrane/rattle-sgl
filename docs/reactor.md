@@ -95,6 +95,15 @@ tokens, closes a stream and drains at EOS. The second uses the real worker
 protocol. The GPU command compares six greedy tokens before and after prefix
 reuse with eager full-history recomputation. This is a correctness workload.
 
+## Combined host regression
+
+`modesCPU6` exercised a matching live ticket with an out-of-range EOS
+prediction, an old completion and a crossed ticket. All three left the
+requests pending for valid replies. Across the full reactor test, 138
+terminal decisions included 131 cancellations. Five invalid replies were
+discarded. Pins, commitments and in-flight requests all drained to zero.
+See [the scheduler checks](../notes/scheduler.md) for the proof boundary.
+
 ## Evidence from the first integrated build
 
 The checked Linux executable had SHA-256

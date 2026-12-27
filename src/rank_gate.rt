@@ -1,0 +1,58 @@
+#![dialect(Rattle)]
+
+//! A physical rank reports through its own socket. Sequence numbers are
+//! consecutive within a single, unrecoverable group incarnation. A false
+//! synchronization flag can never advance a collective or release the group.
+#[total]
+pub fn receipt(expected: u64, received: u64, lane: u64, rank: u64, op: u32, quiet: bool) -> bool
+    ensures identity {
+        result ≡ true → (0 < expected) × (expected ≡ received) × (lane ≡ rank) × (rank ≤ 1)
+    }
+    ensures synchronized {
+        result ≡ true → ((op ≡ 3) ⊎ (op ≡ 6)) → quiet ≡ true
+    }
+    ensures ready {
+        0 < expected → expected ≡ received → lane ≡ rank → rank ≤ 1 → op ≡ 1 → result ≡ true
+    }
+    ensures done {
+        0 < expected → expected ≡ received → lane ≡ rank → rank ≤ 1 →
+        ((op ≡ 3) ⊎ (op ≡ 6)) → quiet ≡ true → result ≡ true
+    }
+    ensures legal { result ≡ true → ((op ≡ 1) ⊎ (op ≡ 3) ⊎ (op ≡ 6)) }
+{
+    if expected == 0 || expected != received || lane != rank || rank > 1 {
+        return false;
+    }
+    op == 1 || ((op == 3 || op == 6) && quiet)
+}
+
+// A committed group can contain individually cancelled rows. An aborted
+// group can only drain cancelled rows. Consume the saved ticket once.
+#[total]
+pub fn retire(
+    saved: &mut u64, current: u64, cancelled: bool, n: u64,
+    cursor: crate::protocol::Cursor,
+) -> u64
+    ensures accepted {
+        (result ≢ 0) ↔
+        ((0 < current) × (current ≡ saved.old) × (0 < n) × (cursor.1 ≡ 4) × (cursor.2 ≡ 4) ×
+         (((cursor.4 ≡ 1) × (cursor.3 ≡ false) × (cursor.0 ≡ n)) ⊎
+          ((cursor.4 ≡ 2) × (cursor.3 ≡ true) × (cursor.0 ≤ n) × (cancelled ≡ true))))
+    }
+    ensures once { result ≢ 0 → (result ≡ current) × (saved.new ≡ 0) }
+    ensures unchanged { result ≡ 0 → saved.new ≡ saved.old }
+    ensures published {
+        result ≢ 0 → cancelled ≡ false → (cursor.4 ≡ 1) × (cursor.0 ≡ n)
+    }
+{
+    if current == 0 || current != *saved || n == 0 || cursor.1 != 4 || cursor.2 != 4 {
+        return 0;
+    }
+    let commit = cursor.4 == 1 && !cursor.3 && cursor.0 == n;
+    let abort = cursor.4 == 2 && cursor.3 && cursor.0 <= n && cancelled;
+    if !commit && !abort {
+        return 0;
+    }
+    *saved = 0;
+    current
+}
