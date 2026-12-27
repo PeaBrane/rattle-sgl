@@ -11,7 +11,9 @@ host, adapter and device together.
 
 Both deployments call the scheduler in the Rattle process. The Dynamo
 worker reads already-tokenized requests, validates the supported options
-and streams committed IDs back to Dynamo. Stop or a dropped stream closes
+and streams committed IDs back to Dynamo. It rechecks Stop after admission
+and each read, before returning a ready token, terminal or error. Usage
+counts only tokens the worker yielded. Stop or a dropped stream closes
 the request socket. Rattle suppresses further publication on observing
 that close and waits for outstanding device completion before page reuse.
 Bytes committed earlier can still arrive. Request delivery, executor
@@ -49,7 +51,8 @@ unsupported sampling, worker block capacity and prefix hits, and the
 frontend's applied store and removal counters. During a disconnect it
 holds a device reply, observes cancellation with a pin outstanding, then
 releases the reply and checks recovery. One worker cannot demonstrate a
-routing preference across replicas.
+routing preference across replicas. The worker unit tests separately
+trigger Stop inside the poll that returns a lease, token, EOS or error.
 
 On a CUDA host, add `--model "$MODEL"` for Qwen3-0.6B with the model
 plugin's dependencies installed. That mode compares real completions to
@@ -87,4 +90,4 @@ plugin. There is no project Python step between the Dynamo worker and
 Rattle. The worker supports greedy aggregated text generation on one
 rank with at most 1,024 prompt tokens and 128 output tokens. Disaggregated
 prefill/decode, CPU offload, speculation and tool parsing are separate
-configurations. The [local router](routing.md) runs independently.
+configurations. The [local router](local-index.md) runs independently.

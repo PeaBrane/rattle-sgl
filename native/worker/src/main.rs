@@ -126,6 +126,51 @@ fn admission_error(error: client::Error) -> DynamoError {
     }
 }
 
+async fn guarded<T>(
+    stopped: impl Future<Output = ()>,
+    is_stopped: impl FnOnce() -> bool,
+    work: impl Future<Output = Result<T, DynamoError>>,
+) -> Result<Option<T>, DynamoError> {
+    let result = tokio::select! {
+        biased;
+        _ = stopped => return Ok(None),
+        result = work => result,
+    };
+    // Stop can arrive inside the poll that makes admission or a read ready.
+    if is_stopped() {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
+#[tokio::test]
+async fn stop_during_ready_work_wins() {
+    for frame in [
+        Ok(Output::Token(42)),
+        Ok(Output::Stop),
+        Ok(Output::Length),
+        Err(stream_incomplete("incomplete host output")),
+    ] {
+        let stop = CancellationToken::new();
+        let result = guarded(stop.cancelled(), || stop.is_cancelled(), async {
+            stop.cancel();
+            frame
+        })
+        .await;
+        assert!(matches!(result, Ok(None)));
+    }
+
+    let stop = CancellationToken::new();
+    let lease = Arc::new(());
+    let result = guarded(stop.cancelled(), || stop.is_cancelled(), async {
+        stop.cancel();
+        Ok(lease.clone())
+    })
+    .await;
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(Arc::strong_count(&lease), 1);
+}
+
 #[tokio::test]
 async fn distinguish_admission_failures() {
     use dynamo_backend_common::ErrorType;
@@ -182,34 +227,44 @@ impl LLMEngine for Engine {
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
         let limit = validate(&request)?;
         let prompt = request.token_ids.len() as u32;
-        let mut lease = tokio::select! {
-            biased;
-            _=ctx.stopped()=>return Ok(Box::pin(futures::stream::once(async {Ok(LLMEngineOutput::cancelled())}))),
-            result=timeout(Duration::from_secs(5),Generation::start(self.port,&request.token_ids,limit))=>{
-                result.map_err(|_|connection_timeout("host admission timeout"))?.map_err(admission_error)?
-
-            }
+        let admission = timeout(
+            Duration::from_secs(5),
+            Generation::start(self.port, &request.token_ids, limit),
+        );
+        let Some(mut lease) = guarded(ctx.stopped(), || ctx.is_stopped(), async {
+            admission
+                .await
+                .map_err(|_| connection_timeout("host admission timeout"))?
+                .map_err(admission_error)
+        })
+        .await?
+        else {
+            return Ok(Box::pin(futures::stream::once(async {
+                Ok(LLMEngineOutput::cancelled())
+            })));
         };
-        Ok(Box::pin(async_stream::try_stream! {
-            loop {
-                let result=tokio::select!{
-                    biased;
-                    _=ctx.stopped()=>Ok(Ok(Output::Cancelled)),
-                    frame=timeout(Duration::from_secs(125),lease.next())=>frame,
-                };
-                let frame=result.map_err(|_|stream_incomplete("host stream timeout"))?
-                    .map_err(|_|stream_incomplete("invalid or incomplete host output"))?;
-                let terminal=match frame{
-                    Output::Token(id)=>{yield chunk::token(id);continue;}
-                    Output::Length=>LLMEngineOutput::length(),
-                    Output::Stop=>LLMEngineOutput::stop(),
-                    Output::Cancelled=>LLMEngineOutput::cancelled(),
-                };
-                let count=lease.count;
-                drop(lease);
-                yield terminal.with_usage(usage(prompt,count));
-                break;
-            }
+        Ok(Box::pin(async_stream::stream! {
+            let mut published = 0;
+            let terminal = loop {
+                let frame = guarded(ctx.stopped(), || ctx.is_stopped(), async {
+                    timeout(Duration::from_secs(125), lease.next())
+                        .await
+                        .map_err(|_| stream_incomplete("host stream timeout"))?
+                        .map_err(|_| stream_incomplete("invalid or incomplete host output"))
+                }).await;
+                match frame {
+                    Ok(Some(Output::Token(id))) => {
+                        yield Ok(chunk::token(id));
+                        published += 1;
+                    }
+                    Ok(Some(Output::Length)) => break Ok(LLMEngineOutput::length()),
+                    Ok(Some(Output::Stop)) => break Ok(LLMEngineOutput::stop()),
+                    Ok(Some(Output::Cancelled) | None) => break Ok(LLMEngineOutput::cancelled()),
+                    Err(error) => break Err(error),
+                }
+            };
+            drop(lease);
+            yield terminal.map(|output| output.with_usage(usage(prompt, published)));
         }))
     }
 
