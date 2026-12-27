@@ -81,6 +81,43 @@ on NVIDIA L4. Each configuration ran separately.
 These are correctness workloads. See [matched measurements](measurements.md)
 for the separate timing experiment and its limitations.
 
+## Dynamo across worker modes
+
+At `29430bb`, the same released Dynamo 1.8.0 frontend and custom backend
+served real Qwen3-0.6B in all four configurations. Each ran in a separate
+temporary app with one worker registration, a KV-aware frontend,
+the native ZeroMQ subscriber and 256 device pages. The split worker used
+two L4s behind that one registration. The other runs used one L4 each.
+
+| Mode | Prompt tokens reused | Accepted store events | Additional observation |
+| --- | ---: | ---: | --- |
+| Batch | 32 | 3 | Two concurrent requests in one forward |
+| Split | 32 | 1 | Busy rejection while the split worker streamed |
+| HiCache | 32 | 3 | Seven host pages retained after clearing the GPU, one restored for the retry |
+| Speculation | 32 | 3 | Sixteen draft tokens proposed across ten verification rounds in the completion comparison |
+
+The hit counts are increases in the worker counter across the JSON and
+streamed repeats of one primed prompt. The store counts come from the
+sidecar's cumulative native acceptance counter. They depend on polling
+timing and do not establish that every clear or restore reached Dynamo.
+The two counts describe different parts of the system.
+
+Both completion and multi-turn chat produced identical text across modes
+with an eight-token output cap. These short comparisons check transport and
+generation consistency. The chat sample stops during reasoning.
+All four runs cancelled a disconnected stream, drained outstanding work
+and reproduced the direct completion. Each single-slot worker refused a
+second direct request with 429 while busy. Its idle-only pin gauge cannot
+report live load. See [launch and validation](../docs/dynamo.md#alternative-workers).
+
+Each of `dy3batch/`, `dy3pd/`, `dy3hicache/` and `dy3spec/` contains
+`inputs.json`, `devices.csv`, `run.log` and `receipt.json`. The CPU
+regressions are in `cpu6.log`, `dykv3.log`, `kv3.log` and `route5.log`.
+`tier2/tier_routing.json` reproduced the earlier two-frontend result
+byte for byte. The independent [observation fixtures](../tests/kv_observation.py)
+cover cancellation before physical drain, a disconnected flush and a reset
+while a probe result is pending.
+
 ## Evidence record
 
 Controller sources are in `40269e5` and execution adapters in `c59ea8e`.

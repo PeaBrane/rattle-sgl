@@ -20,7 +20,7 @@ native transport libraries.
 
 Real Qwen supports separate prefill/decode, asynchronous host copies and
 greedy n-gram speculation as independent single-request configurations.
-The batched worker serves real Dynamo through a custom backend. A separate
+All four modes serve real Dynamo through a custom backend. A separate
 mini-router uses a local index at each frontend. An unmodified Agents SDK
 executes fixture tools against the private chat endpoint. The two-rank
 controller has run with synthetic Mamba, attention and expert layers.
