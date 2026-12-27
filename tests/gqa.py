@@ -14,6 +14,7 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.driver import Driver, Row
 from serving.gqa import DTYPE, HEAD_DIM, Geometry, PagedGQA, Weights
+from tests.gpu_checks import gpu_report, require
 
 PAGES, PAGE, CHUNK, SEED = 32, 16, 128, 20261226
 MAX_ERROR = 0.025
@@ -27,11 +28,6 @@ MODELS = {
     "zai-org/GLM-4.7": ("602d01efcdd332c5238ca4bcede555defbe83eb7",
                         Geometry(5120, 96, 8, "per_head", 64, 1e6, 1e-5, 202752, True)),
 }
-
-
-def require(ok, message):
-    if not ok:
-        raise AssertionError(message)
 
 
 def check_config(name, cfg):
@@ -258,7 +254,7 @@ def main():
         "head_dim": HEAD_DIM, "pages": PAGES, "page_size": PAGE, "chunk": CHUNK,
         "max_row_rel_l2": MAX_ERROR,
     }
-    try:
+    with gpu_report(args.out, report):
         require(HEAD_DIM == 128 and DTYPE == torch.bfloat16, "unexpected attention geometry")
         require(report["flashinfer"].split("+")[0] == "0.5.3", "requires FlashInfer 0.5.3")
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
@@ -277,13 +273,6 @@ def main():
                 with closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
                     exercise(driver, cfg, run)
         trace(prof, report)
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

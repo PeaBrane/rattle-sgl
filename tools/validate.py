@@ -14,9 +14,12 @@ import modal
 
 app = modal.App("rattle-sgl-validate", include_source=False)
 cpu_image = modal.Image.debian_slim(python_version="3.13")
-gpu_image = modal.Image.from_registry(
-    "lmsysorg/sglang:v0.5.6.post2"
-).entrypoint([]).env({"HF_HUB_DISABLE_XET": "1", "MAX_JOBS": "4", "OMP_NUM_THREADS": "1"})
+gpu_image = (
+    modal.Image.from_registry("lmsysorg/sglang:v0.5.6.post2")
+    .entrypoint([])
+    .env({"HF_HUB_DISABLE_XET": "1", "MAX_JOBS": "4", "OMP_NUM_THREADS": "1"})
+    .add_local_file(__file__, "/root/validate.py")
+)
 MODEL = "c1899de289a04d12100db370d81485cdf75e47ca"
 BLOCKS = {
     "mla": ("mla", "mla"),
@@ -38,6 +41,7 @@ ONE_GPU = BENCHMARKS | RADIX | set(BLOCKS) | {"gpu", "reactor", "spec-native", "
 def cpu(files, seeds):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        # The serialized CPU function runs without this module on its image.
         for name, data in files.items():
             f = root / name
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -77,18 +81,33 @@ def cpu(files, seeds):
         return 0
 
 
-@app.function(image=gpu_image.add_local_file(__file__, "/root/validate.py"), gpu="L4", cpu=(2, 8), memory=(8192, 32768), timeout=1200,
-              retries=0, max_containers=1)
-def gpu(files, mode):
+def _stage_gpu_inputs(root, files):
+    for name, data in files.items():
+        destination = root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+    (root / "sgl").chmod(0o700)
+
+
+def _qwen_snapshot(root):
     from huggingface_hub import snapshot_download
 
+    return snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
+                             allow_patterns=["*.json", "model.safetensors", "merges.txt"],
+                             local_dir=str(root / "Qwen3-0.6B"))
+
+
+def _read_evidence(results):
+    return {str(f.relative_to(results)): f.read_bytes()
+            for f in results.rglob("*") if f.is_file()}
+
+
+@app.function(image=gpu_image, gpu="L4", cpu=(2, 8), memory=(8192, 32768), timeout=1200,
+              retries=0, max_containers=1)
+def gpu(files, mode):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
-        for name, data in files.items():
-            f = root / name
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(data)
-        (root / "sgl").chmod(0o700)
+        _stage_gpu_inputs(root, files)
         subprocess.run(["nvidia-smi"], check=True)
         results = root / "results"
         results.mkdir()
@@ -98,21 +117,21 @@ def gpu(files, mode):
                 subprocess.run(["bash", "host_preflight.sh"], cwd=d, stdout=log, check=True)
         model = "-"
         if mode not in BLOCKS and mode != "mla-tier" and mode not in RADIX:
-            model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
-                                      allow_patterns=["*.json", "model.safetensors", "merges.txt"],
-                                      local_dir=str(root / "Qwen3-0.6B"))
+            model = _qwen_snapshot(root)
         if mode == "gpu":
             cmd = ["tests.gpu_correctness", model]
         elif mode in RADIX:
             cmd = ["bench.run", model, mode]
         elif mode in BENCHMARKS:
             (root / "front").chmod(0o700)
-            cmd = ["bench.native_run", model, {"native-eight": "8", "native-tickets": "tickets"}.get(mode, "1")]
             if mode == "resources":
                 cmd = ["bench.resource_run", model]
-            if mode in SCALE:
+            elif mode in SCALE:
                 (root / "executor").chmod(0o700)
                 cmd = ["bench.native_run", model, mode.removeprefix("native-")]
+            else:
+                workload = {"native-eight": "8", "native-tickets": "tickets"}.get(mode, "1")
+                cmd = ["bench.native_run", model, workload]
         elif mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
         elif mode == "spec-native":
@@ -136,21 +155,16 @@ def gpu(files, mode):
             # Embedded PyTorch uses the same packages as the comparison server.
             env = {**os.environ, "PYTHONPATH": os.pathsep.join([d, *site.getsitepackages()])}
         code = subprocess.run([sys.executable, "-m", *cmd], cwd=d, env=env, timeout=1100).returncode
-        return code, {str(f.relative_to(results)): f.read_bytes()
-                      for f in results.rglob("*") if f.is_file()}
+        return code, _read_evidence(results)
 
 
-@app.function(image=gpu_image.add_local_file(__file__, "/root/validate.py"), gpu="L4:2",
+@app.function(image=gpu_image, gpu="L4:2",
               cpu=(4, 8), memory=(16384, 24576), timeout=600, retries=0, max_containers=1)
 def hybrid(files, mode):
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
-        for name, data in files.items():
-            f = root / name
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(data)
-        (root / "sgl").chmod(0o700)
+        _stage_gpu_inputs(root, files)
         results = root / "results"
         results.mkdir()
         with (results / "devices.txt").open("w") as output:
@@ -159,11 +173,7 @@ def hybrid(files, mode):
         command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
                    "--nproc-per-node=2", "-m", "tests.hybrid_lab", "./sgl"]
         if mode == "split":
-            from huggingface_hub import snapshot_download
-
-            model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
-                                      allow_patterns=["*.json", "model.safetensors", "merges.txt"],
-                                      local_dir=str(root / "Qwen3-0.6B"))
+            model = _qwen_snapshot(root)
             budget = max(1, int(510 - (time.monotonic() - started)))
             command = [sys.executable, "-m", "tests.pd_qwen", "--binary", "./sgl",
                        "--model", model, "--out", "results/pd.json", "--deadline", str(budget)]
@@ -183,8 +193,7 @@ def hybrid(files, mode):
                 raise
             code = 124
             (results / "timeout.txt").write_text("split test exceeded its cleanup deadline\n")
-        return code, {str(f.relative_to(results)): f.read_bytes()
-                      for f in results.rglob("*") if f.is_file()}
+        return code, _read_evidence(results)
 
 
 def checked(binary):
@@ -258,7 +267,7 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     if mode in BLOCKS:
         worker, test = BLOCKS[mode]
         names = ["sgl", "serving/__init__.py", "serving/driver.py", f"serving/{worker}.py",
-                 "tests/__init__.py", f"tests/{test}.py"]
+                 "tests/__init__.py", "tests/gpu_checks.py", f"tests/{test}.py"]
         if mode == "delta":
             names.append("tests/delta_guard.py")
         if mode == "mla-projected":
@@ -307,14 +316,15 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         if mode == "tier-native":
             names.append("serving/qwen.py")
         else:
-            names.extend(["serving/mla.py", "tests/mla.py", "tests/mla_projected.py", "tests/mla_copy.py"])
+            names.extend(["serving/mla.py", "tests/gpu_checks.py", "tests/mla.py",
+                          "tests/mla_projected.py", "tests/mla_copy.py"])
         files = {name: files[name] for name in names}
     if mode == "reactor":
         files = {name: files[name] for name in (
             "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py",
             "serving/__init__.py", "serving/compute_worker.py", "serving/driver.py", "serving/qwen.py",
+            "sgl",
         )}
-        files["sgl"] = checked(Path(binary))
     if mode in {"route", "ranks", "moe", "ep"}:
         lane = "route" if mode == "route" else "ranks"
         names = ["sgl", "serving/driver.py", "serving/__init__.py", "tests/__init__.py"]

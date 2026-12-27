@@ -18,7 +18,8 @@ from serving import pd_device, tier_device
 from serving.driver import Row
 from serving.mla import DEEPSEEK_V3, ProjectedMLA
 from tests import pd_qwen, reactor, tier_qwen
-from tests.mla import DTYPE, PAGE, REFERENCE_SCALE, SEED, compare, require
+from tests.gpu_checks import require
+from tests.mla import DTYPE, PAGE, REFERENCE_SCALE, SEED, compare
 from tests.mla_projected import CASES, dense, launch, reference
 from tests.reactor_worker import child
 

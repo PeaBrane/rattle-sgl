@@ -15,15 +15,11 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.delta import CHUNK, DT, EPS, LINEAR, PAGE, PAGES, WIDTH, Slice
 from serving.driver import Driver
+from tests.gpu_checks import gpu_report, require
 
 SEED = 20261226
 LIMITS = {"logits": .025, "state": .05, "conv": .035, "delta": .06, "gated": .06,
           "key": .035, "value": .035, "context": .06}
-
-
-def require(ok, message):
-    if not ok:
-        raise AssertionError(message)
 
 
 def norm(x):
@@ -279,7 +275,7 @@ def main():
               "scope": "synthetic BF16 TP1, linear x3/full/linear, text only, no MTP",
               "width": WIDTH, "page": PAGE, "chunk": CHUNK, "cuda": torch.version.cuda,
               "torch": torch.__version__}
-    try:
+    with gpu_report(args.out, report):
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "BF16 CUDA required")
         from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 
@@ -307,13 +303,6 @@ def main():
                 compare(step, values, recompute(model, ids, step["count"]))
                 torch.cuda.synchronize()
         report["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.parent.mkdir(exist_ok=True, parents=True)
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

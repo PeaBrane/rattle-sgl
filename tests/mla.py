@@ -14,17 +14,13 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.driver import Driver
 from serving.mla import DTYPE, HEADS, LATENT, NOPE, ROPE, SCALE, VALUE, PagedMLA
+from tests.gpu_checks import gpu_report, require
 
 SEED = 20261226
 PAGES, PAGE, CHUNK = 32, 16, 128
 MAX_REL_L2 = 0.025
 # V3 config_671B.json: (1 + 0.1 ln(40))² / sqrt(128 + 64).
 REFERENCE_SCALE = 0.1352337788608801
-
-
-def require(ok, message):
-    if not ok:
-        raise AssertionError(message)
 
 
 def dense(query, packed_kv, wkv_b):
@@ -175,7 +171,7 @@ def main():
                      "value": VALUE, "scale": SCALE, "pages": PAGES, "page_size": PAGE,
                      "chunk": CHUNK, "dtype": str(DTYPE), "max_query_rel_l2": MAX_REL_L2},
     }
-    try:
+    with gpu_report(args.out, report):
         require((HEADS, NOPE, ROPE, LATENT, VALUE) == (128, 128, 64, 512, 128),
                 "expected TP1 DeepSeek-V3 attention geometry")
         require(abs(SCALE - REFERENCE_SCALE) < 1e-14, "wrong V3 attention scale")
@@ -187,13 +183,6 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = False
         with closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
             exercise(driver, report)
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

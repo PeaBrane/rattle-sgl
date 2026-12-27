@@ -15,16 +15,12 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.driver import Driver
 from serving.fp8 import BlockFP8, DenseFP8
+from tests.gpu_checks import gpu_report, require
 
 SEED = 20261226
 PROJECTIONS = ((36864, 7168), (7168, 18432))
 MMA = "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
 QUANT, GEMM = "_per_token_group_quant_8bit", "_w8a8_block_fp8_matmul"
-
-
-def require(ok, message):
-    if not ok:
-        raise AssertionError(message)
 
 
 def synthetic(n, k):
@@ -151,7 +147,7 @@ def main():
                   projections_nk=PROJECTIONS, weight_block=[128, 128], activation_group=128,
                   torch=torch.__version__, cuda=torch.version.cuda, weight_dtype="E4M3FN",
                   scale_dtype="float32", input_output_dtype="bfloat16")
-    try:
+    with gpu_report(args.out, report):
         for package, pin in (("sglang", "0.5.6.post2"), ("triton", "3.5.1"), ("sgl-kernel", "0.3.19")):
             report[package] = version(package)
             require(report[package].split("+")[0] == pin, f"expected {package} {pin}")
@@ -162,13 +158,6 @@ def main():
         torch.manual_seed(SEED)
         with closing(Driver(args.binary, 32, 16, 1, 128)) as driver:
             exercise(driver, report)
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

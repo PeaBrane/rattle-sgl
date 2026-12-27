@@ -15,6 +15,7 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.driver import Driver
 from serving.dsa import Indexer, PROFILES
+from tests.gpu_checks import gpu_report, require
 
 SEED, PAGES, PAGE, PREFIX = 20261226, 41, 64, 2176
 PREFILL = PREFIX + 1
@@ -22,11 +23,6 @@ DEFAULT = ("deepseek-v3.2", "glm-5", "glm-5.2")
 OPS = {"q_a": "linear", "q_b": "linear", "k": "linear", "weight": "linear",
        "rope": "cos", "encode": "amax", "store": "index_copy_", "gather": "index_select",
        "dots": "mm", "reduce": "bmm", "mask": "masked_fill_", "topk": "topk"}
-
-
-def require(ok, message):
-    if not ok:
-        raise AssertionError(message)
 
 
 def launches(prof, quantized):
@@ -302,7 +298,7 @@ def main():
                   scope="TP1 synthetic BF16 projections, PyTorch CUDA reference, FP32 scoring only",
                   guard_requested=bool(args.guard), replay_file=rows.name,
                   torch=torch.__version__, cuda=torch.version.cuda)
-    try:
+    with gpu_report(args.out, report):
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
         report["gpu"] = torch.cuda.get_device_name(0)
         report["sm"] = torch.cuda.get_device_capability(0)
@@ -316,12 +312,6 @@ def main():
                 with closing(Driver(args.binary, PAGES, PAGE, 1, PREFILL)) as driver:
                     exercise(driver, cfg, case, args.guard, export)
                 case["passed"] = True
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ from torch.profiler import ProfilerActivity, profile
 
 from serving.driver import Driver, Row
 from serving.mla import DEEPSEEK_R1, DEEPSEEK_V3, GLM_47_FLASH, KIMI_K2, ProjectedMLA
-from tests.mla import CHUNK, DTYPE, MAX_REL_L2, PAGE, PAGES, SEED, Trial, compare, require
+from tests.gpu_checks import gpu_report, require
+from tests.mla import CHUNK, DTYPE, MAX_REL_L2, PAGE, PAGES, SEED, Trial, compare
 
 # Independent expected dimensions and precomputed floor/ceil YaRN boundaries.
 # R1 and V3 have identical attention geometry. Execute that case once.
@@ -178,7 +179,7 @@ def main():
               "flashinfer": version("flashinfer-python"), "seed": SEED, "max_rel_l2": MAX_REL_L2,
               "tp": 1, "pages": PAGES, "page_size": PAGE, "chunk": CHUNK,
               "scope": "Synthetic BF16 single-layer attention with proxy IDs, long positions projection only"}
-    try:
+    with gpu_report(args.out, report):
         require(DEEPSEEK_R1 == DEEPSEEK_V3, "unexpected R1 attention geometry")
         require(report["flashinfer"].split("+")[0] == "0.5.3", "requires FlashInfer 0.5.3")
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
@@ -192,13 +193,6 @@ def main():
             with closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
                 exercise(driver, case, name)
             case["passed"] = True
-        report["passed"] = True
-    except Exception as exc:
-        report["error"] = str(exc)
-        raise
-    finally:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":
