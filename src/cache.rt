@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{ledger, pages, prefix};
+use crate::{ledger, pages, prefix, row};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -70,12 +70,37 @@ impl Pool {
         if !recycle {
             return (decide, false);
         }
-        for &p in &r.table {
+        self.recycle(&r.table);
+        (decide, true)
+    }
+
+    fn recycle(&mut self, table: &[usize]) {
+        for &p in table {
             if self.refs[p] == 0 && self.keys[p].is_empty() {
                 self.free.push(p);
             }
         }
-        (decide, true)
+    }
+
+    pub fn complete(
+        &mut self, r: &mut crate::Request, completed: u64, eos: bool, room: bool,
+    ) -> (u8, bool, bool, bool) {
+        let start = r.ready;
+        let decision = row::complete(
+            &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
+            r.demand, &mut r.cancelled, &mut r.ticket, completed, &mut r.left, &mut r.ready,
+            r.issued, r.tokens.len(), eos, room,
+        );
+        assert!(decision.0 <= 5, "invalid row or ledger on matching receipt");
+        // No allocation or other observer between logical release and edge
+        // installation. Retired private pages reach the free list only below.
+        if r.ready > start {
+            self.install(&r.table, &r.tokens, start, r.ready, decision.3);
+        }
+        if decision.3 {
+            self.recycle(&r.table);
+        }
+        decision
     }
 
     // The caller has authenticated the scrub grant. Transfer the certified
@@ -177,6 +202,10 @@ impl Pool {
     /// Publish only complete, acknowledged pages. If two cold writers race
     /// for an edge, the second keeps a private suffix until retirement.
     pub fn publish(&mut self, table: &[usize], tokens: &[u32], start: usize, end: usize) {
+        self.install(table, tokens, start, end, false);
+    }
+
+    fn install(&mut self, table: &[usize], tokens: &[u32], start: usize, end: usize, retired: bool) {
         for j in start / self.width..end / self.width {
             let parent = if j == 0 { self.refs.len() } else { table[j - 1] };
             if j > 0 && self.keys[parent].is_empty() {
@@ -189,7 +218,8 @@ impl Pool {
                 }
             }
             let p = table[j];
-            assert!(self.keys[p].is_empty() && self.refs[p] == 1);
+            assert!(self.keys[p].is_empty());
+            assert_eq!(self.refs[p], if retired { 0 } else { 1 });
             self.keys[p].extend_from_slice(key);
             self.parent[p] = parent;
             self.next[parent].push(p);

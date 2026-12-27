@@ -16,6 +16,7 @@ mod protocol;
 mod rank_gate;
 mod rank_native;
 mod reactor;
+mod row;
 mod spec_batch;
 mod spec_gate;
 mod spec_native;
@@ -56,13 +57,20 @@ struct Scheduler {
 
 impl Request {
     fn prepare(&mut self, pool: &mut cache::Pool, chunk: usize) {
-        let n = lifecycle::chunk(self.tokens.len() - self.ready, chunk);
-        assert!(n > 0);
-        self.issued = self.ready + n;
+        self.issued = row::extent(self.ready, self.tokens.len(), chunk);
+        assert!(self.issued > self.ready);
         while self.table.len() * pool.width < self.issued {
             pool.allocate(&mut self.table, self.demand);
         }
         assert!(self.table.len() <= self.demand);
+    }
+
+    fn issue(&mut self, pool: &cache::Pool, serial: &mut u64) {
+        assert!(row::issue(
+            self.cancelled, &mut self.ticket, serial, self.left, self.ready, self.issued,
+            self.tokens.len(), pool.width, self.table.len(), self.demand,
+            pool.pinned, pool.committed, pool.refs.len(),
+        ));
     }
 }
 
@@ -148,16 +156,15 @@ impl Scheduler {
                 continue;
             }
             assert!(!r.cancelled && r.ticket == 0);
-            self.serial += 1;
-            r.ticket = self.serial;
             r.lane = lane;
             count += 1;
             if lane >= 3 {
                 assert_eq!(r.pending, lane);
                 r.pending = 0;
-                continue;
+            } else {
+                r.prepare(&mut self.pool, self.chunk);
             }
-            r.prepare(&mut self.pool, self.chunk);
+            r.issue(&self.pool, &mut self.serial);
         }
         count
     }
@@ -179,43 +186,19 @@ impl Scheduler {
 
     // 0: intermediate chunk, 1: token, 2: last token, 3: cancelled, 4: EOS, 5: stale.
     fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool, room: bool)
-        -> (u8, bool, bool, bool)
+        -> (u8, bool, bool)
     {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
-            return (5, false, false, false);
+            return (5, false, false);
         };
         let r = &mut self.active[i];
-        // A prefix hit may be admitted but not issued, with ready > issued.
-        if r.ticket == 0 {
-            return (5, false, false, false);
+        let (code, publish, terminal, recycle) = self.pool.complete(r, ticket, eos, room);
+        if recycle {
+            self.active.remove(i);
+        } else if publish {
+            r.tokens.push(token);
         }
-        let (pending, left, final_chunk) =
-            progress::advance(r.tokens.len() - r.ready, r.left, r.issued - r.ready);
-        let action = stream_gate::settle(r.ticket, ticket, r.cancelled, r.left, final_chunk, eos, room);
-        if action.0 == 5 {
-            return action;
-        }
-        if action.0 == 3 {
-            assert!(!self.retire(i, ticket));
-            return action;
-        }
-        self.pool.publish(&r.table, &r.tokens, r.ready, r.issued);
-        r.ready = r.issued;
-        if action.0 == 2 || action.0 == 4 {
-            assert!(self.retire(i, ticket));
-            return action;
-        }
-        r.ticket = 0;
-        if action.0 == 0 {
-            assert_eq!(r.tokens.len() - r.ready, pending);
-            return action;
-        }
-        assert_eq!(action.0, 1);
-        assert_eq!(r.left - 1, left);
-        r.left = left;
-        r.tokens.push(token);
-        assert_eq!(r.tokens.len() - r.ready, pending);
-        action
+        (code, publish, terminal)
     }
 }
 

@@ -13,6 +13,8 @@ the calling protocol. Their composition needs tests and review.
 | `ledger::reserve` | Measure overlap on the real reference slice. Pin exactly the distinct prefix members and charge demand less the already pinned overlap, within capacity. | Bind the table to the requested prefix, supply the true demand and install the admitted row. |
 | `ledger::grow` | Append exactly one previously unpinned page to the actual row, keeping commitments fixed. Preserve valid table membership and the remaining demand of peers. | Use the owning row and demand. Detach any old radix entry before allocation. |
 | `ledger::close` | Decide the first Stop once. Retain issued work or immediately retire an idle row. A matching terminal receipt consumes the ticket and releases the table and its unused suffix together. A stopped row makes no second terminal decision. | Select the actual admitted row, authenticate the terminal receipt and physical quiescence, then apply the decision and update the free list. |
+| `row::issue` | Check a live funded extent and bind the next serial to an idle row. | Preserve the global serial frontier, table identity and demand. |
+| `row::complete` | Classify an ordinary receipt, fence publication and consume the ticket. A late reply cannot install a prefix, publish a token or repeat a terminal. When a token would overflow the stream, the row retires on that receipt. | Authenticate the device, keep the same row, table and extent and supply accurate stream credit. Apply each returned decision once. |
 | `ledger::retract` | For a matching nonzero ticket, check the cleared interval against the page geometry and release exactly the single-reader suffix. Commitments stay fixed while the removed pins become future demand. | Authenticate the cleanup grant, private ownership and quiescence. Truncate the table and return those pages to the free list once. |
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
@@ -71,12 +73,19 @@ same page with a reference count of two. After one reader retires, the
 page still has a positive count. Checking only the table would allow a
 second release to steal the remaining pin. The spent row rejects it.
 
-This is a per-row guarantee. The Rust-dialect caller still serializes
-access, supplies fresh tickets and coherent row identities, selects
-terminal events using the stream or speculative gate, and handles
-publication, removal and reuse. It must honor the worker's completion
-fence and keep peer actions consistent with the row. No theorem here
-connects all concurrent requests or establishes physical quiescence.
+The [composition proofs](../src/row.rt) call the production transitions.
+One starts with a funded row. The other reserves a possibly shared prefix
+and grows one private page before dispatch. Both cover Stop followed by
+an old, a matching and a duplicate receipt. The latter trace restores the
+original difference between commitments and pins. These traces exclude
+intervening peer changes and assume the matching receipt arrives.
+
+The Rust-dialect caller selects the row and keeps its page table coherent.
+In the same exclusive turn it installs authorized edges after logical
+release and before returning pages to the free list. No observer or
+allocator may run in that interval. Intermediate PD and HiCache receipts
+and speculative settlement have separate gates. Their composition across
+requests and physical quiescence remain outside this proof.
 
 The following liveness argument still depends on the caller. A table's locked
 prefix includes its ancestors, so a pinned descendant cannot trap an
@@ -96,6 +105,17 @@ A hung GPU can therefore block progress. The service has no worker recovery
 protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
+
+The [live row and composition proofs](../docs/build.md) passed with
+Rattle `3237c1496`. In `formal9D` and `formal9E` the executable matched
+its verdict byte for byte at SHA-256
+`d6b72c12e05a66a6ee294496a8af530619f3d3205d09cc491cc6cf9defb98e42`.
+The five new negative controls in `tools/mutations.sh` failed on the
+intended clauses, including a change that makes the admission trace
+always return false. Restoring the source restored the original binary.
+The checked Linux host passed 432 bounded fork histories, seeds 0–31
+and a mock HTTP run with 138 terminals, 131 cancellations and seven stale
+replies. No pins, commitments or outstanding requests remained.
 
 The x86-64 Linux host with checked row closure matched its Rattle verdict at
 SHA-256 `f70596b3cea926c57941e82b51b06b3ced6407aee7ce5af719b46e19cf308960`.

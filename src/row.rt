@@ -1,0 +1,307 @@
+#![dialect(Rattle)]
+
+//! The live scheduler owns the row and serializes its mutations. Each ordinary
+//! launch gets one ticket. Only a quiescent receipt may return that ticket.
+
+use crate::{ledger, lifecycle, progress, stream_gate};
+
+ghost { from native.List use get_elem? };
+
+/// Zero denies an empty or out-of-bounds forward.
+#[total]
+pub fn extent(ready: usize, stored: usize, budget: usize) -> usize
+    ensures empty { (stored ≤ ready) ⊎ (budget ≡ 0) → result ≡ 0 }
+    ensures span {
+        ready < stored → 0 < budget →
+        (result ≡ ready + min (stored - ready) budget) × (ready < result) × (result ≤ stored)
+    }
+{
+    if ready >= stored || budget == 0 {
+        return 0;
+    }
+    ready + lifecycle::chunk(stored - ready, budget)
+}
+
+/// Bind the submitted extent and its funded page table to a fresh ticket.
+/// A pending PD copy reuses the extent but never the compute ticket.
+#[total]
+pub fn issue(
+    closed: bool, ticket: &mut u64, serial: &mut u64, left: usize,
+    ready: usize, issued: usize, stored: usize, width: usize, used: usize,
+    demand: usize, pinned: usize, committed: usize, capacity: usize,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((closed ≡ false) × (ticket.old ≡ 0) ×
+        (serial.old < types.page-MAX) × (0 < left) × (ready < issued) × (issued ≤ stored) ×
+        (0 < width) × (used ≡ 1 + (issued - 1) / width) ×
+        specs.funded capacity pinned committed used demand)
+    }
+    ensures coverage { result ≡ true → (issued ≤ used * width) × ((used - 1) * width < issued) }
+    ensures fresh {
+        result ≡ true → (ticket.new ≡ serial.old + 1) × (serial.new ≡ ticket.new) ×
+        (serial.old < ticket.new)
+    }
+    ensures held { result ≡ false → (serial.new ≡ serial.old) × (ticket.new ≡ ticket.old) }
+{
+    if closed || *ticket != 0 || *serial == crate::page::MAX || left == 0 ||
+        ready >= issued || issued > stored || !ledger::span(issued, width, used) {
+        return false;
+    }
+    if used > demand || used > pinned || pinned > committed || committed > capacity ||
+        demand - used > committed - pinned {
+        return false;
+    }
+    *serial += 1;
+    *ticket = *serial;
+    true
+}
+
+/// Return (code, publish token, retire row, remaining output budget).
+/// Code 5 is stale, 6 is an internal invariant violation. Check the ticket
+/// first since a newly admitted prefix can have ready > issued.
+#[total]
+fn classify(
+    current: u64, completed: u64, closed: bool, left: usize, ready: usize,
+    issued: usize, stored: usize, eos: bool, room: bool,
+) -> (u8, bool, bool, usize)
+    ensures stale {
+        (current ≡ 0) ⊎ (current ≢ completed) → result ≡ (5, false, false, left)
+    }
+    ensures exact {
+        (result.0 ≤ 4) ↔ ((0 < current) × (current ≡ completed) ×
+        (0 < left) × (ready < issued) × (issued ≤ stored))
+    }
+    ensures late { result.0 ≤ 4 → closed ≡ true → result ≡ (3, false, true, left) }
+    ensures chunk {
+        result.0 ≤ 4 → closed ≡ false → issued < stored → result ≡ (0, false, false, left)
+    }
+    ensures stop {
+        result.0 ≤ 4 → closed ≡ false → issued ≡ stored → eos ≡ true →
+        result ≡ (4, false, true, left)
+    }
+    ensures last {
+        result.0 ≤ 4 → closed ≡ false → issued ≡ stored → eos ≡ false → left ≡ 1 →
+        result ≡ (2, room, true, left)
+    }
+    ensures more {
+        result.0 ≤ 4 → closed ≡ false → issued ≡ stored → eos ≡ false → 1 < left →
+        result ≡ (1, room, not room, left - 1)
+    }
+{
+    if current == 0 || current != completed {
+        return (5, false, false, left);
+    }
+    if left == 0 || ready >= issued || issued > stored {
+        return (6, false, false, left);
+    }
+    let (_, next, final_chunk) = progress::advance(stored - ready, left, issued - ready);
+    let (code, publish, terminal, _) =
+        stream_gate::settle(current, completed, closed, left, final_chunk, eos, room);
+    let remaining = if code == 1 { next } else { left };
+    (code, publish, terminal || closed, remaining)
+}
+
+/// Consume a matching receipt once. Return (code, publish token, decide
+/// terminal, recycle row). A slow stream drains here on the same receipt.
+/// Only an increase of ready authorizes installing new prefix edges.
+#[total]
+pub fn complete(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+    closed: &mut bool, ticket: &mut u64, completed: u64, left: &mut usize,
+    ready: &mut usize, issued: usize, stored: usize, eos: bool, room: bool,
+) -> (u8, bool, bool, bool)
+    ensures stale {
+        (ticket.old ≡ 0) ⊎ (ticket.old ≢ completed) → result ≡ (5, false, false, false)
+    }
+    ensures rejected {
+        4 < result.0 → (result.1 ≡ false) × (result.2 ≡ false) × (result.3 ≡ false) ×
+        (closed.new ≡ closed.old) × (ticket.new ≡ ticket.old) ×
+        (ready.new ≡ ready.old) × (left.new ≡ left.old)
+    }
+    ensures accepted {
+        0 < ticket.old → ticket.old ≡ completed → 0 < left.old → ready.old < issued →
+        issued ≤ stored → length ranks.old ≡ length refs.old →
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand →
+        specs.releasable refs.old table.now → result.0 ≤ 4
+    }
+    ensures consumed {
+        result.0 ≤ 4 → (0 < ticket.old) × (ticket.old ≡ completed) × (ticket.new ≡ 0) ×
+        (closed.new ≡ result.3) × (0 < left.old) × (ready.old < issued) × (issued ≤ stored)
+    }
+    ensures late {
+        result.0 ≤ 4 → closed.old ≡ true →
+        (result ≡ (3, false, false, true)) × (ready.new ≡ ready.old) × (left.new ≡ left.old)
+    }
+    ensures prefix {
+        result.0 ≤ 4 → closed.old ≡ false → ready.new ≡ issued
+    }
+    ensures chunk {
+        result.0 ≤ 4 → closed.old ≡ false → issued < stored →
+        (result ≡ (0, false, false, false)) × (left.new ≡ left.old)
+    }
+    ensures stop {
+        result.0 ≤ 4 → closed.old ≡ false → issued ≡ stored → eos ≡ true →
+        result ≡ (4, false, true, true)
+    }
+    ensures last {
+        result.0 ≤ 4 → closed.old ≡ false → issued ≡ stored → eos ≡ false → left.old ≡ 1 →
+        result ≡ (2, room, true, true)
+    }
+    ensures more {
+        result.0 ≤ 4 → closed.old ≡ false → issued ≡ stored → eos ≡ false → 1 < left.old →
+        result ≡ (1, room, not room, not room)
+    }
+    ensures continuing {
+        result.0 ≡ 1 → result.3 ≡ false → (left.new + 1 ≡ left.old) × (0 < left.new)
+    }
+    ensures held {
+        result.3 ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures charge {
+        result.3 ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    let (code, publish, retire, remaining) =
+        classify(*ticket, completed, *closed, *left, *ready, issued, stored, eos, room);
+    if code > 4 {
+        return (code, false, false, false);
+    }
+    if !retire {
+        *ticket = 0;
+        *ready = issued;
+        *left = remaining;
+        return (code, publish, false, false);
+    }
+    let (_, decide, recycle) = ledger::close(
+        refs, table, ranks, pinned, committed, demand, closed, ticket, false, completed,
+    );
+    if !recycle {
+        return (6, false, false, false);
+    }
+    if decide {
+        *ready = issued;
+    }
+    (code, publish, decide, true)
+}
+
+/// Proof harness only. Run the production transitions against one arbitrary
+/// row without intervening peer edits. No receipt can be lost between these
+/// calls. The host still has to deliver the real quiescent acknowledgement.
+#[total]
+pub fn cancel_trace(
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize,
+    frontier: u64, previous: u64, left: usize, start: usize, issued: usize,
+    stored: usize, width: usize, eos: bool, room: bool,
+) -> bool
+    ensures finishes {
+        frontier < types.page-MAX → 0 < left → start < issued → issued ≤ stored →
+        0 < width → length table.now ≡ 1 + (issued - 1) / width →
+        length ranks.old ≡ length refs.old →
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand →
+        specs.releasable refs.old table.now → result ≡ true
+    }
+    ensures held {
+        result ≡ false → (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures once {
+        result ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
+        (committed.new ≤ committed.old) ×
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    let mut serial = frontier;
+    let mut ticket = 0u64;
+    let mut closed = false;
+    let mut remaining = left;
+    let mut ready = start;
+    if !issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
+              table.len(), demand, *pinned, *committed, refs.len()) {
+        return false;
+    }
+    let sent = ticket;
+    let stopped = ledger::close(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+    );
+    prove! { stopped ≡ (true, true, false) };
+    let old = if previous < sent { previous } else { frontier };
+    let stale = complete(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
+        old, &mut remaining, &mut ready, issued, stored, eos, room,
+    );
+    prove! { stale ≡ (5, false, false, false) };
+    prove! { (closed ≡ true) × (ticket ≡ sent) × (ready ≡ start) × (remaining ≡ left) };
+    let late = complete(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
+        sent, &mut remaining, &mut ready, issued, stored, eos, room,
+    );
+    if !late.3 {
+        return false;
+    }
+    prove! { late ≡ (3, false, false, true) };
+    let duplicate = complete(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
+        sent, &mut remaining, &mut ready, issued, stored, eos, room,
+    );
+    prove! { duplicate ≡ (5, false, false, false) };
+    prove! { (closed ≡ true) × (ticket ≡ 0) × (ready ≡ start) × (remaining ≡ left) };
+    true
+}
+
+/// Proof harness on scratch state. Admit an arbitrary prefix, append one
+/// fresh page and exercise the cancellation trace. The retiring writer
+/// must restore the original reservation debt even when it shares pages.
+#[total]
+pub fn admission_trace(
+    refs: &mut [usize], table: &mut Vec<usize>, ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize, page: usize,
+    frontier: u64, previous: u64, left: usize, start: usize, stored: usize,
+    budget: usize, width: usize, eos: bool, room: bool,
+) -> bool
+    ensures finishes {
+        frontier < types.page-MAX → 0 < left → start < stored → 0 < budget → 0 < width →
+        length table.old ≡ (start + min (stored - start) budget - 1) / width →
+        length ranks.old ≡ length refs.old → length table.old < demand →
+        specs.eligible refs.old table.old types.pages-MAX_REFS →
+        specs.overlap refs.old table.old ≤ pinned.old → pinned.old ≤ committed.old →
+        committed.old + (demand - specs.overlap refs.old table.old) ≤ length refs.old →
+        page < length refs.old → get_elem? refs.old page ≡ Some 0 →
+        ((i : ℕ) → i < length table.old → get_elem? table.old i ≢ Some page) →
+        result ≡ true
+    }
+    ensures balance {
+        result ≡ true → (table.new ≡ table.old ++ [ page ]) ×
+        (pinned.new ≤ committed.new) × (committed.new ≤ length refs.new) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new)
+    }
+{
+    let issued = extent(start, stored, budget);
+    if issued == 0 || left == 0 || frontier == crate::page::MAX {
+        return false;
+    }
+    if !ledger::reserve(refs, table, ranks, pinned, committed, demand) {
+        return false;
+    }
+    if !ledger::grow(refs, table, pinned, *committed, demand, page) {
+        return false;
+    }
+    if !ledger::span(issued, width, table.len()) {
+        return false;
+    }
+    let retired = cancel_trace(
+        refs, table, ranks, pinned, committed, demand, frontier, previous,
+        left, start, issued, stored, width, eos, room,
+    );
+    prove! { retired ≡ true };
+    retired
+}

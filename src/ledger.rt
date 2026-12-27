@@ -262,7 +262,7 @@ pub fn close(
 /// Verify that the retained prefix and submitted extent round to exactly
 /// the supplied page boundaries, including a partially retained last page.
 #[total]
-fn span(tokens: usize, width: usize, count: usize) -> bool
+pub fn span(tokens: usize, width: usize, count: usize) -> bool
     ensures exact {
         (result ≡ true) ↔ ((0 < width) × (tokens ≡ 0 → count ≡ 0) ×
         (0 < tokens → count ≡ 1 + (tokens - 1) / width))

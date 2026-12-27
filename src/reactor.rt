@@ -258,7 +258,7 @@ impl Registry {
         let (id, ticket, token, eos) = row;
         let slot = self.clients.iter_mut().find(|c| c.id == Some(id) && !c.closing);
         let room = slot.as_ref().is_some_and(|c| c.frames.len() < FRAMES);
-        let (code, publish, terminal, cancel) = s.complete(id, ticket, token, eos, room);
+        let (code, publish, terminal) = s.complete(id, ticket, token, eos, room);
         if code == 5 {
             self.stale += 1;
             return;
@@ -269,9 +269,6 @@ impl Registry {
         let client = slot.expect("missing live stream");
         if publish {
             client.queue(wire::event(id, token), false);
-        }
-        if cancel {
-            assert!(s.cancel(id));
         }
         if terminal {
             let reason = match code {

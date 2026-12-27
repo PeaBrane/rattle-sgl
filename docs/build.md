@@ -75,6 +75,39 @@ two chunks, cancels an in-flight request and checks every reply, including
 the final pool counters. The scheduler's total helpers have explicit
 contracts. Rust-dialect orchestration and its IO still need behavioral tests.
 
+### Ordinary row lifecycle
+
+The same [row transitions](../src/row.rt) run in the pipe and HTTP hosts.
+After [reservation and page growth](../src/ledger.rt), `row::issue`
+checks the funded page count and submitted extent before assigning the next
+ticket. A Stop uses `ledger::close` and leaves outstanding work pinned.
+`row::complete` classifies the receipt, consumes the matching ticket and
+decides token publication, terminal delivery and retirement together.
+When a token would exceed the stream budget, the same receipt retires the
+row. A matching receipt after Stop can release the row but cannot authorize
+a token, a cache edge or a second terminal. An old ticket has no effect.
+
+Two proof harnesses call the production functions. `row::admission_trace`
+reserves a prefix that can include shared pages and grows its table by one
+fresh private page. It checks that after cancellation the difference between
+committed and pinned slots returns to its original value. Its inner trace,
+`row::cancel_trace`, works on any funded row with a valid table. It issues
+work, requests Stop, injects an older receipt and then delivers the matching
+receipt twice. The intermediate assertions check that Stop keeps the ticket
+and stale work cannot advance the prefix. Only the first matching receipt
+retires the row, releasing one reference per table entry and the outstanding
+reservation. The harnesses supply the receipts and exclude intervening peer
+edits.
+
+The host still selects the request, supplies its actual table and stream
+credit, and authenticates physical quiescence. Under exclusive access to the
+pool it installs newly authorized prefix edges before returning any retired
+slots to the free list. It also appends tokens and writes stream frames.
+These host actions, queue fairness, consistency across different rows and
+eventual worker completion remain outside the row contracts. HiCache DMA
+uses a separate page ticket and speculative rounds have their own commit
+path.
+
 Keep `inputs.sha256`, `outputs.sha256`, `sgl.verdict`, the build log and the
 exit files with the executable. A failed run leaves its diagnostics in the
 output directory. Choose another directory to retry.
@@ -114,6 +147,11 @@ syntax error, wrong goal or unexpected success fails the run.
 | Leave unused demand charged on retirement | `ledger-retire` | `returns-clause-charge` |
 | Forget an in-flight Stop | `ledger-close` | `returns-then-outstanding-clause-once` |
 | Keep a spent ticket after retirement | `ledger-close` | `returns-clause-consumed` |
+| Reissue the previous serial at dispatch | `row-issue` | `returns-clause-fresh` |
+| Keep generating after stream credit runs out | `row-classify` | `returns-clause-more` |
+| Advance the cache prefix on a late receipt after Stop | `row-complete` | `returns-clause-late` |
+| Return a second terminal while retiring a stopped row | `row-complete` | `returns-clause-late` |
+| Return failure for every admissible trajectory | `row-admission_trace` | `returns-clause-finishes` |
 | Accept a stale suffix cleanup ticket | `ledger-retract` | `returns-clause-exact` |
 | Return a suffix held by another reader | `ledger-last_readers` | `loop-i-preserved` |
 | Fail to restore reservation credit after rollback | `ledger-retract` | `returns-clause-charge` |

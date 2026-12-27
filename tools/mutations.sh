@@ -73,6 +73,26 @@ check_rejection replayable_release ledger \
     '    *ticket = 0;' \
     '    *ticket = completed;' \
     ledger-close returns-clause-consumed
+check_rejection reused_ticket row \
+    '    *ticket = *serial;' \
+    '    *ticket = *serial - 1;' \
+    row-issue returns-clause-fresh
+check_rejection stranded_slow_row row \
+    '    (code, publish, terminal || closed, remaining)' \
+    '    (code, publish, code > 1, remaining)' \
+    row-classify returns-clause-more
+check_rejection late_prefix row \
+    '    if decide {' \
+    '    if !decide {' \
+    row-complete returns-clause-late
+check_rejection repeated_terminal row \
+    '    (code, publish, decide, true)' \
+    '    (code, publish, true, true)' \
+    row-complete returns-clause-late
+check_rejection vacuous_admission row \
+    '    retired' \
+    '    false' \
+    row-admission_trace returns-clause-finishes
 check_rejection wrong_rank rank_gate \
     '    if expected == 0 || expected != received || lane != rank || rank > 1 {' \
     '    if expected == 0 || expected != received || rank > 1 {' \

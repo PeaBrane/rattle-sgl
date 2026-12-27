@@ -120,8 +120,7 @@ impl HiCache {
             }
             r.lane = lane;
             if lane == COMPUTE {
-                *serial += 1;
-                r.ticket = *serial;
+                r.issue(pool, serial);
             } else {
                 let gpu = *r.table.last().unwrap();
                 assert_eq!(pool.refs[gpu], 1);
