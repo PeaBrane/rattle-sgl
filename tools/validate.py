@@ -40,7 +40,10 @@ def cpu(files, seeds):
                   ("tests.chat", ["--binary", "./sgl"]),
                   ("unittest", ["tests.kv_observation", "tests.test_compute_worker"]),
                   ("tests.reactor", ["--binary", "./sgl"]),
-                  ("tests.reactor_worker", ["--binary", "./sgl"])]
+                  ("tests.reactor_worker", ["--binary", "./sgl"]),
+                  ("tests.pd_reactor", ["--binary", "./sgl"]),
+                  ("tests.pd_qwen", ["--binary", "./sgl", "--model", "mock", "--out", "pd.json",
+                                     "--deadline", "135"])]
         if "route" in files:
             (root / "route").chmod(0o700)
             checks = [("protocols.route.test_index", ["./route"]), ("tests.routing", ["./sgl", "./route"])]
@@ -71,16 +74,20 @@ def gpu(files, mode):
             with (results / "host.txt").open("w") as log:
                 subprocess.run(["bash", "host_preflight.sh"], cwd=d, stdout=log, check=True)
         model = "-"
-        if not mode.startswith("radix"):
+        if mode != "mla" and not mode.startswith("radix"):
             model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
         cmd = ["tests.gpu_correctness", model] if mode == "gpu" else ["bench.run", model, mode]
-        if mode in {"native", "native-eight", "native-tickets"}:
+        if mode in {"native", "native-eight", "native-tickets", "resources"}:
             (root / "front").chmod(0o700)
             cmd = ["bench.native_run", model, {"native-eight": "8", "native-tickets": "tickets"}.get(mode, "1")]
+            if mode == "resources":
+                cmd = ["bench.resource_run", model]
         if mode == "reactor":
             cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
+        if mode == "mla":
+            cmd = ["tests.mla", "--binary", "./sgl", "--out", "results/mla.json"]
         if mode == "tier":
             for binary in ("route", "hicache"):
                 (root / binary).chmod(0o700)
@@ -98,6 +105,7 @@ def gpu(files, mode):
 @app.function(image=gpu_image.add_local_file(__file__, "/root/validate.py"), gpu="L4:2",
               cpu=(4, 8), memory=(16384, 24576), timeout=600, retries=0, max_containers=1)
 def hybrid(files, mode):
+    started = time.monotonic()
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         for name, data in files.items():
@@ -112,19 +120,29 @@ def hybrid(files, mode):
                             "--format=csv"], check=True, stdout=output)
         command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
                    "--nproc-per-node=2", "-m", "tests.hybrid_lab", "./sgl"]
-        if mode == "pd":
+        if mode in {"pd", "split"}:
             from huggingface_hub import snapshot_download
 
-            (root / "pd").chmod(0o700)
             model = snapshot_download("Qwen/Qwen3-0.6B", revision=MODEL,
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
-            command = [sys.executable, "-m", "tests.disagg", model, "./sgl", "./pd"]
+            if mode == "split":
+                budget = max(1, int(510 - (time.monotonic() - started)))
+                command = [sys.executable, "-m", "tests.pd_qwen", "--binary", "./sgl",
+                           "--model", model, "--out", "results/pd.json", "--deadline", str(budget)]
+            else:
+                (root / "pd").chmod(0o700)
+                command = [sys.executable, "-m", "tests.disagg", model, "./sgl", "./pd"]
         elif mode == "ranks":
             (root / "ranks").chmod(0o700)
             command[-2:] = ["tests.ranks", "./sgl", "./ranks"]
-        result = subprocess.run(command, cwd=d, timeout=555)
-        code = result.returncode
+        try:
+            code = subprocess.run(command, cwd=d, timeout=budget + 40 if mode == "split" else 555).returncode
+        except subprocess.TimeoutExpired:
+            if mode != "split":
+                raise
+            code = 124
+            (results / "timeout.txt").write_text("split test exceeded its cleanup deadline\n")
         if not code and mode == "pd":
             code = worker_test(root, model, mode)
         return code, {str(f.relative_to(results)): f.read_bytes()
@@ -150,7 +168,12 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
              for f in (root/pkg).glob("*.py")}
     files["sgl"] = checked(Path(binary))
-    if mode in {"native", "native-eight", "native-tickets"}:
+    if mode == "mla":
+        files = {name: files[name] for name in (
+            "sgl", "serving/__init__.py", "serving/driver.py", "serving/mla.py",
+            "tests/__init__.py", "tests/mla.py",
+        )}
+    if mode in {"native", "native-eight", "native-tickets", "resources"}:
         if not frontend or not guards:
             raise ValueError("native requires a release frontend and host guards")
         files["front"] = Path(frontend).read_bytes()
@@ -207,7 +230,7 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     if mode in {"cpu", "route"}:
         code = cpu.remote(files, seeds)
     else:
-        runner = hybrid if mode in {"hybrid", "pd", "ranks"} else gpu
+        runner = hybrid if mode in {"hybrid", "pd", "split", "ranks"} else gpu
         code, evidence = runner.remote(files, mode)
         for name, blob in evidence.items():
             (folder/name).parent.mkdir(parents=True, exist_ok=True)

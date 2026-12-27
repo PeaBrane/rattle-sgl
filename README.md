@@ -38,7 +38,8 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 [Nemotron 3 Nano 30B chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
 [Qwen3 Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) ·
 [Deployment and validation](demo/README.md) ·
-[Synthetic TP2 hybrid test](docs/hybrid-lab.md)
+[Synthetic TP2 hybrid test](docs/hybrid-lab.md) ·
+[DeepSeek-V3 attention test](docs/mla.md)
 
 The public demo runs a checked Rattle scheduler with native Transformers
 on free ZeroGPU. The default Nemotron replays full history each turn.
@@ -51,8 +52,10 @@ Dynamo's HTTP, OpenEngine gRPC, rendering and tokenizer libraries.
 For a Dynamo deployment, the [Rust worker](docs/dynamo.md) registers the
 same token host and publishes its acknowledged cache pages. Both builds
 use the [same Rust client](native/host/client.rs) for generation and
-cancellation. Python runs the model plugin. HiCache, disaggregated
-prefill/decode and speculation still use the separate asyncio adapter.
+cancellation. The [split host](docs/disagg.md) runs the same Rattle
+registry and scheduler across two GPUs. Python runs the model and
+physical copy operations. The original single-slot workers remain
+separate reference configurations.
 
 | Serving path | What it exercises |
 | --- | --- |
@@ -60,15 +63,19 @@ prefill/decode and speculation still use the separate asyncio adapter.
 | [Dynamo](docs/dynamo.md) | Rust registration and [KV publication](docs/kv-events.md). Stock Dynamo 1.8 served Qwen3-0.6B chat, JSON and SSE on one L4. A controlled worker exercises cancellation and eviction. |
 | [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
+| [Concurrent prefill and decode](docs/disagg.md) | Rattle dispatches four independent lanes, orders copies, fences cancellation and gates shared page publication. |
 | [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
 | [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, separate from chat serving |
 
 Start with [the checked Linux build](docs/build.md), then run the
 [CPU regressions](docs/regressions.md) or [local streaming API](docs/http.md).
 The same scheduler drives the checksum mock and real GPU executor.
-The [measurement notes](notes/measurements.md) separate a matched
-next-token microbenchmark from a failed longer comparison and the
-earlier inconclusive streaming runs against SGLang 0.5.6.post2.
+On one L4, the single-engine stack served **1.29× the request rate of
+SGLang 0.5.6.post2** with one client extracting eight-digit order numbers.
+Both engines gave the correct answer for all 768 timed messages and
+reused 384 prompt tokens per request. The [measurement notes](notes/measurements.md)
+cover the setup, a separate failed continuation comparison and the
+inconclusive streaming results. Chat throughput remains open.
 See the [protocol results](notes/protocols.md) for checked properties,
 hardware evidence and remaining limits, and the [roadmap](notes/roadmap.md)
 for future targets. The public Space serves chat only.
@@ -93,6 +100,7 @@ directory for each trial. GPU runs download the model inside the remote job.
 ```sh
 modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu
 modal run tools/validate.py --binary "$BINARY" --mode gpu --out results/logits
+modal run tools/validate.py --binary "$BINARY" --mode split --out results/split
 modal run tools/validate.py --binary "$BINARY" --mode http --out results/http
 ```
 

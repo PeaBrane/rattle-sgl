@@ -28,10 +28,31 @@ tensors, allocator, streams and graphs. Prefer existing kernels and native
 bindings to project-specific C++. The measure of progress is how many
 decisions on one real request preserve the same checked invariant.
 
+## Migration priorities
+
+1. Integrate optional modes in the [Rattle host](../docs/reactor.md).
+   Start with concurrent prefill, transfer and decode. Keep the old
+   single-slot workers as references while testing the same native loop
+   with controlled checksum devices and CUDA. Admit unrelated work
+   during HiCache copies, with separate residency, eviction and pins for
+   the host and device pools. Have Rattle retire each transfer ticket.
+   For speculation, commit a verified batch once and promote only its
+   accepted KV span. Discard the suffix before exposing tokens or tools.
+2. Move event reconciliation, replica state, request ownership and
+   cancellation forwarding into each Rattle frontend. Keep the worker
+   authoritative. Connect the checked rank protocol to batch dispatch and
+   retirement. Let Rattle decide which text and tool deltas can be published
+   while Rust libraries handle parsing and incremental detokenization.
+
+The order of preference for orchestration is checked Rattle, then native
+Rust. Keep Python for model plugins and test orchestration.
+
 ## Current checkpoint
 
-Real Qwen supports separate prefill/decode, asynchronous host copies and
-greedy n-gram speculation as independent single-request configurations.
+The integrated [split server](../docs/disagg.md) dispatches independent
+prefill, decode and copy batches. The original single-request Qwen
+configurations remain available as references for prefill/decode,
+asynchronous host copies and greedy n-gram speculation.
 The [native Dynamo worker](../docs/dynamo.md) currently supports the
 integrated, aggregated token host. Connecting the other modes to this
 same host and proving their shared retirement conditions remains open. A separate
@@ -61,6 +82,15 @@ acknowledgements. Before overcommitting, bound retractions and prevent
 them from repeatedly undoing the last progress of an older request.
 Exercise repeated prompts, exact fits, saturated queues and cancellation
 while transfers are in flight.
+
+The [DeepSeek-V3 attention test](../docs/mla.md) covers chunking, forks
+and decode with a packed compressed vector and rotary key. Extend it to
+transfers and recovery. Prioritize configurable MoE routing, MLA with
+YaRN, GQA normalization and partial rotary embeddings, and blockwise FP8.
+Follow with Gated DeltaNet, expert-parallel dispatch and combine, and
+sparse attention with explicit indexer lineage. Keep the checked layout,
+ownership and publication decisions separate from trusted kernel execution.
+Each model needs its own evidence for loading and generation.
 
 Target the text path of [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/config.json)
 with real weights. Pair full-attention KV pages with immutable recurrent
