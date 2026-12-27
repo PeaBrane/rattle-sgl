@@ -76,6 +76,14 @@ check_rejection false_contract pages \
     '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 1) × (get_elem? children.now p ≡ Some 0)' \
     pages-victim returns-clause-safe
 
+check_rejection mixed_copy_lane tier_gate \
+    '    if ticket == 0 || ticket != received || lane != received_lane || lane < 5 || lane > 7 {' \
+    '    if ticket == 0 || ticket != received || lane < 5 || lane > 7 {' \
+    tier_gate-ack returns-clause-fence
+check_rejection spec_busy spec_batch \
+    '        !quiet || cleared != required || until != end || accepted >= left {' \
+    '        cleared != required || until != end || accepted >= left {' \
+    spec_batch-settle returns-clause-consume
 check_positive restored
 cmp -- "$scratch/baseline.verdict" "$binary"
 publish_checked

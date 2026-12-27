@@ -29,7 +29,7 @@ class Lane:
         assert config == (magic, PAGES, WIDTH, LIMIT), config
         self.source = source
         self.destination = destination
-        link.sendall(b"RDY2")
+        link.sendall(b"RDY3" + bytes([1]) * 16)
 
     def batch(self, expected_count):
         count, = COUNT.unpack(self.reader.read(COUNT.size))
@@ -300,10 +300,10 @@ def run(binary):
         )
         try:
             prefill, decode = Mock(PAGES, WIDTH), Mock(PAGES, WIDTH)
-            p = Lane(stack, listeners[0], 0x50443001, prefill)
-            d = Lane(stack, listeners[1], 0x50443002, decode)
-            pd = Lane(stack, listeners[2], 0x50443003, prefill, decode)
-            dp = Lane(stack, listeners[3], 0x50443004, decode, prefill)
+            p = Lane(stack, listeners[0], 0x50443101, prefill)
+            d = Lane(stack, listeners[1], 0x50443102, decode)
+            pd = Lane(stack, listeners[2], 0x50443103, prefill, decode)
+            dp = Lane(stack, listeners[3], 0x50443104, decode, prefill)
             port = listen_port(process.stdout)
             wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
             history, shared = check_chunk_and_decode(port, p, d, pd, dp)

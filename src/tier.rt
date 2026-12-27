@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+use crate::{cache, page, pages, tier_gate, Request};
+use std::collections::HashMap;
+
+pub const COMPUTE: u8 = 5;
+pub const SPILL: u8 = 6;
+pub const RESTORE: u8 = 7;
+
+struct Flight {
+    gpu: usize,
+    cpu: usize,
+    key: u64,
+    source_generation: u64,
+    dest_generation: u64,
+    restore: bool,
+}
+
+pub struct HiCache {
+    // GPU page ownership lives in Pool. These records cover only the DMA
+    // lease of the request's private, pinned last page.
+    gpu: Vec<page::Page>,
+    cpu: Vec<page::Page>,
+    index: HashMap<Vec<u32>, usize>,
+    ages: Vec<u64>,
+    flights: HashMap<u64, Flight>,
+    spills: usize,
+    restores: usize,
+}
+
+impl HiCache {
+    pub fn new(gpu: usize, cpu: usize) -> Self {
+        Self {
+            gpu: vec![page::vacant(); gpu], cpu: vec![page::vacant(); cpu],
+            index: HashMap::new(), ages: vec![0; cpu], flights: HashMap::new(),
+            spills: 0, restores: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cpu.len()
+    }
+
+    pub fn metrics(&self) -> String {
+        format!(",\"dma\":{},\"cpu_cached\":{},\"spills\":{},\"restores\":{}",
+                self.flights.len(), self.index.len(), self.spills, self.restores)
+    }
+
+    pub fn endpoints(&self, ticket: u64) -> (usize, usize) {
+        let f = self.flights.get(&ticket).unwrap();
+        (f.gpu, f.cpu)
+    }
+
+    fn destination(&mut self) -> usize {
+        // Every CPU entry carries its entire prefix, so all are leaves.
+        // With at most eight rows and one batch per copy lane a victim exists.
+        let pins: Vec<usize> = self.cpu.iter().map(|p| (p.ticket != 0) as usize).collect();
+        let cpu = pages::victim(&pins, &vec![0; pins.len()], &self.ages).unwrap();
+        let key = self.cpu[cpu].key;
+        if key != 0 {
+            assert!(page::evict(&mut self.cpu[cpu], key));
+            self.index.retain(|_, slot| *slot != cpu);
+        }
+        self.ages[cpu] = 0;
+        cpu
+    }
+
+    fn launch(&mut self, gpu: usize, cpu: usize, restore: bool, serial: &mut u64) -> u64 {
+        let (src, dst) = if restore {
+            (&mut self.cpu[cpu], &mut self.gpu[gpu])
+        } else {
+            (&mut self.gpu[gpu], &mut self.cpu[cpu])
+        };
+        if !restore {
+            // A fresh opaque image ID. Only the full token vector is used for lookup.
+            assert!(page::seed(src, serial.checked_add(1).unwrap()));
+        }
+        let key = src.key;
+        let ticket = page::issue(src, dst, key, serial);
+        assert!(ticket > 0);
+        let f = Flight {
+            gpu, cpu, key, restore,
+            source_generation: src.generation, dest_generation: dst.generation,
+        };
+        assert!(self.flights.insert(ticket, f).is_none());
+        ticket
+    }
+
+    pub fn dispatch(
+        &mut self, lane: u8, active: &mut [Request], pool: &mut cache::Pool,
+        committed: usize, serial: &mut u64,
+    ) -> usize {
+        let width = pool.width;
+        let mut count = 0;
+        for r in active {
+            let remaining = r.tokens.len() - r.ready;
+            let cpu = if r.ticket == 0 && r.pending == 0 && r.ready % width == 0 && remaining > width {
+                self.index.get(&r.tokens[..r.ready + width]).copied()
+            } else {
+                None
+            };
+            if tier_gate::select(r.ticket, r.pending, remaining, width, cpu.is_some()) != lane {
+                continue;
+            }
+            assert!(!r.cancelled && r.ticket == 0);
+            if lane == RESTORE && self.cpu[cpu.unwrap()].ticket != 0 {
+                // A peer is already restoring this immutable source. Revalidate next batch.
+                continue;
+            }
+            if lane != SPILL {
+                // Stop at one page so no new edge becomes visible ahead of its copy.
+                r.prepare(pool, committed, width - r.ready % width);
+            }
+            r.lane = lane;
+            if lane == COMPUTE {
+                *serial += 1;
+                r.ticket = *serial;
+            } else {
+                let gpu = *r.table.last().unwrap();
+                assert_eq!(pool.refs[gpu], 1);
+                let slot = if lane == RESTORE { cpu.unwrap() } else { self.destination() };
+                r.ticket = self.launch(gpu, slot, lane == RESTORE, serial);
+                r.pending = 0;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// On rejection leave every ticket, generation, index entry and pin untouched.
+    pub fn acknowledge(
+        &mut self, r: &mut Request, width: usize, lane: u8, ticket: u64,
+        prediction: (u32, bool),
+    ) -> Option<bool> {
+        let full = r.issued % width == 0;
+        let cached = full && lane == COMPUTE && self.index.contains_key(&r.tokens[..r.issued]);
+        let (accept, spill, publish) =
+            tier_gate::ack(r.lane, lane, r.ticket, ticket, r.cancelled, full, cached);
+        if !accept {
+            return None;
+        }
+        if spill {
+            r.prediction = prediction;
+            r.pending = SPILL;
+            r.ticket = 0;
+            return Some(false);
+        }
+        if lane == COMPUTE {
+            r.prediction = prediction;
+            return Some(true);
+        }
+
+        assert_eq!(prediction, (0, false));
+        let f = self.flights.get(&ticket).unwrap();
+        assert_eq!(f.restore, lane == RESTORE);
+        assert_eq!(f.gpu, *r.table.last().unwrap());
+        let (src, dst) = if f.restore {
+            (&mut self.cpu[f.cpu], &mut self.gpu[f.gpu])
+        } else {
+            (&mut self.gpu[f.gpu], &mut self.cpu[f.cpu])
+        };
+        let prefix = &r.tokens[..r.issued];
+        // Two cold computations can finish together. Keep the first live
+        // CPU image, which may already be pinned by a concurrent restore.
+        let keep = publish && (f.restore || !self.index.contains_key(prefix));
+        assert!(page::finish(src, dst, f.key, ticket,
+                             f.source_generation, f.dest_generation, keep));
+        if !f.restore || keep {
+            assert!(page::evict(&mut self.gpu[f.gpu], f.key));
+        }
+        if keep {
+            self.ages[f.cpu] = ticket;
+            if f.restore {
+                self.restores += 1;
+                r.prediction = (0, false);
+            } else {
+                self.spills += 1;
+                assert!(self.index.insert(prefix.to_vec(), f.cpu).is_none());
+            }
+        }
+        self.flights.remove(&ticket);
+        Some(true)
+    }
+}

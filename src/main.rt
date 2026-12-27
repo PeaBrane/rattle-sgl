@@ -7,11 +7,16 @@ mod device;
 mod drain;
 mod handoff;
 mod lifecycle;
+mod page;
 mod pages;
 mod prefix;
 mod progress;
 mod reactor;
+mod spec_batch;
+mod spec_pipe;
 mod stream_gate;
+mod tier;
+mod tier_gate;
 mod wire;
 
 use std::fmt::Write as FmtWrite;
@@ -35,11 +40,27 @@ struct Request {
 
 struct Scheduler {
     pool: cache::Pool,
+    tier: Option<tier::HiCache>,
     waiting: Vec<Request>,
     active: Vec<Request>,
     limit: usize,
     chunk: usize,
     serial: u64,
+}
+
+impl Request {
+    fn prepare(&mut self, pool: &mut cache::Pool, committed: usize, chunk: usize) {
+        let n = lifecycle::chunk(self.tokens.len() - self.ready, chunk);
+        assert!(n > 0);
+        self.issued = self.ready + n;
+        while self.table.len() * pool.width < self.issued {
+            let next = admit::consume(pool.refs.len(), committed, pool.pinned)
+                .expect("missing reserved page");
+            self.table.push(pool.allocate());
+            assert_eq!(next, pool.pinned);
+        }
+        assert!(self.table.len() <= self.demand);
+    }
 }
 
 impl Scheduler {
@@ -134,6 +155,9 @@ impl Scheduler {
     // Lane zero is the aggregate device. Split lanes progress independently.
     fn dispatch(&mut self, lane: u8) -> usize {
         let committed = self.committed();
+        if let Some(tier) = &mut self.tier {
+            return tier.dispatch(lane, &mut self.active, &mut self.pool, committed, &mut self.serial);
+        }
         let mut count = 0;
         for r in &mut self.active {
             if lane != 0 && handoff::select(r.ticket, r.pending, r.prompt, r.ready) != lane {
@@ -149,16 +173,7 @@ impl Scheduler {
                 r.pending = 0;
                 continue;
             }
-            let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
-            assert!(n > 0);
-            r.issued = r.ready + n;
-            while r.table.len() * self.pool.width < r.issued {
-                let next = admit::consume(self.pool.refs.len(), committed, self.pool.pinned)
-                    .expect("missing reserved page");
-                r.table.push(self.pool.allocate());
-                assert_eq!(next, self.pool.pinned);
-            }
-            assert!(r.table.len() <= r.demand);
+            r.prepare(&mut self.pool, committed, self.chunk);
         }
         count
     }
@@ -221,10 +236,11 @@ fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
         let split = mode == "--serve-pd";
-        assert!(mode == "--serve" || split);
+        let hicache = mode == "--serve-hicache";
+        assert!(mode == "--serve" || split || hicache);
         let port: u16 = args.next().unwrap().parse().unwrap();
         let mut ports = Vec::new();
-        for _ in 0..if split { 4 } else { 1 } {
+        for _ in 0..if split { 4 } else if hicache { 3 } else { 1 } {
             let worker: u16 = args.next().unwrap().parse().unwrap();
             assert!(worker != 0 && !ports.contains(&worker));
             ports.push(worker);
@@ -236,12 +252,14 @@ fn main() {
         assert!(args.next().is_none());
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
+            tier: if hicache { Some(tier::HiCache::new(256, 512)) } else { None },
             limit: 8, chunk: 128, serial: 0,
         };
         let mut devices = Vec::new();
+        let mut incarnation = None;
         for (i, worker) in ports.into_iter().enumerate() {
-            let lane = if split { i as u8 + 1 } else { 0 };
-            devices.push(device::Device::connect(&scheduler, worker, lane));
+            let lane = if hicache { tier::COMPUTE + i as u8 } else if split { i as u8 + 1 } else { 0 };
+            devices.push(device::Device::connect(&scheduler, worker, lane, &mut incarnation));
         }
         reactor::run(scheduler, port, devices, events);
         return;
@@ -254,10 +272,12 @@ fn main() {
     assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
+        tier: None,
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();
     let mut payload = Vec::new();
+    let mut speculative = None;
     loop {
         input.clear();
         if reader.read_line(&mut input).unwrap() == 0 { break; }
@@ -290,14 +310,32 @@ fn main() {
                 let id = words.next().unwrap().parse().unwrap();
                 out.push(if scheduler.cancel(id) { '1' } else { '0' });
             }
-            "P" => scheduler.plan(&mut out),
+            "SP" | "SG" | "SA" => {
+                let fields: Vec<u64> = words.map(|v| v.parse().unwrap()).collect();
+                match op {
+                    "SP" => spec_pipe::issue(&mut speculative, &mut scheduler, &fields, &mut out),
+                    "SG" => spec_pipe::prepare(&mut speculative, &mut scheduler, &fields, &mut out),
+                    _ => spec_pipe::acknowledge(&mut speculative, &mut scheduler, &fields, &mut out),
+                }
+            }
+            "P" => {
+                if speculative.is_some() {
+                    out.push('0');
+                } else {
+                    scheduler.plan(&mut out);
+                }
+            }
             "D" => {
                 while let Some(s) = words.next() {
                     let id = s.parse().unwrap();
                     let ticket = words.next().unwrap().parse().unwrap();
                     let token = words.next().unwrap().parse().unwrap();
                     let stop = words.next().unwrap() == "1";
-                    let code = scheduler.complete(id, ticket, token, stop, true).0;
+                    let code = if speculative.is_some() {
+                        5
+                    } else {
+                        scheduler.complete(id, ticket, token, stop, true).0
+                    };
                     write!(&mut out, "{} ", code).unwrap();
                 }
             }

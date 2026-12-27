@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+//! Single-owner scheduler adapter. SP binds the draft to the issued row.
+//! SG grants all destinations. Only SA can make staged IDs or KV visible.
+
+use crate::{spec_batch, Scheduler};
+use std::fmt::Write;
+
+pub struct Round {
+    id: u64,
+    launch: u64,
+    draft: Vec<u32>,
+    eos: Vec<u32>,
+    grant: u64,
+    keep: usize,
+    end: usize,
+    accepted: usize,
+    predictions: Vec<u32>,
+    stop: bool,
+}
+
+fn tokens(values: &[u64]) -> Option<Vec<u32>> {
+    if values.iter().any(|&v| v > u32::MAX as u64) {
+        return None;
+    }
+    Some(values.iter().map(|&v| v as u32).collect())
+}
+
+// SP id n draft... eos...
+pub fn issue(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &mut String) {
+    if slot.is_some() || args.len() < 2 || s.limit != 1 || s.serial >= u64::MAX - 1 {
+        out.push('0');
+        return;
+    }
+    let id = args[0];
+    let n = args[1] as usize;
+    let Some(r) = s.active.first().or(s.waiting.first()) else {
+        out.push('0');
+        return;
+    };
+    if id != r.id || r.ticket != 0 || r.cancelled || r.tokens.len() - r.ready > s.chunk ||
+        n > spec_batch::MAX_DRAFT || n >= r.left || n > args.len() - 2 {
+        out.push('0');
+        return;
+    }
+    let Some(mut draft) = tokens(&args[2..]) else {
+        out.push('0');
+        return;
+    };
+    let eos = draft.split_off(n);
+    if draft.iter().any(|t| eos.contains(t)) {
+        out.push('0');
+        return;
+    }
+    s.plan(out);
+    let r = &s.active[0];
+    assert!(r.id == id && r.issued == r.tokens.len() && r.ticket != 0);
+    *slot = Some(Round {
+        id, launch: r.ticket, draft, eos, grant: 0, keep: 0, end: 0,
+        accepted: 0, predictions: Vec::new(), stop: false,
+    });
+}
+
+// SG id launch accepted keep target...
+pub fn prepare(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &mut String) {
+    let Some(round) = slot.as_mut() else {
+        out.push('0');
+        return;
+    };
+    if args.len() < 4 || round.grant != 0 || args[0] != round.id || args[1] != round.launch {
+        out.push('0');
+        return;
+    }
+    let accepted = args[2] as usize;
+    let keep = args[3] as usize;
+    let committed = s.committed();
+    let r = &mut s.active[0];
+    assert!(r.id == round.id && r.ticket == round.launch);
+    let Some(end) = spec_batch::window(
+        r.ready, r.issued, r.tokens.len(), r.left, round.draft.len(), accepted, keep, r.cancelled,
+    ) else {
+        out.push('0');
+        return;
+    };
+    let Some(mut predictions) = tokens(&args[4..]) else {
+        out.push('0');
+        return;
+    };
+    if r.cancelled {
+        if !predictions.is_empty() {
+            out.push('0');
+            return;
+        }
+    } else {
+        if !spec_batch::certify(&round.draft, &predictions, accepted) {
+            out.push('0');
+            return;
+        }
+        round.stop = round.eos.contains(&predictions[accepted]);
+        predictions.truncate(accepted + 1);
+    }
+    let original = r.table.len();
+    while r.table.len() * s.pool.width < keep {
+        let next = crate::admit::consume(s.pool.refs.len(), committed, s.pool.pinned)
+            .expect("missing speculative reservation");
+        r.table.push(s.pool.allocate());
+        assert_eq!(next, s.pool.pinned);
+    }
+    assert!(r.table.len() <= r.demand);
+    s.serial += 1;
+    round.grant = s.serial;
+    round.keep = keep;
+    round.end = end;
+    round.accepted = accepted;
+    round.predictions = predictions;
+    write!(out, "{} {}", round.grant, r.table.len() - original).unwrap();
+    for page in &r.table[original..] {
+        write!(out, " {}", page).unwrap();
+    }
+    assert_eq!(committed, s.committed());
+}
+
+// SA id launch grant quiet cleared_from cleared_until
+pub fn acknowledge(slot: &mut Option<Round>, s: &mut Scheduler, args: &[u64], out: &mut String) {
+    let Some(round) = slot.as_mut() else {
+        out.push('5');
+        return;
+    };
+    if args.len() != 6 || args[0] != round.id || args[1] != round.launch {
+        out.push('5');
+        return;
+    }
+    let r = &mut s.active[0];
+    assert_eq!(r.id, round.id);
+    let (code, send, left) = spec_batch::settle(
+        &mut round.grant, args[2], r.ticket, round.launch, args[3] == 1, r.cancelled,
+        round.stop, r.left, round.accepted, r.ready, round.keep, round.end,
+        args[4] as usize, args[5] as usize,
+    );
+    if code == 5 {
+        out.push('5');
+        return;
+    }
+    if code != 3 {
+        let committed = &round.predictions[..send];
+        r.tokens.extend_from_slice(committed);
+        s.pool.publish(&r.table, &r.tokens, r.ready, round.keep);
+        r.ready = round.keep;
+    }
+    if code == 1 {
+        assert_eq!(r.tokens.len(), r.ready + 1);
+        r.issued = r.ready;
+        r.ticket = 0;
+        r.left = left;
+    } else {
+        s.retire(0, round.launch);
+    }
+    write!(out, "{} {}", code, left).unwrap();
+    for token in &round.predictions[..send] {
+        write!(out, " {}", token).unwrap();
+    }
+    *slot = None;
+}

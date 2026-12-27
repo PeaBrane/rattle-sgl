@@ -2,7 +2,7 @@
 
 use crate::device::Device;
 use crate::wire::Input;
-use crate::{Scheduler, handoff, stream_gate, wire};
+use crate::{Scheduler, cache, handoff, stream_gate, wire};
 use std::collections::HashSet;
 use std::io::{stdout, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -130,6 +130,17 @@ impl Registry {
             self.stale += 1;
             return;
         };
+        if let Some(tier) = &mut s.tier {
+            match tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos)) {
+                None => self.stale += 1,
+                Some(false) => {}
+                Some(true) => {
+                    let prediction = r.prediction;
+                    self.complete(s, (id, ticket, prediction.0, prediction.1));
+                }
+            }
+            return;
+        }
         let next = handoff::ack(r.lane, lane, r.ticket, ticket, r.cancelled,
                                 r.issued % s.pool.width == 0);
         if next == 0 {
@@ -197,11 +208,24 @@ impl Registry {
                     wire::response(404, "{}")
                 }
             }
+            Input::DropGpu => {
+                if s.tier.is_none() {
+                    wire::response(404, "{}")
+                } else if !s.active.is_empty() || !s.waiting.is_empty() {
+                    wire::response(409, "{}")
+                } else {
+                    let mut empty = cache::Pool::new(s.pool.refs.len(), s.pool.width);
+                    empty.hits = s.pool.hits;
+                    s.pool = empty;
+                    wire::response(200, "{\"dropped\":true}")
+                }
+            }
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
-                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}}}",
+                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}}}",
                 s.active.len(), s.waiting.len(), s.pool.pinned, s.committed(), s.pool.hits,
                 inflight(s), self.terminals, self.cancelled, self.stale, self.max_batch,
+                s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()),
             )),
             Input::Drain => {
                 self.draining = true;

@@ -13,6 +13,7 @@ from pathlib import Path
 import socket
 from threading import Lock
 from time import monotonic_ns
+from uuid import uuid4
 
 from .compute_worker import (
     CONFIG, COUNT, MAX_BATCH, MAX_CACHE_SLOTS, REPLY, ProtocolError, _read_batch, _read_exact,
@@ -21,7 +22,7 @@ from .driver import Mock, Row
 
 
 LANES = ("prefill", "decode", "pd", "dp")
-MAGIC = 0x50443001
+MAGIC = 0x50443101
 EOS = frozenset({151643, 151645})
 
 
@@ -230,6 +231,7 @@ def serve(model: str, trace: _Trace | None = None):
         print("DEVICE", *(s.getsockname()[1] for s in listeners), flush=True)
 
         pools = []
+        ready = b"RDY3" + uuid4().bytes
         jobs = []
         layout = None
         for index, lane in enumerate(LANES):
@@ -249,7 +251,7 @@ def serve(model: str, trace: _Trace | None = None):
                 src, dst = pools if index == 2 else reversed(pools)
                 execute = partial(_mock_copy, src, dst) if model == "mock" else _Transfer(src, dst)
             jobs.append((connection, reader, lane, layout, execute, trace))
-            connection.sendall(b"RDY2")
+            connection.sendall(ready)
 
         with ThreadPoolExecutor(max_workers=len(LANES)) as executor:
             try:

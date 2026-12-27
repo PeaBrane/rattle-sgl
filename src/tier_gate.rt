@@ -1,0 +1,72 @@
+#![dialect(Rattle)]
+
+//! Host lanes 5, 6 and 7 run compute, spill and restore respectively. A
+//! CPU hit names a full page at the current, page-aligned prefix position.
+#[total]
+pub fn select(ticket: u64, pending: u8, remaining: usize, width: usize, hit: bool) -> u8
+    ensures busy { 0 < ticket → result ≡ 0 }
+    ensures queued { ticket ≡ 0 → pending ≡ 6 → result ≡ 6 }
+    ensures reject { pending ≢ 0 → pending ≢ 6 → result ≡ 0 }
+    ensures restore {
+        result ≡ 7 ↔ ((ticket ≡ 0) × (pending ≡ 0) × (hit ≡ true) ×
+            (0 < width) × (width < remaining))
+    }
+    ensures compute {
+        ticket ≡ 0 → pending ≡ 0 →
+        (hit ≡ false) ⊎ (width ≡ 0) ⊎ (remaining ≤ width) → result ≡ 5
+    }
+{
+    if ticket != 0 {
+        return 0;
+    }
+    if pending == 6 {
+        return 6;
+    }
+    if pending != 0 {
+        return 0;
+    }
+    if hit && width > 0 && width < remaining { 7 } else { 5 }
+}
+
+/// Return (accept, hold prediction for spill, publish DMA destination).
+/// The caller supplies a quiescent reply, the live row and exact-key hit.
+/// Cancellation allows the pins to drain but suppresses both publications.
+#[total]
+pub fn ack(
+    lane: u8, received_lane: u8, ticket: u64, received: u64,
+    stopped: bool, full: bool, cached: bool,
+) -> (bool, bool, bool)
+    ensures fence {
+        (ticket ≡ 0) ⊎ (ticket ≢ received) ⊎ (lane ≢ received_lane) ⊎
+        (lane < 5) ⊎ (7 < lane) → result ≡ (false, false, false)
+    }
+    ensures accepted {
+        0 < ticket → ticket ≡ received → lane ≡ received_lane → 5 ≤ lane → lane ≤ 7 →
+        result.0 ≡ true
+    }
+    ensures stopped {
+        stopped ≡ true → (result.1 ≡ false) × (result.2 ≡ false)
+    }
+    ensures spill {
+        result.0 ≡ true → stopped ≡ false → lane ≡ 5 →
+        result ≡ (true, full && not cached, false)
+    }
+    ensures copy {
+        result.0 ≡ true → stopped ≡ false → 6 ≤ lane → result ≡ (true, false, true)
+    }
+    ensures publication {
+        result.2 ≡ true → (0 < ticket) × (ticket ≡ received) ×
+        (lane ≡ received_lane) × (6 ≤ lane) × (lane ≤ 7) × (stopped ≡ false)
+    }
+{
+    if ticket == 0 || ticket != received || lane != received_lane || lane < 5 || lane > 7 {
+        return (false, false, false);
+    }
+    if stopped {
+        return (true, false, false);
+    }
+    if lane == 5 {
+        return (true, full && !cached, false);
+    }
+    (true, false, true)
+}

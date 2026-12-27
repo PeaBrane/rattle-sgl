@@ -103,6 +103,8 @@ syntax error, wrong goal or unexpected success fails the run.
 | Release without matching the outstanding ticket | `pages-release` | `returns-clause-fence` |
 | Subtract a distinct pin while another reader holds the page | `pages-release` | `returns-clause-accepted` |
 | Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
+| Accept a reply from a different HiCache lane | `tier_gate-ack` | `returns-clause-fence` |
+| Settle speculative output without quiescence | `spec_batch-settle` | `returns-clause-consume` |
 
 The script restores the original inputs, verifies their hashes, rebuilds,
 repeats the smoke test and compares the resulting binary with the baseline

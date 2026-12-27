@@ -5,7 +5,7 @@
 //! token. On transport failure the entire instance fails closed. Restart
 //! with a fresh worker and pool, never a partially completed old allocation.
 
-use crate::Scheduler;
+use crate::{tier, Scheduler};
 use std::io::{Read, Write, ErrorKind};
 use std::net::TcpStream;
 use std::time::Instant;
@@ -21,20 +21,41 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn connect(s: &Scheduler, port: u16, lane: u8) -> Self {
+    pub fn connect(s: &Scheduler, port: u16, lane: u8, incarnation: &mut Option<[u8; 16]>) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         socket.set_nodelay(true).unwrap();
-        let magic = if lane == 0 { 0x53474c32u32 } else { 0x50443000u32 + lane as u32 };
+        let magic = if lane == 0 {
+            0x53474c32u32
+        } else if lane >= tier::COMPUTE {
+            0x48433101u32 + (lane - tier::COMPUTE) as u32
+        } else {
+            0x50443100u32 + lane as u32
+        };
         let layout = [magic, s.pool.refs.len() as u32, s.pool.width as u32, s.limit as u32];
         for value in layout {
             socket.write_all(&value.to_le_bytes()).unwrap();
+        }
+        if let Some(tier) = &s.tier {
+            socket.write_all(&(tier.capacity() as u32).to_le_bytes()).unwrap();
         }
         // Startup may include model loading and kernel compilation. Never admit
         // traffic or start the batch deadline before the worker is ready.
         socket.set_read_timeout(Some(std::time::Duration::from_secs(480))).unwrap();
         let mut ready = [0u8; 4];
         socket.read_exact(&mut ready).unwrap();
-        assert_eq!(ready, *b"RDY2");
+        if lane == 0 {
+            assert_eq!(ready, *b"RDY2");
+        } else {
+            // All lanes must address the same set of physical pools.
+            assert_eq!(ready, *b"RDY3");
+            let mut worker = [0u8; 16];
+            socket.read_exact(&mut worker).unwrap();
+            assert_ne!(worker, [0; 16]);
+            if let Some(expected) = *incarnation {
+                assert_eq!(worker, expected, "mixed worker incarnations");
+            }
+            *incarnation = Some(worker);
+        }
         socket.set_read_timeout(None).unwrap();
         socket.set_nonblocking(true).unwrap();
         Self {
@@ -65,6 +86,12 @@ impl Device {
             let start = if self.lane == 4 { r.issued - s.pool.width } else { r.ready };
             b.extend_from_slice(&r.id.to_le_bytes());
             b.extend_from_slice(&r.ticket.to_le_bytes());
+            if self.lane == tier::SPILL || self.lane == tier::RESTORE {
+                let (gpu, cpu) = s.tier.as_ref().unwrap().endpoints(r.ticket);
+                b.extend_from_slice(&(gpu as u32).to_le_bytes());
+                b.extend_from_slice(&(cpu as u32).to_le_bytes());
+                continue;
+            }
             for size in [start, r.table.len(), r.issued - start] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }

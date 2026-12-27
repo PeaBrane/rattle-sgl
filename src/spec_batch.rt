@@ -1,0 +1,135 @@
+#![dialect(Rattle)]
+
+//! A verified round supplies a witness, the number of accepted draft IDs.
+//! Recheck the witness against the original launch before granting KV pages.
+
+ghost { from native.List use get_elem? };
+
+pub const MAX_DRAFT: usize = 256;
+pub const MAX_EXTENT: usize = usize::MAX;
+
+#[total]
+pub fn same_prefix(draft: &[u32], target: &[u32], n: usize) -> bool
+    requires bounds { (n ≤ length draft.now) × (n ≤ length target.now) }
+    ensures exact {
+        (result ≡ true) ↔ (take n draft.now ≡ take n target.now)
+    }
+{
+    let (a, _) = draft.split_at(n);
+    let (b, _) = target.split_at(n);
+    a == b
+}
+
+#[total]
+pub fn certify(draft: &[u32], target: &[u32], accepted: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((length draft.now ≤ types.spec_batch-MAX_DRAFT) ×
+            (length target.now ≡ length draft.now + 1) × (accepted ≤ length draft.now) ×
+            (take accepted draft.now ≡ take accepted target.now) ×
+            (accepted < length draft.now →
+                get_elem? draft.now accepted ≢ get_elem? target.now accepted))
+    }
+{
+    if draft.len() > MAX_DRAFT || target.len() != draft.len() + 1 || accepted > draft.len() {
+        return false;
+    }
+    if !same_prefix(draft, target, accepted) {
+        return false;
+    }
+    accepted == draft.len() || draft[accepted] != target[accepted]
+}
+
+/// Check the verifier extent against the scheduler's whole pending suffix.
+/// The final prediction consumes budget but never needs a KV slot this round.
+#[total]
+pub fn window(
+    base: usize, issued: usize, stored: usize, left: usize, proposed: usize,
+    accepted: usize, keep: usize, cancelled: bool,
+) -> Option<usize>
+    ensures valid {
+        (end : ℕ) → result ≡ Some end →
+        (base < issued) × (issued ≡ stored) × (proposed ≤ types.spec_batch-MAX_DRAFT) ×
+        (accepted ≤ proposed) × (proposed < left) ×
+        (end ≡ issued + proposed) × (end ≤ types.spec_batch-MAX_EXTENT) ×
+        (base ≤ keep) × (keep ≤ end) × (end ≤ stored + (left - 1))
+    }
+    ensures commit {
+        (end : ℕ) → result ≡ Some end → cancelled ≡ false →
+        (keep ≡ stored + accepted) × (end - keep ≡ proposed - accepted)
+    }
+    ensures rollback {
+        (end : ℕ) → result ≡ Some end → cancelled ≡ true →
+        (keep ≡ base) × (accepted ≡ 0) × (end - keep ≡ stored - base + proposed)
+    }
+    ensures complete {
+        base < issued → issued ≡ stored → proposed ≤ types.spec_batch-MAX_DRAFT →
+        proposed < left → accepted ≤ proposed → issued + proposed ≤ types.spec_batch-MAX_EXTENT →
+        (cancelled ≡ true → (keep ≡ base) × (accepted ≡ 0)) →
+        (cancelled ≡ false → keep ≡ issued + accepted) → result ≡ Some (issued + proposed)
+    }
+{
+    if base >= issued || issued != stored || proposed > MAX_DRAFT ||
+        proposed >= left || accepted > proposed || proposed > MAX_EXTENT - issued {
+        return None;
+    }
+    if cancelled {
+        if keep != base || accepted != 0 {
+            return None;
+        }
+    } else if keep != issued + accepted {
+        return None;
+    }
+    Some(issued + proposed)
+}
+
+/// The adapter attests that all users have quiesced, accepted copies have
+/// completed, and the entire rejected range has been scrubbed. A late stop
+/// expands the required scrub to include all staged input and promoted KV.
+#[total]
+pub fn settle(
+    grant: &mut u64, received: u64, current: u64, launch: u64,
+    quiet: bool, cancelled: bool, stop: bool, left: usize, accepted: usize,
+    base: usize, keep: usize, end: usize, cleared: usize, until: usize,
+) -> (u8, usize, usize)
+    ensures consume {
+        (result.0 ≢ 5) ↔
+        ((0 < launch) × (launch ≡ current) × (launch < grant.old) ×
+         (grant.old ≡ received) × (quiet ≡ true) × (until ≡ end) ×
+         (cleared ≡ cond cancelled base keep) × (accepted < left))
+    }
+    ensures rejected { result.0 ≡ 5 → (result ≡ (5, 0, left)) × (grant.new ≡ grant.old) }
+    ensures once { result.0 ≢ 5 → grant.new ≡ 0 }
+    ensures rollback { result.0 ≢ 5 → cancelled ≡ true → result ≡ (3, 0, 0) }
+    ensures eos {
+        result.0 ≢ 5 → cancelled ≡ false → stop ≡ true → result ≡ (4, accepted, 0)
+    }
+    ensures exhausted {
+        result.0 ≢ 5 → cancelled ≡ false → stop ≡ false → accepted + 1 ≡ left →
+        result ≡ (2, left, 0)
+    }
+    ensures continue_round {
+        result.0 ≢ 5 → cancelled ≡ false → stop ≡ false → accepted + 1 < left →
+        result ≡ (1, accepted + 1, left - (accepted + 1))
+    }
+    ensures progress {
+        result.0 ≡ 1 → (0 < result.2) × (result.2 < left) × (result.1 + result.2 ≡ left)
+    }
+{
+    let required = if cancelled { base } else { keep };
+    if launch == 0 || current != launch || *grant <= launch || received != *grant ||
+        !quiet || cleared != required || until != end || accepted >= left {
+        return (5, 0, left);
+    }
+    *grant = 0;
+    if cancelled {
+        return (3, 0, 0);
+    }
+    if stop {
+        return (4, accepted, 0);
+    }
+    let count = accepted + 1;
+    if count == left {
+        return (2, count, 0);
+    }
+    (1, count, left - count)
+}
