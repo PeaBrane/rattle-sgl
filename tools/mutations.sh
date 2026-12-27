@@ -43,6 +43,14 @@ check_rejection stale lifecycle \
     '    if current == 0 || current != ticket {' \
     '    if current == 0 || current < ticket {' \
     lifecycle-resolve returns-clause-stale
+check_rejection publish_after_stop stream_gate \
+    '    if cancelled || code == 0 {' \
+    '    if code == 0 {' \
+    stream_gate-transition returns-clause-stopped
+check_rejection double_terminal stream_gate \
+    '    (code, publish, terminal, cancel)' \
+    '    (code, publish, terminal || cancelled, cancel)' \
+    stream_gate-settle returns-clause-late
 check_rejection missed_pin pages \
     '    refs[page] = count + 1;' \
     '    refs[page] = count + 0;' \

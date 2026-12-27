@@ -1,14 +1,54 @@
 # rattle-sgl
 
-[Try the live chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
+We're building a high-performance LLM inference engine with a serving
+control plane formally verified in Rattle and AnTT. We choose what to
+verify by asking which decisions can break another request. The goal
+is for the running server to make those decisions through checked code.
+
+Consider a user pressing **Stop** while the GPU is writing a KV page.
+The server must stop committing output immediately. The outstanding
+kernel or transfer still owns the page. Giving it to another request
+before the last write completes can corrupt that request's answer.
+Cancellation and physical retirement need separate transitions.
+
+**Our central verification goal is to connect those transitions.** Follow
+one request from admission through scheduling and issue, then cancel it
+and let the worker report completion late. Each step in the actual server
+should establish the next step's preconditions while preserving the same
+ownership invariant. A stale completion must leave a successor untouched.
+Once all users of the allocation finish, the matching completion should
+retire the request exactly once, assuming fair service and eventual delivery.
+Today the caller still connects the registry, ticket and physical page
+table. The integrated proof of that sequence is open.
+
+That distinction shapes our work on admission and scheduling, asynchronous
+request lifetimes, KV ownership, distributed handoffs, speculative commit
+and routing. Keeping models in Python and PyTorch lets us reuse the model
+ecosystem, GPU kernels, communication libraries and profiling tools.
+
+| Evidence | Scope today |
+| --- | --- |
+| [Proved transitions](notes/scheduler.md) | Reservation arithmetic, pin updates, ticket resolution, chunk progress and selected [protocol decisions](notes/protocols.md). |
+| [Tested integration](docs/reactor.md) | HTTP/SSE scheduling, cancellation, stale replies and drain. Other serving modes have separate tests. |
+| Assumptions | The caller supplies coherent state and truthful completion fences. Progress needs fair service and terminating device work. |
+| Open goals | Composition over the whole control plane and competitive [end-to-end performance](notes/measurements.md). Model quality, foreign code, transports and GPU kernels are outside the proof. |
+
+## Try it
+
+[Nemotron 3 Nano 30B chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
+[Qwen3 Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) ·
 [Deployment and validation](demo/README.md) ·
 [Synthetic TP2 hybrid test](docs/hybrid-lab.md)
 
-An experimental online inference server for Qwen3-0.6B. A Rattle
-process owns the request queue, page tables, admission, cancellation and
-step planning. An asyncio HTTP front end dispatches a batch at a time to
-a BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
-The default mode continuously batches requests on one GPU.
+The public demo runs a checked Rattle scheduler with native Transformers
+on free ZeroGPU. The default Nemotron replays full history each turn.
+Lite can reuse Qwen KV pages. The private performance and distributed
+serving paths below target Qwen3-0.6B.
+
+The private [token server](docs/reactor.md) runs the scheduler inside
+the Rattle HTTP event loop. The existing OpenAI-compatible server uses
+asyncio and a scheduler subprocess. Both can dispatch batches to a
+BF16 PyTorch worker using paged FlashInfer attention and decode CUDA graphs.
 
 | Serving path | What it exercises |
 | --- | --- |

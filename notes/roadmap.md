@@ -1,16 +1,18 @@
 # Roadmap for verified online serving
 
 The [public chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl)
-runs Qwen3-0.6B on shared ZeroGPU with a single active turn. It uses
-the same checked scheduler as the continuous batching server. The
+runs Nemotron 3 Nano 30B on shared ZeroGPU with a single active turn.
+The separate Lite Space serves Qwen3-0.6B. Both use the checked
+single-lane configuration from the original release. The
 [Space adapter](../demo/README.md) handles GPU grants and chat history.
 The separate L4 benchmarks use a private loopback client and exit after
 each run. Their timings do not describe the public service.
 
-Rattle currently owns the queue, continuous scheduling, admission, cache
-metadata, page tables, cancellation and completion decisions. Python
-owns asyncio, HTTP, tokenization, the pipe driver, GPU dispatch, sampling
-and test orchestration. Torch and FlashInfer own the GPU kernels and
+The [token server](../docs/reactor.md) runs the request registry,
+HTTP loop, bounded streams, scheduler, page tables and dispatch together.
+The Rust dialect connects the formal decisions to the registry and pool.
+The OpenAI-compatible adapter still uses Python for asyncio, HTTP,
+tokenization and the pipe driver. Torch and FlashInfer own the GPU kernels and
 device buffers. The [scheduler contracts](scheduler.md) and
 [five protocol controllers](protocols.md) cover specific transitions.
 The [upstream review](upstream.md) records design choices and potential

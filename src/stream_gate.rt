@@ -1,0 +1,123 @@
+#![dialect(Rattle)]
+
+//! The registry serializes decisions per request. Tickets are unique until
+//! all old completions are fenced. Only a synchronized worker completion may
+//! reach Scheduler::complete, whose return code is passed here unchanged.
+
+/// Return (accept completion, publish token, decide terminal, cancel scheduler).
+/// A stopped slot stays live for retirement with cancelled set. Consume a
+/// ticket exactly once on acceptance. Reserve terminal delivery separately
+/// from the token queue and keep its occupancy stable through publication.
+#[total]
+pub fn transition(
+    live: bool, cancelled: bool, expected: u64, received: u64, code: u8, room: bool,
+) -> (bool, bool, bool, bool)
+    ensures rejected {
+        (live ≡ false) ⊎ (expected ≡ 0) ⊎ (expected ≢ received) ⊎ (4 < code) →
+        result ≡ (false, false, false, false)
+    }
+    ensures accepted {
+        live ≡ true → 0 < expected → expected ≡ received → code ≤ 4 → result.0 ≡ true
+    }
+    ensures fenced {
+        result.0 ≡ true →
+        (live ≡ true) × (0 < expected) × (expected ≡ received) × (code ≤ 4)
+    }
+    ensures stopped {
+        cancelled ≡ true → (result.1 ≡ false) × (result.2 ≡ false) × (result.3 ≡ false)
+    }
+    ensures chunk {
+        result.0 ≡ true → code ≡ 0 → result ≡ (true, false, false, false)
+    }
+    ensures token {
+        result.0 ≡ true → cancelled ≡ false → code ≡ 1 →
+        result ≡ (true, room, not room, not room)
+    }
+    ensures length {
+        result.0 ≡ true → cancelled ≡ false → code ≡ 2 →
+        result ≡ (true, room, true, false)
+    }
+    ensures retired {
+        result.0 ≡ true → cancelled ≡ false → 3 ≤ code →
+        result ≡ (true, false, true, false)
+    }
+    ensures credit {
+        (used limit : ℕ) → room ≡ ltb used limit → result.1 ≡ true →
+        (used + 1 ≤ limit) × (limit - (used + 1) + 1 ≡ limit - used)
+    }
+{
+    if !live || expected == 0 || expected != received || code > 4 {
+        return (false, false, false, false);
+    }
+    if cancelled || code == 0 {
+        return (true, false, false, false);
+    }
+    if code == 1 {
+        return (true, room, !room, !room);
+    }
+    (true, code == 2 && room, true, false)
+}
+
+/// Pass live only while a terminal decision is still available. A repeated
+/// stop must preserve the fence until the matching completion arrives.
+#[total]
+pub fn stop(live: bool, outstanding: u64) -> (bool, bool)
+    ensures terminal { result.0 ≡ live }
+    ensures idle { outstanding ≡ 0 → result.1 ≡ false }
+    ensures retain { 0 < outstanding → result.1 ≡ true }
+{
+    (live, outstanding != 0)
+}
+
+/// Compose the scheduler ticket decision with actual publication policy.
+/// The code governs cache retirement. The remaining fields govern the
+/// output queue, the terminal slot and cancellation of ongoing generation.
+#[total]
+pub fn settle(
+    current: u64, received: u64, cancelled: bool, left: usize,
+    final_chunk: bool, eos: bool, room: bool,
+) -> (u8, bool, bool, bool)
+    ensures stale {
+        (current ≡ 0) ⊎ (current ≢ received) →
+        result ≡ (5, false, false, false)
+    }
+    ensures late {
+        0 < current → current ≡ received → cancelled ≡ true →
+        result ≡ (3, false, false, false)
+    }
+    ensures intermediate {
+        0 < current → current ≡ received → cancelled ≡ false → final_chunk ≡ false →
+        result ≡ (0, false, false, false)
+    }
+    ensures eos_or_empty {
+        0 < current → current ≡ received → cancelled ≡ false → final_chunk ≡ true →
+        (eos ≡ true) ⊎ (left ≡ 0) → result ≡ (4, false, true, false)
+    }
+    ensures last {
+        0 < current → current ≡ received → cancelled ≡ false → final_chunk ≡ true →
+        eos ≡ false → left ≡ 1 → result ≡ (2, room, true, false)
+    }
+    ensures more {
+        0 < current → current ≡ received → cancelled ≡ false → final_chunk ≡ true →
+        eos ≡ false → 1 < left → result ≡ (1, room, not room, not room)
+    }
+{
+    let (accept, emit, retire, _) =
+        crate::lifecycle::resolve(current, received, cancelled, left, final_chunk && eos);
+    if !accept {
+        return (5, false, false, false);
+    }
+    let code = if cancelled {
+        3u8
+    } else if !final_chunk {
+        0
+    } else if !retire {
+        1
+    } else if emit {
+        2
+    } else {
+        4
+    };
+    let (_, publish, terminal, cancel) = transition(true, cancelled, current, received, code, room);
+    (code, publish, terminal, cancel)
+}

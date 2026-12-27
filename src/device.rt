@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+//! Private, single-incarnation worker link. Every descriptor is copied.
+//! A reply is a quiescence certificate for that ticket, not just a sampled
+//! token. On transport failure the entire instance fails closed. Restart
+//! with a fresh worker and pool, never a partially completed old allocation.
+
+use crate::Scheduler;
+use std::io::{Read, Write, ErrorKind};
+use std::net::TcpStream;
+use std::time::Instant;
+
+pub struct Device {
+    socket: TcpStream,
+    batch: Vec<u8>,
+    sent: usize,
+    reply: [u8; 24],
+    received: usize,
+    issued: Instant,
+}
+
+impl Device {
+    pub fn connect(s: &Scheduler, port: u16) -> Self {
+        let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        socket.set_nodelay(true).unwrap();
+        let layout = [0x53474c32u32, s.pool.refs.len() as u32, s.pool.width as u32, s.limit as u32];
+        for value in layout {
+            socket.write_all(&value.to_le_bytes()).unwrap();
+        }
+        // Startup may include model loading and kernel compilation. Never admit
+        // traffic or start the batch deadline before the worker is ready.
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(480))).unwrap();
+        let mut ready = [0u8; 4];
+        socket.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"RDY2");
+        socket.set_read_timeout(None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Self {
+            socket, batch: Vec::with_capacity(8192), sent: 0,
+            reply: [0; 24], received: 0, issued: Instant::now(),
+        }
+    }
+
+    pub fn submit(&mut self, s: &Scheduler) {
+        assert_eq!(self.sent, self.batch.len());
+        assert!(!s.active.is_empty() && s.active.len() <= s.limit);
+        self.batch.clear();
+        self.sent = 0;
+        self.issued = Instant::now();
+        let b = &mut self.batch;
+        b.extend_from_slice(&(s.active.len() as u32).to_le_bytes());
+        for r in &s.active {
+            b.extend_from_slice(&r.id.to_le_bytes());
+            b.extend_from_slice(&r.ticket.to_le_bytes());
+            for size in [r.ready, r.table.len(), r.issued - r.ready] {
+                b.extend_from_slice(&(size as u32).to_le_bytes());
+            }
+            for &page in &r.table {
+                b.extend_from_slice(&(page as u32).to_le_bytes());
+            }
+            for token in &r.tokens[r.ready..r.issued] {
+                b.extend_from_slice(&token.to_le_bytes());
+            }
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<(u64, u64, u32, bool)> {
+        // Timeouts cannot release pages. No reconnect or allocation survives failure.
+        assert!(self.issued.elapsed().as_secs() < 120, "device stalled");
+        if self.sent < self.batch.len() {
+            match self.socket.write(&self.batch[self.sent..]) {
+                Ok(0) => panic!("device link closed"),
+                Ok(n) => self.sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => panic!("device write failed"),
+            }
+            if self.sent < self.batch.len() {
+                return None;
+            }
+        }
+        match self.socket.read(&mut self.reply[self.received..]) {
+            Ok(0) => panic!("device link closed"),
+            Ok(n) => self.received += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => return None,
+            Err(_) => panic!("device read failed"),
+        }
+        if self.received != self.reply.len() {
+            return None;
+        }
+        self.received = 0;
+        let b = &self.reply;
+        let id = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let ticket = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let token = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
+        assert!(eos <= 1);
+        Some((id, ticket, token, eos == 1))
+    }
+}

@@ -12,6 +12,8 @@ the calling protocol. Their composition needs tests and review.
 | `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
 | `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
+| `stream_gate::settle` | Compose ticket resolution and publication. A matching late completion after Stop returns retirement code 3 with no output or second terminal. A stale completion returns 5 with no effects. | The same request supplies the current ticket, cancellation bit, final chunk and stable stream credit. Apply each returned action once. |
+| `stream_gate::stop` | Decide a terminal only for a live request and retain an outstanding ticket | Supply true liveness and keep that ticket's pages pinned until physical completion |
 | `lifecycle::chunk`, `progress::advance` | Positive bounded work and strict decrease of pending inputs plus remaining outputs | Feed the accepted span and implement the returned transition |
 | `drain::count` | Termination and exact number of successful service steps in the model below | Keep a positive budget fixed and continue service |
 

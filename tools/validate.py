@@ -37,7 +37,10 @@ def cpu(files, seeds):
         (root / "sgl").chmod(0o700)
         checks = [("tests.adversarial", ["--binary", "./sgl", "--seeds", str(seeds), "--fork-matrix"]),
                   ("tests.http_smoke", ["--binary", "./sgl"]), ("tests.tool_calls", []),
-                  ("tests.chat", ["--binary", "./sgl"])]
+                  ("tests.chat", ["--binary", "./sgl"]),
+                  ("unittest", ["tests.test_registration", "tests.test_compute_worker"]),
+                  ("tests.reactor", ["--binary", "./sgl"]),
+                  ("tests.reactor_worker", ["--binary", "./sgl"])]
         if "route" in files:
             (root / "route").chmod(0o700)
             checks = [("protocols.route.test_index", ["./route"]), ("tests.routing", ["./sgl", "./route"])]
@@ -73,6 +76,8 @@ def gpu(files, mode):
                                       allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                                       local_dir=str(root / "Qwen3-0.6B"))
         cmd = ["tests.gpu_correctness", model] if mode == "gpu" else ["bench.run", model, mode]
+        if mode == "reactor":
+            cmd = ["tests.reactor_worker", "--model", model, "--binary", "./sgl"]
         if mode == "tier":
             for binary in ("route", "hicache"):
                 (root / binary).chmod(0o700)
@@ -142,6 +147,12 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
     files = {str(f.relative_to(root)): f.read_bytes() for pkg in ["serving", "tests", "bench"]
              for f in (root/pkg).glob("*.py")}
     files["sgl"] = Path(binary).read_bytes()
+    if mode == "reactor":
+        files = {name: files[name] for name in (
+            "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py",
+            "serving/__init__.py", "serving/compute_worker.py", "serving/driver.py", "serving/qwen.py",
+        )}
+        files["sgl"] = checked(Path(binary))
     if mode in PROTOCOLS or mode == "tier":
         lane = "hicache" if mode == "tier" else mode
         runtime, test = PROTOCOLS[lane]

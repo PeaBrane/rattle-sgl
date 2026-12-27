@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+use std::fmt::Write;
+use std::net::Ipv6Addr;
+use std::str::{self, FromStr};
+
+const MAX_HEAD_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 12 * 1024;
+const MAX_PROMPT: usize = 1024;
+const MAX_OUTPUT: usize = 128;
+// The private token port currently targets the Qwen3-0.6B embedding layout.
+const VOCAB: u32 = 151936;
+
+pub enum Input {
+    More,
+    Bad,
+    Metrics,
+    Drain,
+    Cancel(u64),
+    Generate(u64, usize, Vec<u32>),
+}
+
+enum Route {
+    Metrics,
+    Drain,
+    Cancel(u64),
+    Generate(u64),
+}
+
+fn decimal<T: FromStr>(value: &str) -> Option<T> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_route(line: &str) -> Option<Route> {
+    let mut fields = line.split(' ');
+    let (Some(method), Some(target), Some("HTTP/1.1"), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    match (method, target) {
+        ("GET", "/metrics") => Some(Route::Metrics),
+        ("POST", "/drain") => Some(Route::Drain),
+        ("POST" | "DELETE", _) => {
+            let id = decimal::<u64>(target.strip_prefix("/generate/")?)?;
+            if id == 0 {
+                return None;
+            }
+            if method == "POST" {
+                Some(Route::Generate(id))
+            } else {
+                Some(Route::Cancel(id))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
+}
+
+fn valid_host(value: &str) -> bool {
+    if let Some(bracketed) = value.strip_prefix('[') {
+        let Some((address, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return address.parse::<Ipv6Addr>().is_ok()
+            && (suffix.is_empty() || suffix.strip_prefix(':').and_then(decimal::<u16>).is_some());
+    }
+    let name = if let Some((name, port)) = value.split_once(':') {
+        if decimal::<u16>(port).is_none() {
+            return false;
+        }
+        name
+    } else {
+        value
+    };
+    !name.is_empty()
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+}
+
+fn text_plain(value: &str) -> bool {
+    let Some((media_type, param)) = value.split_once(';') else {
+        return value.eq_ignore_ascii_case("text/plain");
+    };
+    let Some((name, charset)) = param.split_once('=') else {
+        return false;
+    };
+    let charset = trim_ows(charset);
+    let charset = charset
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(charset);
+    trim_ows(media_type).eq_ignore_ascii_case("text/plain")
+        && trim_ows(name).eq_ignore_ascii_case("charset")
+        && (charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("us-ascii"))
+}
+
+fn body_length<'a>(headers: impl Iterator<Item = &'a str>, generate: bool) -> Option<usize> {
+    let mut has_host = false;
+    let mut length = None;
+    let mut content_type = None;
+    for header in headers {
+        let (name, value) = header.split_once(':')?;
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+            })
+            || !value.bytes().all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+        {
+            return None;
+        }
+        let value = trim_ows(value);
+        if name.eq_ignore_ascii_case("host") {
+            if has_host || !valid_host(value) {
+                return None;
+            }
+            has_host = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(decimal::<usize>(value)?);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.replace(value).is_some() {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("expect")
+        {
+            return None;
+        }
+    }
+    if !has_host {
+        return None;
+    }
+    if !generate {
+        return (length.unwrap_or(0) == 0).then_some(0);
+    }
+    let length = length?;
+    (length > 0 && length <= MAX_BODY_BYTES && text_plain(content_type?)).then_some(length)
+}
+
+fn parse_generation(id: u64, body: &[u8]) -> Option<Input> {
+    let mut fields = str::from_utf8(body).ok()?.split_ascii_whitespace();
+    let limit = decimal::<usize>(fields.next()?)?;
+    if limit == 0 || limit > MAX_OUTPUT {
+        return None;
+    }
+    let mut prompt = Vec::new();
+    for field in fields {
+        if prompt.len() == MAX_PROMPT {
+            return None;
+        }
+        let token = decimal::<u32>(field)?;
+        if token >= VOCAB {
+            return None;
+        }
+        prompt.push(token);
+    }
+    if prompt.is_empty() {
+        return None;
+    }
+    Some(Input::Generate(id, limit, prompt))
+}
+
+pub fn parse(bytes: &[u8]) -> Input {
+    if bytes.len() > MAX_HEAD_BYTES + MAX_BODY_BYTES {
+        return Input::Bad;
+    }
+    let head_limit = bytes.len().min(MAX_HEAD_BYTES);
+    let Some(head_end) = bytes[..head_limit].windows(4).position(|window| window == b"\r\n\r\n")
+    else {
+        return if bytes.len() >= MAX_HEAD_BYTES { Input::Bad } else { Input::More };
+    };
+    let Ok(head) = str::from_utf8(&bytes[..head_end]) else {
+        return Input::Bad;
+    };
+    let mut lines = head.split("\r\n");
+    let Some(route) = lines.next().and_then(parse_route) else {
+        return Input::Bad;
+    };
+    let Some(length) = body_length(lines, matches!(&route, Route::Generate(_))) else {
+        return Input::Bad;
+    };
+    let body = &bytes[head_end + 4..];
+    if body.len() < length {
+        return Input::More;
+    }
+    if body.len() > length {
+        return Input::Bad;
+    }
+    match route {
+        Route::Metrics => Input::Metrics,
+        Route::Drain => Input::Drain,
+        Route::Cancel(id) => Input::Cancel(id),
+        Route::Generate(id) => parse_generation(id, body).unwrap_or(Input::Bad),
+    }
+}
+
+pub fn head() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+      Cache-Control: no-cache, no-transform\r\nConnection: close\r\n\r\n"
+        .to_vec()
+}
+
+pub fn event(id: u64, token: u32) -> Vec<u8> {
+    format!("data: {{\"id\":{id},\"token\":{token}}}\n\n").into_bytes()
+}
+
+pub fn done(id: u64, reason: &str) -> Vec<u8> {
+    let mut frame = format!("data: {{\"id\":{id},\"finish_reason\":\"");
+    for ch in reason.chars() {
+        match ch {
+            '"' => frame.push_str("\\\""),
+            '\\' => frame.push_str("\\\\"),
+            '\0'..='\u{1f}' => write!(frame, "\\u{:04x}", u32::from(ch)).expect("write to String"),
+            _ => frame.push(ch),
+        }
+    }
+    frame.push_str("\"}\n\ndata: [DONE]\n\n");
+    frame.into_bytes()
+}
+
+pub fn response(status: u16, body: &str) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => return b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec(),
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "",
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .into_bytes()
+}

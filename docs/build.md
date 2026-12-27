@@ -95,6 +95,8 @@ syntax error, wrong goal or unexpected success fails the run.
 | Ignore committed pages when testing capacity | `admit-reserve` | `returns-clause-sound` |
 | Round the token count down to whole pages | `admit-needed` | `returns-clause-minimal` |
 | Accept older completion tickets | `lifecycle-resolve` | `returns-clause-stale` |
+| Allow output after Stop | `stream_gate-transition` | `returns-clause-stopped` |
+| Decide a second terminal on late acknowledgement | `stream_gate-settle` | `returns-clause-late` |
 | Leave a pin count unchanged on success | `pages-pin` | `returns-clause-accepted` |
 | Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
 

@@ -3,11 +3,15 @@
 
 mod admit;
 mod cache;
+mod device;
 mod drain;
 mod lifecycle;
 mod pages;
 mod prefix;
 mod progress;
+mod reactor;
+mod stream_gate;
+mod wire;
 
 use std::fmt::Write as FmtWrite;
 use std::io::{stdin, stdout, BufRead, Read, Write};
@@ -109,10 +113,9 @@ impl Scheduler {
         used
     }
 
-    fn plan(&mut self, out: &mut String) {
+    fn issue(&mut self) {
         assert!(self.active.iter().all(|r| r.ticket == 0));
         let committed = self.admit_fifo();
-        write!(out, "{}", self.active.len()).unwrap();
         for r in &mut self.active {
             let n = lifecycle::chunk(r.tokens.len() - r.ready, self.chunk);
             assert!(n > 0);
@@ -126,6 +129,14 @@ impl Scheduler {
                 assert_eq!(next, self.pool.pinned);
             }
             assert!(r.table.len() <= r.demand);
+        }
+    }
+
+    fn plan(&mut self, out: &mut String) {
+        self.issue();
+        write!(out, "{}", self.active.len()).unwrap();
+        for r in &self.active {
+            let n = r.issued - r.ready;
             write!(out, " {} {} {} {} {}", r.id, r.ticket, r.ready, r.table.len(), n).unwrap();
             for &p in &r.table {
                 write!(out, " {}", p).unwrap();
@@ -137,43 +148,58 @@ impl Scheduler {
     }
 
     // 0: intermediate chunk, 1: token, 2: last token, 3: cancelled, 4: EOS, 5: stale.
-    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool) -> u8 {
+    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool, room: bool)
+        -> (u8, bool, bool, bool)
+    {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
-            return 5;
+            return (5, false, false, false);
         };
         let r = &mut self.active[i];
         let (pending, left, final_chunk) =
             progress::advance(r.tokens.len() - r.ready, r.left, r.issued - r.ready);
-        let (accept, emit, retire, remaining) =
-            lifecycle::resolve(r.ticket, ticket, r.cancelled, r.left, final_chunk && eos);
-        if !accept {
-            return 5;
+        let action = stream_gate::settle(r.ticket, ticket, r.cancelled, r.left, final_chunk, eos, room);
+        if action.0 == 5 {
+            return action;
         }
         r.ticket = 0;
-        if r.cancelled {
+        if action.0 == 3 {
             self.pool.release(&self.active.remove(i).table);
-            return 3;
+            return action;
         }
         self.pool.publish(&r.table, &r.tokens, r.ready, r.issued);
         r.ready = r.issued;
-        if !final_chunk {
+        if action.0 == 0 {
             assert_eq!(r.tokens.len() - r.ready, pending);
-            return 0;
+            return action;
         }
-        if retire {
+        if action.0 != 1 {
             self.pool.release(&self.active.remove(i).table);
-            return if emit { 2 } else { 4 };
+            return action;
         }
-        assert_eq!(remaining, left);
+        assert_eq!(r.left - 1, left);
         r.left = left;
         r.tokens.push(token);
         assert_eq!(r.tokens.len() - r.ready, pending);
-        1
+        action
     }
 }
 
 // Trusted private pipe. Binary payloads immediately follow their header newline.
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(mode) = args.next() {
+        assert_eq!(mode, "--serve");
+        let port: u16 = args.next().unwrap().parse().unwrap();
+        let worker: u16 = args.next().unwrap().parse().unwrap();
+        assert!(args.next().is_none() && worker != 0);
+        let scheduler = Scheduler {
+            pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
+            limit: 8, chunk: 128, serial: 0,
+        };
+        let device = device::Device::connect(&scheduler, worker);
+        reactor::run(scheduler, port, device);
+        return;
+    }
     let mut reader = stdin().lock();
     let mut input = String::new();
     if reader.read_line(&mut input).unwrap() == 0 { return; }
@@ -225,7 +251,7 @@ fn main() {
                     let ticket = words.next().unwrap().parse().unwrap();
                     let token = words.next().unwrap().parse().unwrap();
                     let stop = words.next().unwrap() == "1";
-                    let code = scheduler.complete(id, ticket, token, stop);
+                    let code = scheduler.complete(id, ticket, token, stop, true).0;
                     write!(&mut out, "{} ", code).unwrap();
                 }
             }
