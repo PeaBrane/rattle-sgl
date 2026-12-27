@@ -7,7 +7,6 @@ import math
 from pathlib import Path
 import socket
 import tempfile
-from threading import Event
 
 import spaces
 from spaces.zero import ZeroGPUMiddleware, ZeroGPUQuotaExceeded, ZeroGPUPendingCreditsExceeded, context
@@ -18,24 +17,38 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import uvicorn
 
-from chat import KEY, Lane, MAX_PROMPT, PAGES, WIDTH, TurnResponse, install, validate
+from chat import KEY, Lane, MAX_PROMPT, PAGES, WIDTH, StopSignal, TurnResponse, install, validate
 
 if not spaces.zero.zerogpu_mode_enabled():
     raise RuntimeError("Free ZeroGPU is required")
 
-MODEL = "Qwen/Qwen3-0.6B"
-REV = "c1899de289a04d12100db370d81485cdf75e47ca"
+HYBRID = False
+if HYBRID:
+    MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+    REV = "bf77c3174f68ad409e1c2aa60daeb46e32d1c606"
+else:
+    MODEL = "Qwen/Qwen3-0.6B"
+    REV = "c1899de289a04d12100db370d81485cdf75e47ca"
 ROOT = tempfile.TemporaryDirectory(prefix="chat-")
 BINARY = install(ROOT.name)
 INDEX = Path("index.html").read_text()
-TOKENIZER = AutoTokenizer.from_pretrained(MODEL, revision=REV)
-MODEL_GPU = AutoModelForCausalLM.from_pretrained(
+TOKENIZER = AutoTokenizer.from_pretrained(MODEL, revision=REV, trust_remote_code=False)
+MODEL_GPU, loading = AutoModelForCausalLM.from_pretrained(
     MODEL, revision=REV, dtype=torch.bfloat16, use_safetensors=True,
-    attn_implementation="sdpa",
-).eval().to("cuda")
+    attn_implementation="sdpa", trust_remote_code=False, output_loading_info=True,
+)
+if any(loading.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+    raise RuntimeError("Checkpoint does not match the model")
 CFG = MODEL_GPU.config
-KV_SHAPE = (PAGES * WIDTH, CFG.num_hidden_layers, 2, CFG.num_key_value_heads, CFG.head_dim)
-KV_BYTES = math.prod(KV_SHAPE) * 2
+if HYBRID:
+    if CFG.model_type != "nemotron_h" or CFG.num_hidden_layers != 52:
+        raise RuntimeError("Unexpected hybrid architecture")
+    KV_BYTES = None
+else:
+    KV_SHAPE = (PAGES * WIDTH, CFG.num_hidden_layers, 2, CFG.num_key_value_heads, CFG.head_dim)
+    KV_BYTES = math.prod(KV_SHAPE) * 2
+MODEL_GPU.eval().to("cuda")
+print("Loaded", MODEL, REV, CFG.num_hidden_layers, "layers", flush=True)
 
 
 def slot_ids(table, length):
@@ -73,9 +86,34 @@ def forward(filename, row):
         host.index_copy_(0, indices, suffix.permute(3, 0, 1, 2, 4).cpu())
 
 
-@spaces.GPU(duration=15)
+def hybrid_forward(row):
+    # A full prefill initializes convolution, SSM and attention together. Only
+    # single-token decode may extend that state within this GPU allocation.
+    past = None
+    position = 0
+    while row is not None:
+        start, _, tokens = row
+        if start != position or (position and len(tokens) != 1):
+            raise RuntimeError("Hybrid state boundary mismatch")
+        with torch.inference_mode():
+            inputs = torch.tensor([tokens], device="cuda")
+            result = MODEL_GPU(input_ids=inputs, past_key_values=past, use_cache=True,
+                               logits_to_keep=1)
+            past = result.past_key_values
+            position += len(tokens)
+            if past is None or past.get_seq_length() != position:
+                raise RuntimeError("Incomplete hybrid state")
+            logits = result.logits[0, -1]
+            if not torch.isfinite(logits).all().item():
+                raise RuntimeError("Nonfinite logits")
+            token = logits.argmax().item()
+        row = yield token
+
+
+@spaces.GPU(**({"size": "xlarge", "duration": 45} if HYBRID else {"duration": 15}))
 def gpu_steps(address, filename, row):
-    with socket.socket(socket.AF_UNIX) as peer, closing(forward(filename, row)) as model:
+    worker = hybrid_forward(row) if HYBRID else forward(filename, row)
+    with socket.socket(socket.AF_UNIX) as peer, closing(worker) as model:
         peer.settimeout(15)
         peer.connect(address)
         with peer.makefile("rb") as reader:
@@ -168,8 +206,7 @@ async def cancel(request: Request):
         raise HTTPException(400, "Invalid request identifier.")
     if rid not in running:
         return {"accepted": False}
-    running[rid][0].set()
-    return {"accepted": True}
+    return {"accepted": running[rid][0].set()}
 
 
 async def produce(body, tokens, stop, events):
@@ -220,7 +257,7 @@ async def chat(request: Request):
         raise HTTPException(413, "This chat exceeds 1,024 tokens. Shorten it or start a new chat.")
     if expiry is not None:
         expiry.cancel()
-    stop = Event()
+    stop = StopSignal()
     events = asyncio.Queue(maxsize=140)
     task = asyncio.create_task(produce(body, tokens, stop, events))
     running[body["id"]] = (stop, task)

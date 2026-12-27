@@ -7,6 +7,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 HOST = "https://peabrane-rattle-sgl.hf.space"
+LITE = "https://peabrane-rattle-sgl-lite.hf.space"
 headers = {"Content-Type": "application/json", "User-Agent": "rattle-smoke/1"}
 
 
@@ -130,19 +131,45 @@ def test_chat():
     print("PASS hosted chat", flush=True)
 
 
+def test_nemotron():
+    with client.open(HOST + "/", timeout=30) as response:
+        assert "Nemotron 3 · 30B" in response.read().decode()
+    first = question("My code word is marigold. Reply with only that word.")
+    answer = turn(first)
+    assert answer["cached_tokens"] == 0 and "marigold" in answer["text"].lower()
+    follow = question("Which word did I give you? Reply with just that word.", first["session"],
+                      [*first["messages"], dict(role="assistant", content=answer["text"])])
+    recalled = turn(follow)
+    assert recalled["cached_tokens"] == 0 and "marigold" in recalled["text"].lower()
+    interrupted = question("Write a long story about a lighthouse on a foggy coast.", limit=128)
+    turn(interrupted, cancel=True)
+    retry = turn(question("What is 17 plus 26? Give only the number.", interrupted["session"]))
+    assert retry["cached_tokens"] == 0 and "43" in retry["text"]
+    print("PASS hosted Nemotron chat", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf", action="store_true", help="Use the caller's free ZeroGPU quota")
-    parser.add_argument("mode", choices=("limits", "chat", "all"), default="all", nargs="?")
+    parser.add_argument("--lite", action="store_true")
+    parser.add_argument("mode", choices=("limits", "chat", "all", "nemotron"), default="all", nargs="?")
     args = parser.parse_args()
+    if args.lite:
+        HOST = LITE
+    if args.mode == "nemotron" and args.lite:
+        parser.error("Nemotron runs on the default Space. Use --lite all for Qwen.")
+    hybrid = not args.lite
     if args.hf:
         from huggingface_hub import HfApi, get_token
 
         api = HfApi()
-        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < 135:
+        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (90 if hybrid else 135):
             raise SystemExit("Requires sufficient included free quota")
         headers["X-HF-Authorization"] = "Bearer " + get_token()
     if args.mode != "chat":
         test_limits()
     if args.mode != "limits":
-        test_chat()
+        if hybrid:
+            test_nemotron()
+        else:
+            test_chat()

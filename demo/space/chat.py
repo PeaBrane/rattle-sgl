@@ -1,20 +1,49 @@
 """One serialized chat lane. The model can only advance a ticket issued by Rattle."""
 import base64
+from contextlib import closing
 import hashlib
 import lzma
 import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import subprocess
+from threading import Lock
 from time import monotonic
 
 from starlette.responses import StreamingResponse
 
 PAGES, WIDTH, CHUNK = 80, 16, 128
 MAX_PROMPT, MAX_OUTPUT = 1024, 128
+PIPE_TIMEOUT = 2
+MAX_REPLY = 16384
 KEY = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 FIELDS = ("active", "waiting", "pinned", "cached", "hits", "free", "committed")
+LIVE_FIELDS = ("active", "waiting")
+RELEASE_FIELDS = (*LIVE_FIELDS, "pinned", "committed")
 DIGEST = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
+
+
+class StopSignal:
+    def __init__(self):
+        self._lock = Lock()
+        self._cancelled = self._finished = False
+
+    def set(self):
+        with self._lock:
+            if self._finished:
+                return False
+            self._cancelled = True
+            return True
+
+    def is_set(self):
+        with self._lock:
+            return self._cancelled
+
+    def _finish(self):
+        with self._lock:
+            self._finished = True
+            return self._cancelled
 
 
 class TurnResponse(StreamingResponse):
@@ -81,36 +110,72 @@ class Lane:
 
     def reset(self):
         self.session = None
-        if self.file is not None:
-            self.file.unlink(missing_ok=True)
-            self.file = None
-        if self.proc is not None:
-            proc, self.proc = self.proc, None
-            try:
+        proc, self.proc = self.proc, None
+        backing, self.file = self.file, None
+        try:
+            if proc is not None:
                 proc.stdin.close()
-                proc.wait(timeout=2)
-            except (BrokenPipeError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
-            finally:
                 proc.stdout.close()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1)
+        finally:
+            if backing is not None:
+                backing.unlink(missing_ok=True)
+
+    @staticmethod
+    def _wait_for_pipe(selector, deadline):
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not selector.select(remaining):
+            raise TimeoutError("Scheduler pipe timed out")
 
     def rpc(self, cmd):
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
-        answer = self.proc.stdout.readline()
-        if not answer:
-            raise RuntimeError("Scheduler offline")
+        deadline = monotonic() + PIPE_TIMEOUT
+        payload = memoryview((cmd + "\n").encode("ascii"))
+        answer = bytearray()
+        write_fd = self.proc.stdin.fileno()
+        read_fd = self.proc.stdout.fileno()
+        with DefaultSelector() as ready:
+            ready.register(write_fd, EVENT_WRITE)
+            while payload:
+                self._wait_for_pipe(ready, deadline)
+                try:
+                    payload = payload[os.write(write_fd, payload):]
+                except BlockingIOError:
+                    continue
+            ready.unregister(write_fd)
+            ready.register(read_fd, EVENT_READ)
+            while b"\n" not in answer:
+                self._wait_for_pipe(ready, deadline)
+                try:
+                    part = os.read(read_fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not part:
+                    raise RuntimeError("Scheduler offline")
+                answer.extend(part)
+                if len(answer) > MAX_REPLY:
+                    raise RuntimeError("Oversized scheduler reply")
+        if answer.index(b"\n") != len(answer) - 1:
+            raise RuntimeError("Unexpected scheduler reply")
         return list(map(int, answer.split()))
 
     def stats(self):
         return dict(zip(FIELDS, self.rpc("M"), strict=True))
 
+    def live_stats(self, stats):
+        if self.kv_bytes is None:
+            return {key: stats[key] for key in LIVE_FIELDS}
+        return stats
+
     def plan(self):
         batch, rid, ticket, start, n, count, *data = self.rpc("P")
         pages = data[:n]
+        chunk = MAX_PROMPT if self.kv_bytes is None else CHUNK
         if (batch != 1 or rid != self.serial or count + n != len(data)
-                or not 1 <= count <= CHUNK or not 0 <= start < start + count <= PAGES * WIDTH
+                or not 1 <= count <= chunk or not 0 <= start < start + count <= PAGES * WIDTH
                 or n != (start + count + WIDTH - 1) // WIDTH or len(set(pages)) != n
                 or any(p < 0 or p >= PAGES for p in pages)):
             raise RuntimeError("Invalid scheduler plan")
@@ -119,19 +184,35 @@ class Lane:
     def generate(self, session, prompt, limit, stop, emit):
         self.serial += 1
         rid = self.serial
-        if (session != self.session or self.file is None or not self.file.is_file()
-                or self.file.stat().st_size != self.kv_bytes):
-            self.reset()
-            self.proc = subprocess.Popen([self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         text=True, encoding="ascii", env={})
-            self.proc.stdin.write(f"{PAGES} {WIDTH} 1 {CHUNK}\n")
-            self.file = self.binary.parent / f"kv-{rid}"
-            self.session = session
-        if self.rpc(f"S {rid} {limit} " + " ".join(map(str, prompt))) != [1]:
-            raise RuntimeError("Rejected admission")
+        cold = self.kv_bytes is None
         out = []
-        first = stream = prefix = None
+        first = stream = None
+        prefix = 0 if cold else None
+
+        def publish(token, now, stats):
+            nonlocal first
+            first = first or now
+            out.append(token)
+            elapsed = now - first
+            emit(dict(type="update", text=self.decode(out), completion_tokens=len(out),
+                      rate=(len(out) - 1) / elapsed if elapsed else None, stats=self.live_stats(stats)))
+
         try:
+            init = ""
+            if (cold or session != self.session or self.file is None or not self.file.is_file()
+                    or self.file.stat().st_size != self.kv_bytes):
+                self.reset()
+                self.proc = subprocess.Popen([self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             bufsize=0, env={})
+                os.set_blocking(self.proc.stdin.fileno(), False)
+                os.set_blocking(self.proc.stdout.fileno(), False)
+                chunk = MAX_PROMPT if cold else CHUNK
+                init = f"{PAGES} {WIDTH} 1 {chunk}\n"
+                if not cold:
+                    self.file = self.binary.parent / f"kv-{rid}"
+                    self.session = session
+            if self.rpc(f"{init}S {rid} {limit} " + " ".join(map(str, prompt))) != [1]:
+                raise RuntimeError("Rejected admission")
             while True:
                 if stop.is_set():
                     if self.rpc(f"C {rid}") != [1]:
@@ -139,56 +220,75 @@ class Lane:
                     reason = "cancelled"
                     break
                 ticket, row = self.plan()
-                if stream is None:
+                starting = stream is None
+                if cold:
+                    start, _, tokens = row
+                    expected = (0, len(prompt)) if starting else (len(prompt) + len(out) - 1, 1)
+                    if (start, len(tokens)) != expected:
+                        raise RuntimeError("Invalid cold scheduler plan")
+                if starting:
                     prefix = row[0]
                     emit(dict(type="start", prompt_tokens=len(prompt), cached_tokens=prefix,
-                              stats=self.stats()))
-                    stream = self.worker(str(self.file), row)
+                              stats=self.live_stats(self.stats())))
+                    stream = self.worker(None if cold else str(self.file), row)
+                token = 0  # A cancelled ticket can be acknowledged without publishing the worker result.
+                if not stop.is_set():
                     try:
-                        token = next(stream)
+                        token = next(stream) if starting else stream.send(row)
                     except RuntimeError as exc:
-                        # The SDK released the grant before launching the worker.
                         if not stop.is_set() or not str(exc).startswith("Connection closed by visitor"):
                             raise
-                        token = 0  # The cancelled ticket is acknowledged without publication.
-                else:
-                    token = stream.send(row)
-                if stop.is_set():
+                cancelled = stop.is_set()
+                if cancelled:
                     if self.rpc(f"C {rid}") != [1]:
                         raise RuntimeError("Missing in-flight cancellation")
                 code, = self.rpc(f"D {rid} {ticket} {token} {int(token in self.eos)}")
-                if code in (1, 2):
-                    now = monotonic()
-                    first = first or now
-                    out.append(token)
-                    elapsed = now - first
-                    emit(dict(type="update", text=self.decode(out), completion_tokens=len(out),
-                              rate=(len(out) - 1) / elapsed if elapsed else None, stats=self.stats()))
+                if (code == 3) != cancelled:
+                    raise RuntimeError("Unexpected cancellation result")
+                if code == 1:
+                    publish(token, monotonic(), self.stats())
                 if code in (2, 3, 4):
+                    ended = monotonic()
                     reason = {2: "length", 3: "cancelled", 4: "stop"}[code]
                     break
-                if code not in (0, 1):
+                if code != 1 and (code != 0 or cold):
                     raise RuntimeError("Unexpected ticket result")
             stats = self.stats()
-            if any(stats[k] for k in ("active", "waiting", "pinned", "committed")):
+            if any(stats[key] for key in RELEASE_FIELDS):
                 raise RuntimeError("Unreleased request")
-            if reason == "cancelled":
+            finalization_error = None
+            if stream is not None:
+                worker, stream = stream, None
+                try:
+                    with closing(worker):
+                        if reason != "cancelled" and not stop.is_set():
+                            # Reuse requires completed export; cold workers also terminate here.
+                            try:
+                                worker.send(None)
+                            except StopIteration:
+                                pass
+                            else:
+                                raise RuntimeError("Worker did not finish")
+                except Exception as exc:
+                    finalization_error = exc
+            # A Stop can win during the terminal acknowledgement, export or worker teardown.
+            if stop._finish():
+                reason = "cancelled"
+            elif finalization_error is not None:
+                raise finalization_error
+            if reason == "cancelled" or cold:
                 self.reset()
                 # Preserve the final zero-pin observation, without reporting the discarded cache.
-                stats = {key: stats[key] for key in ("active", "waiting", "pinned", "committed")}
-            else:
-                # The next admission is forbidden until the GPU has exported every published slot.
-                try:
-                    stream.send(None)
-                except StopIteration:
-                    pass
-                else:
-                    raise RuntimeError("Worker did not finish")
+                stats = {key: stats[key] for key in RELEASE_FIELDS}
+            if reason == "length":
+                publish(token, ended, stats)
             emit(dict(type="done", reason=reason, text=self.decode(out), prompt_tokens=len(prompt),
                       completion_tokens=len(out), cached_tokens=prefix, stats=stats))
         except BaseException:
-            self.reset()
+            stop._finish()
+            try:
+                if stream is not None:
+                    stream.close()
+            finally:
+                self.reset()
             raise
-        finally:
-            if stream is not None:
-                stream.close()

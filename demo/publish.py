@@ -8,51 +8,70 @@ from pathlib import Path
 from huggingface_hub import CommitOperationAdd, HfApi
 
 SPACE = "PeaBrane/rattle-sgl"
+LITE = "PeaBrane/rattle-sgl-lite"
 SHA = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
 PUBLIC = ("README.md", "requirements.txt", "app.py", "chat.py", "index.html")
 ROOT = Path(__file__).parent / "space"
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path)
-    parser.add_argument("--publish", metavar="EXPECTED_HEAD")
-    args = parser.parse_args()
-    api = HfApi()
-    info = api.space_info(SPACE)
+def release(nemotron):
+    files = {name: (ROOT / name).read_text(encoding="utf-8") for name in PUBLIC}
+    if nemotron:
+        files["README.md"] = (ROOT.parent / "nemotron.md").read_text(encoding="utf-8")
+        for name, old, new in (
+            ("app.py", "HYBRID = False", "HYBRID = True"),
+            ("index.html", "Qwen3 · 0.6B", "Nemotron 3 · 30B"),
+            ("index.html", "Chat with Qwen3", "Chat with Nemotron 3 Nano"),
+            ("index.html", 'id="cache" class="block"', 'id="cache" class="block" data-ephemeral'),
+        ):
+            if files[name].count(old) != 1:
+                raise ValueError(f"Unexpected {name} template")
+            files[name] = files[name].replace(old, new)
+    return {name: content.encode() for name, content in files.items()}
+
+
+def publish(api, space, head, model, binary=None):
+    info = api.space_info(space)
     runtime = info.runtime
     if (api.whoami()["name"] != "PeaBrane" or info.sdk != "gradio"
             or (runtime.requested_hardware or runtime.hardware) != "zero-a10g"
             or runtime.hardware not in (None, "zero-a10g")):
         raise SystemExit("Expected the owner's free ZeroGPU Gradio Space")
-    if args.binary:
-        data = args.binary.read_bytes()
+    if not head or head != info.sha or info.id != space:
+        raise SystemExit("Review the updated Space before publishing")
+    files = release(model == "nemotron")
+    if binary:
+        if set(f.rfilename for f in info.siblings) - {".gitattributes", "README.md"}:
+            raise SystemExit("Install private release parts only on a reviewed empty Space")
+        data = binary.read_bytes()
         if hashlib.sha256(data).hexdigest() != SHA:
             raise SystemExit("Scheduler digest does not match checked release")
         payload = base64.b64encode(lzma.compress(data)).decode()
-        existing = api.get_space_secrets(SPACE)
+        existing = api.get_space_secrets(space)
         for index, start in enumerate(range(0, len(payload), 24000)):
             name = f"SCHEDULER_{index}"
             if name in existing:
                 continue
+            if api.space_info(space).sha != head:
+                raise SystemExit("Space changed during release")
             try:
-                api.add_space_secret(SPACE, name, payload[start:start+24000])
+                api.add_space_secret(space, name, payload[start:start+24000])
             except Exception as exc:
                 response = getattr(exc, "response", None)
                 code = getattr(response, "status_code", None)
                 raise SystemExit(f"Could not set {name} ({type(exc).__name__}, HTTP {code})") from None
             print("Installed", name)
-    if args.publish:
-        if args.publish != info.sha:
-            raise SystemExit("Review the updated Space before publishing")
-        ops = []
-        for name in PUBLIC:
-            data = (ROOT / name).read_bytes()
-            data.decode("utf-8")
-            ops.append(CommitOperationAdd(path_in_repo=name, path_or_fileobj=data))
-        print(api.create_commit(repo_id=SPACE, repo_type="space", parent_commit=info.sha,
-                                operations=ops, commit_message="Serve Qwen3 chat on free ZeroGPU").oid)
+    ops = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=data)
+           for name, data in files.items()]
+    return api.create_commit(repo_id=space, repo_type="space", parent_commit=head,
+                             operations=ops, commit_message=f"Serve {model} chat on free ZeroGPU").oid
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--publish", metavar="EXPECTED_HEAD", required=True)
+    parser.add_argument("--space", choices=(SPACE, LITE), default=SPACE)
+    parser.add_argument("--model", choices=("qwen", "nemotron"), required=True)
+    args = parser.parse_args()
+    print(publish(HfApi(), args.space, args.publish, args.model, args.binary))
