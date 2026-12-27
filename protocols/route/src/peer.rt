@@ -1,0 +1,54 @@
+#![dialect(Rattle)]
+
+//! Advisory HiCache transfers. The destination still validates and pins
+//! local pages, and the donor must check exact tokens before export.
+
+/// Peer traffic is opt-in on both ends. Keep a lightly loaded warm worker
+/// serving directly instead of asking it to ship pages to another worker.
+#[total]
+pub fn eligible(
+    slot: usize, domain: u64, queue: u32, donor: usize, donor_domain: u64,
+    donor_queue: u32, epoch: u64, active: bool, age_ms: u64,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((slot ≢ donor) × (0 < domain) × (domain ≡ donor_domain) ×
+            (queue + 2 ≤ donor_queue) × (0 < epoch) × (active ≡ true) × (age_ms < 3000))
+    }
+{
+    slot != donor && domain != 0 && domain == donor_domain &&
+        (queue as u64) + 2 <= donor_queue as u64 && epoch != 0 && active && age_ms < 3000
+}
+
+/// Given the end of a contiguous exportable span, return the half-open
+/// fetch range and total route cost in half units. Charge every restore
+/// plus one half unit per network pull. This is a heuristic, not a timing.
+#[total]
+pub fn quote(queue: u32, pages: u32, gpu: u32, cpu: u32, end: u32) -> Option<(u32, u32, u64)>
+    ensures eligible {
+        (result ≢ None) ↔ ((gpu + cpu < end) × (end ≤ pages) × (pages ≤ 63))
+    }
+    ensures range {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p →
+        (p.0 ≡ gpu + cpu) × (p.0 < p.1) × (p.1 ≡ end) × (p.1 ≤ pages)
+    }
+    ensures price {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p →
+        p.2 ≡ 8 * queue + 4 * (pages - end) + 2 * cpu + 3 * (end - (gpu + cpu))
+    }
+    ensures locality {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p →
+        8 * queue + 4 * (pages - end) + 2 * (end - gpu) < p.2
+    }
+    ensures savings {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p →
+        p.2 < 8 * queue + 4 * (pages - gpu - cpu) + 2 * cpu
+    }
+{
+    if end > pages || pages > 63 || gpu >= end || cpu >= end - gpu {
+        return None;
+    }
+    let begin = gpu + cpu;
+    let span = end - begin;
+    let price = 8 * (queue as u64) + 4 * ((pages - end) as u64) + 2 * (cpu as u64);
+    Some((begin, end, price + 3 * (span as u64)))
+}

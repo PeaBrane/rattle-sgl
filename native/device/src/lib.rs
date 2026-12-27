@@ -6,13 +6,14 @@
 #![forbid(unsafe_code)]
 
 mod mock;
+mod peer;
 mod server;
 mod wire;
 
 use std::{fmt, io};
 
 pub use mock::Mock;
-pub use server::serve;
+pub use server::{serve, serve_peer};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -78,6 +79,25 @@ pub trait Backend: Send + Sync {
     fn copy(&self, source: usize, ranges: &[(usize, usize)]) -> Result<(), String>;
     /// Each pair is (GPU page, CPU page). Restore copies CPU to GPU.
     fn tier(&self, restore: bool, pages: &[(usize, usize)]) -> Result<(), String>;
+    /// Stable host-page encoding. Zero disables peer exchange. The scheduler's
+    /// shared domain must additionally identify the exact weights and KV layout.
+    fn peer_format(&self) -> u64 {
+        0
+    }
+    /// Bytes per full host page, fixed for the lifetime of this backend.
+    fn peer_size(&self) -> usize {
+        0
+    }
+    /// Copy one pinned host page to private storage. Both peer operations
+    /// must be quiescent even on Err, which is treated as a recoverable miss.
+    fn peer_export(&self, _slot: usize) -> Result<Vec<u8>, String> {
+        Err("peer export unavailable".into())
+    }
+    /// Only the local scheduler may grant this unpublished destination.
+    /// Never retain the buffer. On Err its slot will be discarded.
+    fn peer_import(&self, _slot: usize, _bytes: &[u8]) -> Result<(), String> {
+        Err("peer import unavailable".into())
+    }
     /// Scrub granted (physical slot, length) ranges. Full acceptance can
     /// yield an empty slice and a racing cancellation can enlarge the scrub.
     fn clear(&self, ranges: &[(usize, usize)]) -> Result<(), String>;

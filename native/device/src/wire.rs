@@ -66,7 +66,7 @@ fn word(r: &mut impl Read) -> DeviceResult<u32> {
     Ok(u32::from_le_bytes(exact(r)?))
 }
 
-fn id(r: &mut impl Read) -> DeviceResult<u64> {
+pub(super) fn id(r: &mut impl Read) -> DeviceResult<u64> {
     Ok(u64::from_le_bytes(exact(r)?))
 }
 

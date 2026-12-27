@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{cache, page, pages, tier_gate, Request};
+use crate::{cache, page, pages, peer_gate, tier_gate, Request};
 use std::collections::HashMap;
 
 pub const COMPUTE: u8 = 5;
@@ -16,6 +16,20 @@ struct Flight {
     restore: bool,
 }
 
+struct Export {
+    cpu: usize,
+    ticket: u64,
+    key: u64,
+    generation: u64,
+}
+
+struct Import {
+    cpu: usize,
+    source: page::Page,
+    prefix: Vec<u32>,
+    width: usize,
+}
+
 pub struct HiCache {
     // GPU page ownership lives in Pool. These records cover only the DMA
     // lease of the request's private, pinned last page.
@@ -25,6 +39,8 @@ pub struct HiCache {
     hints: Vec<(u64, u64)>, // (key, parent) at publication, even if the parent is later evicted
     ages: Vec<u64>,
     flights: HashMap<u64, Flight>,
+    outgoing: Option<Export>,
+    incoming: Option<Import>,
     spills: usize,
     restores: usize,
 }
@@ -34,7 +50,7 @@ impl HiCache {
         Self {
             gpu: vec![page::vacant(); gpu], cpu: vec![page::vacant(); cpu],
             index: HashMap::new(), hints: if routing { vec![(0, 0); cpu] } else { Vec::new() },
-            ages: vec![0; cpu], flights: HashMap::new(),
+            ages: vec![0; cpu], flights: HashMap::new(), outgoing: None, incoming: None,
             spills: 0, restores: 0,
         }
     }
@@ -49,6 +65,99 @@ impl HiCache {
             .filter(|(key, _)| !gpu.contains_key(key)).collect()
     }
 
+    // A restore leaves its source readable. A private import has no entry.
+    pub fn contains(&self, prefix: &[u32]) -> bool {
+        self.index.contains_key(prefix)
+    }
+
+    // A page can be locally GPU-hot and still have a CPU image to export.
+    // The receiver must request it by the full token vector, never by hint.
+    pub fn exportable(&self) -> HashMap<u64, u64> {
+        if self.hints.is_empty() ||
+            !peer_gate::available(self.outgoing.is_some(), self.gpu.len(), self.cpu.len()) {
+            return HashMap::new();
+        }
+        self.index.values().filter_map(|&cpu| {
+            let p = &self.cpu[cpu];
+            (p.ticket == 0 && p.readers == 0).then_some(self.hints[cpu])
+        }).collect()
+    }
+
+    /// The adapter copies this slot to private storage and acknowledges
+    /// local quiescence before sending that storage over the peer network.
+    pub fn begin_export(
+        &mut self, prefix: &[u32], serial: &mut u64,
+    ) -> Option<(u64, usize, u64)> {
+        if !peer_gate::available(self.outgoing.is_some(), self.gpu.len(), self.cpu.len()) {
+            return None;
+        }
+        let (stored, &cpu) = self.index.get_key_value(prefix)?;
+        let p = &mut self.cpu[cpu];
+        let ticket = peer_gate::pin(p, stored, prefix, serial);
+        if ticket == 0 {
+            return None;
+        }
+        self.outgoing = Some(Export { cpu, ticket, key: p.key, generation: p.generation });
+        self.ages[cpu] = ticket;
+        Some((ticket, cpu, p.generation))
+    }
+
+    pub fn end_export(&mut self, ticket: u64, generation: u64) -> bool {
+        let Some(f) = &mut self.outgoing else { return false };
+        if !peer_gate::release(
+            &mut self.cpu[f.cpu], &mut f.ticket, f.key, f.generation, ticket, generation,
+        ) {
+            return false;
+        }
+        self.outgoing = None;
+        true
+    }
+
+    /// Width comes from the local pool. The caller binds the private
+    /// transfer to this exact prefix and the same model and layout.
+    pub fn begin_import(
+        &mut self, prefix: &[u32], width: usize, serial: &mut u64,
+    ) -> Option<(u64, usize, u64)> {
+        if !peer_gate::available(self.incoming.is_some(), self.gpu.len(), self.cpu.len()) {
+            return None;
+        }
+        let cpu = self.victim()?;
+        let occupied = self.cpu[cpu].key != 0;
+        let (ticket, source) = peer_gate::reserve(
+            &mut self.cpu[cpu], serial, prefix.len(), width, self.index.contains_key(prefix),
+        );
+        if ticket == 0 {
+            return None;
+        }
+        if occupied {
+            self.index.retain(|_, slot| *slot != cpu);
+        }
+        self.ages[cpu] = 0;
+        self.incoming = Some(Import { cpu, source, prefix: prefix.to_vec(), width });
+        Some((ticket, cpu, self.cpu[cpu].generation))
+    }
+
+    /// Even on failure, wait for a quiescent write receipt. A stale
+    /// receipt consumes nothing. A matching discard returns Some(false).
+    pub fn end_import(
+        &mut self, row: &mut Request, ticket: u64, generation: u64, success: bool,
+    ) -> Option<bool> {
+        let f = self.incoming.as_mut()?;
+        let (accepted, keep) = peer_gate::settle(
+            &mut f.source, &mut self.cpu[f.cpu], ticket, generation,
+            row.lane, &mut row.ticket, row.cancelled, success, self.index.contains_key(&f.prefix),
+        );
+        if !accepted {
+            return None;
+        }
+        let f = self.incoming.take().unwrap();
+        if keep {
+            self.ages[f.cpu] = ticket;
+            self.install(f.cpu, f.prefix, f.width);
+        }
+        Some(keep)
+    }
+
     pub fn metrics(&self) -> String {
         format!(",\"dma\":{},\"cpu_cached\":{},\"spills\":{},\"restores\":{}",
                 self.flights.len(), self.index.len(), self.spills, self.restores)
@@ -59,18 +168,33 @@ impl HiCache {
         (f.gpu, f.cpu)
     }
 
-    fn destination(&mut self) -> usize {
+    fn install(&mut self, cpu: usize, prefix: Vec<u32>, width: usize) {
+        if !self.hints.is_empty() {
+            let (prior, page) = prefix.split_at(prefix.len() - width);
+            let parent = cache::extend_hint(cache::ROOT_HINT, prior);
+            self.hints[cpu] = (cache::extend_hint(parent, page), parent);
+        }
+        assert!(self.index.insert(prefix, cpu).is_none());
+    }
+
+    fn victim(&self) -> Option<usize> {
         // Every CPU entry carries its entire prefix, so all are leaves.
-        // With at most eight rows and one batch per copy lane a victim exists.
-        let pins: Vec<usize> = self.cpu.iter().map(|p| (p.ticket != 0) as usize).collect();
-        let cpu = pages::victim(&pins, &vec![0; pins.len()], &self.ages).unwrap();
+        let pins: Vec<usize> = self.cpu.iter()
+            .map(|p| (p.ticket != 0 || p.readers != 0) as usize).collect();
+        pages::victim(&pins, &vec![0; pins.len()], &self.ages)
+    }
+
+    fn destination(&mut self) -> Option<usize> {
+        // Each local DMA has a distinct GPU page. Peer leases leave at
+        // least that many CPU slots available to these local operations.
+        let cpu = self.victim()?;
         let key = self.cpu[cpu].key;
         if key != 0 {
             assert!(page::evict(&mut self.cpu[cpu], key));
             self.index.retain(|_, slot| *slot != cpu);
         }
         self.ages[cpu] = 0;
-        cpu
+        Some(cpu)
     }
 
     fn launch(&mut self, gpu: usize, cpu: usize, restore: bool, serial: &mut u64) -> u64 {
@@ -94,44 +218,32 @@ impl HiCache {
         ticket
     }
 
-    pub fn dispatch(
-        &mut self, lane: u8, active: &mut [Request], pool: &mut cache::Pool,
-        serial: &mut u64,
-    ) -> usize {
-        let width = pool.width;
-        let mut count = 0;
-        for r in active {
-            let remaining = r.tokens.len() - r.ready;
-            let cpu = if r.ticket == 0 && r.pending == 0 && r.ready % width == 0 && remaining > width {
-                self.index.get(&r.tokens[..r.ready + width]).copied()
-            } else {
-                None
-            };
-            if tier_gate::select(r.ticket, r.pending, remaining, width, cpu.is_some()) != lane {
-                continue;
-            }
-            assert!(!r.cancelled && r.ticket == 0);
-            if lane == RESTORE && self.cpu[cpu.unwrap()].ticket != 0 {
-                // A peer is already restoring this immutable source. Revalidate next batch.
-                continue;
-            }
-            if lane != SPILL {
-                // Stop at one page so no new edge becomes visible ahead of its copy.
-                r.prepare(pool, width - r.ready % width);
-            }
-            r.lane = lane;
-            if lane == COMPUTE {
-                r.issue(pool, serial);
-            } else {
-                let gpu = *r.table.last().unwrap();
-                assert_eq!(pool.refs[gpu], 1);
-                let slot = if lane == RESTORE { cpu.unwrap() } else { self.destination() };
-                r.ticket = self.launch(gpu, slot, lane == RESTORE, serial);
-                r.pending = 0;
-            }
-            count += 1;
+    pub fn hit(&self, r: &Request, width: usize) -> Option<usize> {
+        if r.ticket != 0 || r.pending != 0 || r.ready % width != 0 || r.tokens.len() - r.ready <= width {
+            return None;
         }
-        count
+        self.index.get(&r.tokens[..r.ready + width]).copied()
+    }
+
+    pub fn transfer(
+        &mut self, r: &mut Request, pool: &mut cache::Pool, serial: &mut u64,
+        lane: u8, cpu: Option<usize>,
+    ) -> bool {
+        let restore = lane == RESTORE;
+        let slot = if restore {
+            let slot = cpu.unwrap();
+            if self.cpu[slot].ticket != 0 { return false; }
+            r.prepare(pool, pool.width);
+            slot
+        } else {
+            let Some(slot) = self.destination() else { return false };
+            slot
+        };
+        let gpu = *r.table.last().unwrap();
+        assert_eq!(pool.refs[gpu], 1);
+        r.ticket = self.launch(gpu, slot, restore, serial);
+        r.pending = 0;
+        true
     }
 
     /// On rejection leave every ticket, generation, index entry and pin untouched.
@@ -158,7 +270,7 @@ impl HiCache {
 
         // Discard stale traffic before looking up a possibly retired flight.
         // A malformed reply for the live ticket is a worker invariant failure.
-        if ticket == 0 || r.ticket != ticket || r.lane != lane {
+        if !matches!(lane, SPILL | RESTORE) || ticket == 0 || r.ticket != ticket || r.lane != lane {
             return None;
         }
         assert_eq!(prediction, (0, false));
@@ -181,12 +293,7 @@ impl HiCache {
                 r.prediction = (0, false);
             } else {
                 self.spills += 1;
-                if !self.hints.is_empty() {
-                    let (prior, page) = prefix.split_at(prefix.len() - width);
-                    let parent = cache::extend_hint(cache::ROOT_HINT, prior);
-                    self.hints[f.cpu] = (cache::extend_hint(parent, page), parent);
-                }
-                assert!(self.index.insert(prefix.to_vec(), f.cpu).is_none());
+                self.install(f.cpu, prefix.to_vec(), width);
             }
         }
         self.flights.remove(&ticket);

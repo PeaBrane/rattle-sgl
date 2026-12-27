@@ -1,4 +1,4 @@
-"""Hold real --serve-pd tickets at each stage against two CPU checksum stores."""
+"""Hold eager PD tickets at each stage against two CPU checksum stores."""
 
 import argparse
 from contextlib import ExitStack
@@ -272,7 +272,7 @@ def run(binary):
     with ExitStack() as stack:
         listeners = [listener(stack) for _ in range(4)]
         ports = [str(sock.getsockname()[1]) for sock in listeners]
-        process = start_process(stack, binary, "--serve-pd", "0", *ports, "--kv-events")
+        process = start_process(stack, binary, "--serve-pd-eager", "0", *ports, "--kv-events")
         prefill, decode = Mock(PAGES, WIDTH), Mock(PAGES, WIDTH)
         p = Lane(stack, listeners[0], 0x50443101, prefill)
         d = Lane(stack, listeners[1], 0x50443102, decode)

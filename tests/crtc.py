@@ -6,6 +6,7 @@ import json
 import random
 from time import monotonic, sleep
 
+from protocols.route.index import Index as ReplayIndex
 from tests.local_index import Index
 from tests.reactor import TIMEOUT, accept_lane, listener
 from tests.tier_reactor import WIDTH
@@ -39,10 +40,10 @@ def response(fields):
 
 
 @contextmanager
-def poll(server):
+def poll(server, version=2):
     with ExitStack() as stack:
         link, reader = accept_lane(stack, server)
-        assert reader.readline(256) == b"GET /routing/v2 HTTP/1.1\r\n"
+        assert reader.readline(256) == f"GET /routing/v{version} HTTP/1.1\r\n".encode()
         for _ in range(32):
             if reader.readline(1024) == b"\r\n":
                 break
@@ -55,7 +56,7 @@ class CRTC(Index):
     def __init__(self, stack, binary, instance, workers=1, interval=0):
         self.servers = [listener(stack) for _ in range(workers)]
         ports = [s.getsockname()[1] for s in self.servers]
-        super().__init__(stack, binary, instance, ports, interval, crtc=True)
+        super().__init__(stack, binary, instance, ports, interval)
 
     def refresh(self, *frames):
         def serve():
@@ -83,6 +84,7 @@ def forks(binary):
         paths.append(base[:rng.randrange(1, len(base))] + (label, 7, 8))
     with ExitStack() as stack:
         index = CRTC(stack, binary, 41, workers=2)
+        flat = stack.enter_context(ReplayIndex(binary, 2))
         for seq in range(1, 65):
             views, frames = [], []
             for slot in range(2):
@@ -101,6 +103,10 @@ def forks(binary):
                 queue = rng.randrange(3)
                 views.append((tiers, queue))
                 frames.append(frame(seq, gpu, cpu, epoch=slot + 1, queue=queue))
+                # The replay oracle receives rooted page IDs without parent
+                # pairs. Compare only complete, fresh snapshots on both sides.
+                assert flat.snapshot(slot, slot + 1, seq, queue,
+                                     [k for _, k in gpu], [k for _, k in cpu]) == "applied"
             index.refresh(*frames)
             for path in paths:
                 prompt = tokens(path) + [42] * rng.randrange(2)
@@ -116,7 +122,12 @@ def forks(binary):
                     ranked.append((4 * queue - 2 * gpu - cpu, slot != sticky, row))
                 expected = min(ranked)[2]
                 actual = index.read(prompt)
-                assert actual == expected, (path, eligible, expected, actual)
+                keys = [key(eligible[:i]) for i in range(1, len(eligible) + 1)]
+                hit = flat.choose(sticky, keys)
+                baseline = (hit.worker, hit.epoch, hit.seq, hit.gpu, hit.cpu, hit.queue)
+                assert hit.ready and actual == expected == baseline, (
+                    path, eligible, expected, actual, baseline,
+                )
 
 
 def replay(binary):
@@ -168,8 +179,8 @@ def replay(binary):
                 bad[2] = epoch
             check(bad, None)
             check(valid, None)  # A duplicate cannot restore eligibility after a failed poll.
-        # Full occupancy exceeds the old v1 frame buffer. The longest query
-        # still reserves a token for logits and probes at most 63 pages.
+        # At full occupancy the longest query still reserves a token for
+        # logits and probes at most 63 pages.
         path = tuple(range(1, 65))
         chain = [(key(path[:i]), key(path[:i + 1])) for i in range(64)]
         leaves = [(ROOT, key((i,))) for i in range(100, 804)]
@@ -253,4 +264,4 @@ if __name__ == "__main__":
     replay(args.route)
     retire(args.route)
     publication(args.route)
-    print("CRTC route checks passed (896 fork choices, replay, invalid polls, concurrent reads)")
+    print("CRTC route checks passed (896 choices vs map and token paths, replay, invalid polls, concurrent reads)")

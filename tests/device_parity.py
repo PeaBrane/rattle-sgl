@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import struct
 import sys
 from threading import Event
 from time import monotonic_ns
@@ -29,7 +30,7 @@ MODES = {
     "compute": ("serving.compute_worker", "--serve", 1),
     "tier": ("serving.tier_device", "--serve-hicache", 3),
     "spec": ("serving.spec_device", "--serve-spec", 1),
-    "pd": ("serving.pd_device", "--serve-pd", 4),
+    "pd": ("serving.pd_device", "--serve-pd-eager", 4),
 }
 
 
@@ -40,7 +41,9 @@ class MockTokenizer:
 
 
 class ReplyGate:
-    """Hold actual mock replies across admission or Stop, independent of CPU speed."""
+    """Hold a worker reply across admission or Stop, independent of device speed."""
+
+    IMPORT = struct.Struct("<QQQ")
 
     def __init__(self):
         self.open = Event()
@@ -48,7 +51,9 @@ class ReplyGate:
         self.held = Event()
 
     @contextmanager
-    def pause(self):
+    def pause(self, *, imported=None):
+        self.expected = imported
+        self.receipt = None
         self.held.clear()
         self.open.clear()
         try:
@@ -56,10 +61,27 @@ class ReplyGate:
         finally:
             self.open.set()
 
-    def forward(self):
+    def wait(self):
+        assert self.held.wait(15), "expected a worker receipt"
+        if self.expected is not None:
+            ticket, generation, success = self.receipt
+            assert ticket and generation and success == self.expected, self.receipt
+        return self.receipt
+
+    def forward(self, worker, chunk):
         if not self.open.is_set():
+            if self.expected is not None:
+                # One outstanding import. A partial read is insufficient to
+                # distinguish a successful installation from a miss.
+                while len(chunk) < self.IMPORT.size:
+                    assert select.select([worker], [], [], 10)[0], "incomplete import reply"
+                    part = worker.recv(self.IMPORT.size - len(chunk))
+                    assert part, "truncated import receipt"
+                    chunk += part
+                self.receipt = self.IMPORT.unpack(chunk)
             self.held.set()
-            assert self.open.wait(30), "mock reply was never released"
+            assert self.open.wait(30), "worker reply was never released"
+        return chunk
 
 
 def observe(listener, target, stop, receipts, gate):
@@ -78,7 +100,7 @@ def observe(listener, target, stop, receipts, gate):
                 break
             if source is worker:
                 if gate is not None:
-                    gate.forward()
+                    chunk = gate.forward(worker, chunk)
                 else:
                     replies.extend(chunk)
                 host.sendall(chunk)
@@ -90,6 +112,14 @@ def observe(listener, target, stop, receipts, gate):
         for rid, ticket, token, eos in REPLY.iter_unpack(replies[20:]):
             assert rid and ticket and (token, eos) == (0, 0)
             receipts.append([rid, ticket])
+
+
+@contextmanager
+def watch_reply(ports, lane):
+    selected = [ports[lane]]
+    with watch_lanes(selected, {}, mock=True, split=False) as gate:
+        ports[lane] = selected[0]
+        yield gate
 
 
 @contextmanager
@@ -130,7 +160,7 @@ def server(args, report, name):
     if name == "native":
         command = [str(args.worker), "--mode", args.mode]
     command.extend(["--model", args.model])
-    arm = report["arms"][name] = dict(command=command, requests=[], checkpoints={}, blocks=[])
+    arm = report["arms"][name] = dict(command=command, host_mode=flag, requests=[], checkpoints={}, blocks=[])
     worker = host = None
     try:
         with ExitStack() as stack:

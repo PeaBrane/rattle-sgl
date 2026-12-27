@@ -1,6 +1,6 @@
 //! Keep the private index pipe synchronized even if a client cancels its lookup.
-use crate::cli::Target;
-use crate::client::{Error, Generation};
+use crate::cli::{IndexMode, Target};
+use crate::client::{Error, Generation, PeerHint};
 use anyhow::Result;
 use std::fmt::Write;
 use std::net::Ipv4Addr;
@@ -15,26 +15,39 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-type Reply = oneshot::Sender<Result<(u16, u64), Error>>;
+const PAGE_WIDTH: usize = 16;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Route {
+    port: u16,
+    id: u64,
+    peer: Option<PeerHint>,
+}
+
+type Reply = oneshot::Sender<Result<Route, Error>>;
+type Query = (String, usize, Reply);
 
 pub enum Hosts {
     Direct(u16),
-    Indexed(mpsc::Sender<(String, Reply)>),
+    Indexed(mpsc::Sender<Query>),
 }
 
 impl Hosts {
     pub fn new(target: Target<'_>) -> Result<Self> {
-        let (binary, instance, ports, crtc) = match target {
+        let (binary, instance, ports, mode) = match target {
             Target::Direct(port) => return Ok(Self::Direct(port)),
             Target::Indexed {
                 binary,
                 instance,
                 ports,
-                crtc,
-            } => (binary, instance, ports, crtc),
+                mode,
+            } => (binary, instance, ports, mode),
         };
         let mut child = Command::new(binary)
-            .arg(if crtc { "--crtc" } else { "--live" })
+            .arg(match mode {
+                IndexMode::Crtc => "--crtc",
+                IndexMode::Peer => "--peer",
+            })
             .arg(instance.to_string())
             .arg("250")
             .args(ports.iter().map(u16::to_string))
@@ -44,9 +57,9 @@ impl Hosts {
             .spawn()?;
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let (tx, rx) = mpsc::channel::<(String, Reply)>(128);
+        let (tx, rx) = mpsc::channel(128);
         tokio::spawn(async move {
-            pump(rx, input, output, &ports, instance).await;
+            pump(rx, input, output, &ports, instance, mode).await;
             let _ = timeout(Duration::from_secs(1), child.wait()).await;
         });
         Ok(Self::Indexed(tx))
@@ -64,10 +77,12 @@ impl Hosts {
             Self::Direct(port) => *port,
             Self::Indexed(tx) => {
                 let (reply, response) = oneshot::channel();
-                tx.try_send(("?\n".into(), reply))
+                tx.try_send(("?\n".into(), 0, reply))
                     .map_err(|_| anyhow::anyhow!("index busy"))?;
-                let (port, _) = response.await?.map_err(|_| anyhow::anyhow!("no route"))?;
-                port
+                response
+                    .await?
+                    .map_err(|_| anyhow::anyhow!("no route"))?
+                    .port
             }
         };
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
@@ -105,31 +120,95 @@ impl Hosts {
             write!(line, "{token} ").unwrap();
         }
         line.push('\n');
+        // The final prompt token is reserved for logits.
+        let full_pages = (tokens.len() - 1) / PAGE_WIDTH;
         let (reply, response) = oneshot::channel();
-        tx.try_send((line, reply)).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => Error::Overloaded,
-            mpsc::error::TrySendError::Closed(_) => Error::Unavailable,
-        })?;
-        let (port, id) = response.await.map_err(|_| Error::Unavailable)??;
+        tx.try_send((line, full_pages, reply))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => Error::Overloaded,
+                mpsc::error::TrySendError::Closed(_) => Error::Unavailable,
+            })?;
+        let Route { port, id, peer } = response.await.map_err(|_| Error::Unavailable)??;
         // Abort may have arrived while the child was deciding. The outer
         // guard translates this to cancellation and drops any acquired lease.
         if cancel.is_cancelled() {
             return Err(Error::Unavailable);
         }
         // The worker receives all input tokens. No retry after a potentially accepted POST.
-        Generation::start_at(port, Some(id), tokens, limit).await
+        Generation::start_at(port, Some(id), tokens, limit, peer).await
     }
 }
 
+fn parse_lookup(
+    response: &str,
+    ports: &[u16],
+    instance: u32,
+    prev: u64,
+    full_pages: usize,
+    mode: IndexMode,
+) -> Option<Route> {
+    let fields = response
+        .split_ascii_whitespace()
+        .map(|field| {
+            if !field.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            field.parse::<u64>().ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let &[slot, id, target_epoch, seq, gpu, cpu, queue, ref hint @ ..] = fields.as_slice() else {
+        return None;
+    };
+    let full_pages = full_pages as u64;
+    if slot >= ports.len() as u64
+        || id >> 32 != u64::from(instance)
+        || prev.checked_add(1) != Some(id)
+        || target_epoch == 0
+        || seq == 0
+        || queue > 128
+        || gpu > full_pages
+        || cpu > full_pages - gpu
+    {
+        return None;
+    }
+    let peer = match (mode, hint) {
+        (IndexMode::Crtc, []) | (IndexMode::Peer, [0, 0, 0, 0]) => None,
+        (IndexMode::Peer, &[donor, donor_epoch, from_page, to_page]) => {
+            if donor >= ports.len() as u64
+                || donor == slot
+                || donor_epoch == 0
+                || from_page >= to_page
+                || to_page > full_pages
+            {
+                return None;
+            }
+            Some(PeerHint {
+                target_epoch,
+                donor_port: ports[donor as usize],
+                donor_epoch,
+                from_page: from_page as usize,
+                to_page: to_page as usize,
+            })
+        }
+        _ => return None,
+    };
+    Some(Route {
+        port: ports[slot as usize],
+        id,
+        peer,
+    })
+}
+
 async fn pump(
-    mut rx: mpsc::Receiver<(String, Reply)>,
+    mut rx: mpsc::Receiver<Query>,
     mut input: impl AsyncWrite + Unpin,
     mut output: impl AsyncBufRead + Unpin,
     ports: &[u16],
     instance: u32,
+    mode: IndexMode,
 ) {
     let mut prev = u64::from(instance) << 32;
-    while let Some((line, reply)) = rx.recv().await {
+    while let Some((line, full_pages, reply)) = rx.recv().await {
         if reply.is_closed() {
             continue;
         }
@@ -156,28 +235,19 @@ async fn pump(
                 break;
             };
             // Only generation lookups advance the checked ID sequence.
-            let _ = reply.send(Ok((port, 0)));
+            let _ = reply.send(Ok(Route {
+                port,
+                id: 0,
+                peer: None,
+            }));
             continue;
         }
-        let Ok(fields) = response
-            .split_ascii_whitespace()
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            break;
-        };
-        let &[slot, id, _, _, _, _, _] = fields.as_slice() else {
+        let Some(route) = parse_lookup(&response, ports, instance, prev, full_pages, mode) else {
             break;
         };
         // Advance even when the caller went away after writing this lookup.
-        if slot >= ports.len() as u64
-            || id >> 32 != u64::from(instance)
-            || prev.checked_add(1) != Some(id)
-        {
-            break;
-        }
-        prev = id;
-        let _ = reply.send(Ok((ports[slot as usize], id)));
+        prev = route.id;
+        let _ = reply.send(Ok(route));
     }
 }
 
@@ -191,16 +261,23 @@ mod tests {
         let (pipe, peer) = duplex(256);
         let (output, input) = split(pipe);
         let (tx, rx) = mpsc::channel(8);
-        let task = tokio::spawn(pump(rx, input, BufReader::new(output), &[9001, 9002], 17));
+        let task = tokio::spawn(pump(
+            rx,
+            input,
+            BufReader::new(output),
+            &[9001, 9002],
+            17,
+            IndexMode::Crtc,
+        ));
         let (source, mut sink) = split(peer);
         let mut queries = BufReader::new(source).lines();
         let base = 17u64 << 32;
         let (pending, cancelled) = oneshot::channel();
-        tx.send(("1\n".into(), pending)).await.unwrap();
+        tx.send(("1\n".into(), 0, pending)).await.unwrap();
         assert_eq!(queries.next_line().await.unwrap().as_deref(), Some("1"));
         drop(cancelled);
         let (next, result) = oneshot::channel();
-        tx.send(("2\n".into(), next)).await.unwrap();
+        tx.send(("2\n".into(), 0, next)).await.unwrap();
         sink.write_all(format!("0 {} 4 1 0 0 0\n", base + 1).as_bytes())
             .await
             .unwrap();
@@ -208,9 +285,16 @@ mod tests {
         sink.write_all(format!("1 {} 4 5 0 0 0\n", base + 2).as_bytes())
             .await
             .unwrap();
-        assert_eq!(result.await.unwrap().unwrap(), (9002, base + 2));
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            Route {
+                port: 9002,
+                id: base + 2,
+                peer: None,
+            }
+        );
         let (bad, rejected) = oneshot::channel();
-        tx.send(("3\n".into(), bad)).await.unwrap();
+        tx.send(("3\n".into(), 0, bad)).await.unwrap();
         assert_eq!(queries.next_line().await.unwrap().as_deref(), Some("3"));
         sink.write_all(format!("1 {} 4 6 0 0 0\n", base + 2).as_bytes())
             .await
@@ -218,5 +302,97 @@ mod tests {
         assert!(rejected.await.is_err());
         task.await.unwrap();
         assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn crtc_reply_validates_snapshot_diagnostics() {
+        let prev = 17u64 << 32;
+        let id = prev + 1;
+        let parse = |diagnostics: &str| {
+            parse_lookup(
+                &format!("0 {id} {diagnostics}\n"),
+                &[9001],
+                17,
+                prev,
+                1,
+                IndexMode::Crtc,
+            )
+        };
+        assert!(parse("1 1 1 0 128").is_some());
+        for diagnostics in [
+            "0 1 1 0 0",
+            "1 0 1 0 0",
+            "1 1 1 1 0",
+            "1 1 1 0 129",
+            "1 1 +1 0 0",
+        ] {
+            assert!(parse(diagnostics).is_none(), "{diagnostics}");
+        }
+    }
+
+    #[test]
+    fn peer_route_resolves_ports_and_preserves_both_epochs() {
+        let prev = 17u64 << 32;
+        let id = prev + 1;
+        let first_fields = format!("2 {id} 40 3 1 0 0");
+        let parse = |hint: &str| {
+            parse_lookup(
+                &format!("{first_fields} {hint}\n"),
+                &[9001, 9002, 9003],
+                17,
+                prev,
+                3,
+                IndexMode::Peer,
+            )
+        };
+        assert_eq!(
+            parse("0 15 1 3"),
+            Some(Route {
+                port: 9003,
+                id,
+                peer: Some(PeerHint {
+                    target_epoch: 40,
+                    donor_port: 9001,
+                    donor_epoch: 15,
+                    from_page: 1,
+                    to_page: 3,
+                }),
+            })
+        );
+        assert_eq!(
+            parse("0 0 0 0"),
+            Some(Route {
+                port: 9003,
+                id,
+                peer: None
+            })
+        );
+        for hint in [
+            "",
+            "0 15 1",
+            "0 15 1 3 0",
+            "3 15 1 3",
+            "2 15 1 3",
+            "0 0 1 3",
+            "1 0 0 0",
+            "0 15 1 1",
+            "0 15 2 1",
+            "0 15 1 4",
+            "0 +15 1 3",
+            "0 18446744073709551616 1 3",
+        ] {
+            assert!(parse(hint).is_none(), "{hint}");
+        }
+        assert!(
+            parse_lookup(
+                &format!("{first_fields} 0 15 1 3\n"),
+                &[9001, 9002, 9003],
+                17,
+                prev,
+                3,
+                IndexMode::Crtc,
+            )
+            .is_none()
+        );
     }
 }

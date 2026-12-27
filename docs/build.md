@@ -15,7 +15,9 @@ stay on the disposable runner. Test output is in the Actions log.
   worker replies across Stop, compares four executor modes against their
   checksum references, rejects five replay corruptions, checks peer and
   lane interleavings, and drives the Rust frontend with and without
-  tool parsing. The [hardware checks](device.md#reproduce-the-checks)
+  tool parsing. It exercises local and remote CPU hits, mixed routing
+  pressure, a disconnect during a successful import, and lazy versus
+  eager reverse copies. The [hardware checks](device.md#reproduce-the-checks)
   remain separate.
 
 On a fresh Ubuntu 24.04 x86-64 runner with AVX2, Git, curl, rustup, uv,
@@ -152,11 +154,14 @@ syntax error, wrong goal or unexpected success fails the run.
 
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
+| Publish an imported page after Stop | `peer_gate-settle` | `returns-clause-publication` |
+| Leave a fetched page eligible for another pull | `peer_gate-consume` | `returns-clause-progress` |
+| Prefill locally under decode pressure | `residency-choose` | `returns-then-delta-le16-clause-pressure_veto` |
 | Ignore committed pages when testing capacity | `admit-reserve` | `returns-clause-sound` |
 | Round the token count down to whole pages | `admit-needed` | `returns-clause-minimal` |
 | Accept older completion tickets | `lifecycle-resolve` | `returns-clause-stale` |
 | Accept a reply from the wrong split device | `handoff-ack` | `returns-clause-fence` |
-| Omit the reverse copy when decode completes a page | `handoff-ack` | `returns-clause-reverse` |
+| Omit the reverse copy in eager mode when decode completes a page | `handoff-ack` | `returns-clause-reverse` |
 | Allow output after Stop | `stream_gate-transition` | `returns-clause-stopped` |
 | Decide a second terminal on late acknowledgement | `stream_gate-settle` | `returns-clause-late` |
 | Leave a pin count unchanged on success | `pages-pin` | `returns-clause-accepted` |

@@ -30,11 +30,11 @@ class Choice(NamedTuple):
 
 
 class Index:
-    def __init__(self, stack, binary, instance, ports, interval=0, *, crtc=False):
+    def __init__(self, stack, binary, instance, ports, interval=0):
         self.instance = instance
         self.serial = 0
         self.proc = stack.enter_context(subprocess.Popen(
-            [binary, "--crtc" if crtc else "--live", str(instance), str(interval), *map(str, ports)],
+            [binary, "--crtc", str(instance), str(interval), *map(str, ports)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ))
         stack.callback(self.close)
@@ -113,12 +113,28 @@ def aggregate(port, worker, rid, prompt, start):
     wait_metrics(port, **IDLE)
 
 
-def replicas(binary, route, crtc):
+def check_snapshots(port):
+    # No concurrent polls or mutations here. Both host encodings share the
+    # counter and expose the same tier membership, in arbitrary edge order.
+    flat = request_json(port, "GET", "/routing")
+    tree = request_json(port, "GET", "/routing/v2")
+    assert (flat[0], tree[0]) == (1, 2)
+    assert flat[1:3] == tree[1:3] and flat[3] + 1 == tree[3]
+    assert flat[4:7] == tree[4:7]
+    gpu, cpu = flat[5:7]
+    assert len(flat) == 7 + gpu + cpu and len(tree) == 7 + 2 * (gpu + cpu)
+    keys = tree[8::2]
+    assert sorted(keys[:gpu]) == sorted(flat[7:7 + gpu])
+    assert sorted(keys[gpu:]) == sorted(flat[7 + gpu:])
+    return tree
+
+
+def replicas(binary, route):
     prompt = list(range(1000, 1033))
     with ExitStack() as stack:
         hosts = [stack.enter_context(host(binary, 10, tier=True)) for _ in range(2)]
         ports = [port for port, _ in hosts]
-        a, b = (Index(stack, route, instance, ports, crtc=crtc) for instance in (1, 2))
+        a, b = (Index(stack, route, instance, ports) for instance in (1, 2))
         assert a.choose(prompt) is None
         a.sync()
         b.sync()
@@ -131,7 +147,7 @@ def replicas(binary, route, crtc):
                 device.forward(1, start, prompt[start:end])
                 move = device.spill.move(1)
                 # No speculative publication of a DMA destination.
-                frame = request_json(port, "GET", "/routing")
+                frame = check_snapshots(port)
                 assert frame[4:7] == [1, start // WIDTH, 0], frame
                 device.complete(device.spill, move, prompt[:end])
             device.forward(1, 32, prompt[32:])
@@ -152,6 +168,7 @@ def replicas(binary, route, crtc):
             last(stream, hit.rid, prompt)
         a.sync()
         device.drop_gpu(port)
+        assert check_snapshots(port)[5:7] == [0, 2]
         b.sync()
         stale, fresh = a.choose(prompt), b.choose(prompt)
         assert (stale.slot, stale.gpu, stale.cpu) == (warm, 2, 0)
@@ -168,7 +185,7 @@ def replicas(binary, route, crtc):
             local.sync()
             result = local.choose(prompt)
             assert (result.slot, result.gpu, result.cpu) == (warm, 2, 0)
-        auto = Index(stack, route, 3, ports, interval=50, crtc=crtc)
+        auto = Index(stack, route, 3, ports, interval=50)
         deadline = monotonic() + TIMEOUT
         while True:
             choice = auto.choose(prompt)
@@ -178,13 +195,14 @@ def replicas(binary, route, crtc):
             sleep(0.01)
 
 
-def restart(binary, route, crtc):
+def restart(binary, route):
     prompt = list(range(100, 117))
     with ExitStack() as stack:
         with host(binary, 0) as (disabled, _):
-            assert request_json(disabled, "GET", "/routing/v2" if crtc else "/routing", status=404) == {}
+            for endpoint in ("/routing", "/routing/v2"):
+                assert request_json(disabled, "GET", endpoint, status=404) == {}
         with host(binary, 11) as (port, worker):
-            index = Index(stack, route, 4, [port], crtc=crtc)
+            index = Index(stack, route, 4, [port])
             aggregate(port, worker, 1, prompt, 0)
             index.sync()
             hit = index.choose(prompt)
@@ -204,53 +222,15 @@ def restart(binary, route, crtc):
         assert index.choose(prompt) is None
 
 
-def replay(route):
-    with ExitStack() as stack:
-        server = stack.enter_context(socket.create_server((HOST, 0)))
-        server.settimeout(TIMEOUT)
-        index = Index(stack, route, 5, [server.getsockname()[1]])
-
-        def respond(fields):
-            conn, _ = server.accept()
-            with conn:
-                conn.settimeout(TIMEOUT)
-                data = b""
-                while b"\r\n\r\n" not in data:
-                    chunk = conn.recv(1024)
-                    assert chunk
-                    data += chunk
-                assert data.startswith(b"GET /routing HTTP/1.1\r\n")
-                body = json.dumps(fields, separators=(",", ":"))
-                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
-
-        def check(frame, expected):
-            index.sync(lambda: respond(frame))
-            choice = index.choose([1])
-            assert (choice and (choice.epoch, choice.seq, choice.queue)) == expected, choice
-
-        good = [1, 16, 6, 10, 4, 0, 0]
-        check(good, (6, 10, 4))
-        check([1, 16, 6, 10, 0, 0, 0], (6, 10, 4))  # conflicting replay
-        check([1, 16, 6, 9, 0, 0, 0], None)
-        check(good, None)  # replay cannot renew a lost lease
-        check([1, 16, 6, 44, 2, 0, 0], (6, 44, 2))
-        check([1, 16, 7, 1, 0, 0, 0], (7, 1, 0))
-        check([1, 16, 6, 99, 0, 0, 0], None)
-        check([1, 16, 7, 2, 0, 1, 1, 9, 9], None)
-        check([1, 32, 7, 3, 0, 0, 0], None)
-        check([1, 16, 7, 4, 0, 1, 0], None)
-        check([1, 16, 7, 5, 0, 0, 0], (7, 5, 0))
-
-
 def wait_for_polls(port):
     # One frontend at a time. Its next GET starts only after applying the prior reply.
-    before = request_json(port, "GET", "/routing")[3]
+    before = request_json(port, "GET", "/routing/v2")[3]
     deadline = monotonic() + TIMEOUT
     attempts = 0
     while True:
         sleep(0.05)
         attempts += 1
-        polls = request_json(port, "GET", "/routing")[3] - before - attempts
+        polls = request_json(port, "GET", "/routing/v2")[3] - before - attempts
         if polls >= 2:
             return
         assert monotonic() < deadline, (port, polls)
@@ -267,9 +247,8 @@ def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False
     if crtc:
         flags.append("--crtc")
     launcher = Path(assets) / f"route-{instance}"
-    mode = "--crtc" if crtc else "--live"
     launcher.write_text(
-        f'#!/bin/sh\n[ "$1" = "{mode}" ] || exit 64\nexec {shlex.quote(str(route))} "$@"\n'
+        f'#!/bin/sh\n[ "$1" = "--crtc" ] || exit 64\nexec {shlex.quote(str(route))} "$@"\n'
     )
     launcher.chmod(0o700)
     with process(frontend, ",".join(map(str, ports)), str(client), "mock", assets,
@@ -329,7 +308,7 @@ def native(binary, route, frontend):
         # Break an accepted stream after one visible token. A second healthy
         # replica must never receive a retry of this partially served request.
         with (host(binary, 9, lose_device=True) as (broken, device),
-              indexed(frontend, route, assets, [broken, spare], 82, crtc=True) as client,
+              indexed(frontend, route, assets, [broken, spare], 82) as client,
               start_client(client, prompt=[66], max_tokens=2, stream=True) as conn):
             first, = device.batch().values()
             assert first.rid >> 32 == 82 and first.tokens == [66], first
@@ -351,10 +330,8 @@ if __name__ == "__main__":
     parser.add_argument("route")
     parser.add_argument("--frontend")
     args = parser.parse_args()
-    for compressed in (False, True):
-        replicas(args.host, args.route, compressed)
-        restart(args.host, args.route, compressed)
-    replay(args.route)
-    print("local route snapshots passed: isolated views, pressure, GPU/CPU, restart, replay")
+    replicas(args.host, args.route)
+    restart(args.host, args.route)
+    print("local route snapshots passed: isolated views, pressure, GPU/CPU, wire parity, restart")
     if args.frontend:
         native(args.host, args.route, args.frontend)

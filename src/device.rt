@@ -76,6 +76,10 @@ impl Device {
         }
     }
 
+    pub fn into_link(self) -> TcpStream {
+        self.socket
+    }
+
     pub fn reply_budget(&self, limit: usize) -> usize {
         if self.spec.is_some() { 1 } else { limit }
     }
@@ -128,8 +132,10 @@ impl Device {
                 continue;
             }
             rows += 1;
-            // Mirror a newly completed decode page before prefix lookup can hit it.
-            let start = if self.lane == 4 { r.issued - s.pool.width } else { r.ready };
+            // A reverse copy can address an interior, already pinned history page.
+            let end = r.pull.map_or(r.issued, |(index, _)| (index + 1) * s.pool.width);
+            let start = if self.lane == 4 { end - s.pool.width } else { r.ready };
+            let table = &r.table[..r.pull.map_or(r.table.len(), |(index, _)| index + 1)];
             b.extend_from_slice(&r.id.to_le_bytes());
             b.extend_from_slice(&r.ticket.to_le_bytes());
             if self.lane == tier::SPILL || self.lane == tier::RESTORE {
@@ -139,13 +145,13 @@ impl Device {
                 continue;
             }
             let draft = self.spec.as_ref().map_or(&[][..], |spec| spec.draft(rows - 1));
-            for size in [start, r.table.len(), r.issued - start + draft.len()] {
+            for size in [start, table.len(), end - start + draft.len()] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }
-            for &page in &r.table {
+            for &page in table {
                 b.extend_from_slice(&(page as u32).to_le_bytes());
             }
-            for token in r.tokens[start..r.issued].iter().chain(draft) {
+            for token in r.tokens[start..end].iter().chain(draft) {
                 b.extend_from_slice(&token.to_le_bytes());
             }
         }

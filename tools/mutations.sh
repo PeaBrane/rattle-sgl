@@ -6,6 +6,18 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+check_rejection stopped_import peer_gate \
+    '    let keep = success && !stopped && !cached;' \
+    '    let keep = success && !cached;' \
+    peer_gate-settle returns-clause-publication
+check_rejection repeated_offer peer_gate \
+    '    *from = page + 1;' \
+    '    *from = page;' \
+    peer_gate-consume returns-clause-progress
+check_rejection local_under_pressure residency \
+    '    if !pressure && ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
+    '    if ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
+    residency-choose returns-then-delta-le16-clause-pressure_veto
 check_rejection stale_retract ledger \
     '    if issued == 0 || issued != completed || !quiet || !private || cleared >= until {' \
     '    if issued == 0 || !quiet || !private || cleared >= until {' \

@@ -1,0 +1,71 @@
+#![dialect(Rattle)]
+
+//! One choice for a live row. Zero is ordinary forward (also shared by
+//! speculative and TP plans), 1..4 split, 5..7 tier, 8 peer, 9 idle.
+//! A hint only authorizes a fetch attempt, never a restore.
+use crate::{handoff, residency, tier_gate};
+
+#[total]
+pub fn next(
+    split: bool, lazy: bool, tier: bool, ticket: u64, stopped: bool, pending: u8,
+    prompt: usize, ready: usize, stored: usize, width: usize, chunk: usize,
+    missing: bool, pressure: bool, local: bool, peer: bool,
+) -> u8
+    ensures range { result ≤ 9 }
+    ensures exclusion {
+        result ≢ 9 → (stopped ≡ false) × (ticket ≡ 0) × (ready < stored) ×
+        (0 < width) × (0 < chunk)
+    }
+    ensures plain { result ≡ 0 → (tier ≡ false) × (split ≡ false) × (pending ≡ 0) }
+    ensures split_ready {
+        result ≡ 1 → (split ≡ true) × (pending ≡ 0) × (ready < prompt) ×
+        ((lazy ≡ false) ⊎ (missing ≡ false))
+    }
+    ensures append {
+        result ≡ 2 → ready < prompt →
+        (split ≡ true) × (lazy ≡ true) × (pending ≡ 0) × (pressure ≡ false) ×
+        (0 < ready) × (ready % width ≡ 0) × (prompt - ready ≤ 16) ×
+        (prompt - ready ≤ width) × (prompt - ready ≤ chunk)
+    }
+    ensures backfill {
+        result ≡ 4 → lazy ≡ true → (split ≡ true) × (pending ≡ 0) ×
+        (missing ≡ true) × (ready < prompt)
+    }
+    ensures pending_copy { result ≡ 3 → pending ≡ 3 }
+    ensures restore {
+        result ≡ 7 → (tier ≡ true) × (pending ≡ 0) × (local ≡ true) ×
+        (ready % width ≡ 0) × (ready + width < stored)
+    }
+    ensures fetch {
+        result ≡ 8 → (tier ≡ true) × (pending ≡ 0) × (local ≡ false) × (peer ≡ true) ×
+        (ready % width ≡ 0) × (ready + width < prompt)
+    }
+    ensures fallback {
+        tier ≡ true → split ≡ false → pending ≡ 0 → ticket ≡ 0 → stopped ≡ false →
+        ready < stored → 0 < width → 0 < chunk → local ≡ false → peer ≡ false → result ≡ 5
+    }
+{
+    if stopped || ticket != 0 || ready >= stored || width == 0 || chunk == 0 {
+        return 9;
+    }
+    if tier {
+        if split || (pending != 0 && pending != 6) { return 9; }
+        let aligned = ready % width == 0;
+        let lane = tier_gate::select(ticket, pending, stored - ready, width, aligned && local);
+        if lane == 5 && peer && !local && aligned && ready < prompt && width < prompt - ready {
+            return 8;
+        }
+        return lane;
+    }
+    if !split {
+        return if pending == 0 { 0 } else { 9 };
+    }
+    if (pending != 0 && pending != 3 && pending != 4) || (lazy && pending == 4) {
+        return 9;
+    }
+    let lane = handoff::select(ticket, pending, prompt, ready);
+    if lazy && lane == 1 {
+        return residency::choose(ready, prompt, width, chunk, missing, pressure);
+    }
+    lane
+}

@@ -227,6 +227,9 @@ def tier(port, compute, spill, restore):
 
 def run(binary, worker, mode):
     flag, count = MODES[mode]
+    if mode == "pd":
+        # This regression deliberately holds all four lanes including eager writeback.
+        flag = "--serve-pd-eager"
     module = pd_device if mode == "pd" else tier_device
     command = [worker, "--mode", mode] if worker else [sys.executable, "-B", "-m", module.__name__]
     with child(*command, "--model", "mock") as device, ExitStack() as stack:

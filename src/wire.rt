@@ -11,6 +11,15 @@ const MAX_OUTPUT: usize = 128;
 // The private token port currently targets the Qwen3-0.6B embedding layout.
 pub const VOCAB: u32 = 151936;
 
+#[derive(Clone, Copy)]
+pub struct Hint {
+    pub target: u64,
+    pub donor: u16,
+    pub epoch: u64,
+    pub from: usize,
+    pub to: usize,
+}
+
 pub enum Input {
     Ready,
     Routing(u8),
@@ -21,7 +30,7 @@ pub enum Input {
     Metrics,
     Drain,
     Cancel(u64),
-    Generate(u64, usize, Vec<u32>),
+    Generate(u64, usize, Vec<u32>, Option<Hint>),
 }
 
 enum Route {
@@ -54,6 +63,7 @@ fn parse_route(line: &str) -> Option<Route> {
         ("GET", "/ready") => Some(Route::Ready),
         ("GET", "/routing") => Some(Route::Routing(1)),
         ("GET", "/routing/v2") => Some(Route::Routing(2)),
+        ("GET", "/routing/v3") => Some(Route::Routing(3)),
         ("GET", "/cache") => Some(Route::Cache),
         ("POST", "/drop_gpu") => Some(Route::DropGpu),
         ("POST", "/drain") => Some(Route::Drain),
@@ -161,7 +171,23 @@ fn body_length<'a>(headers: impl Iterator<Item = &'a str>, generate: bool) -> Op
 
 fn parse_generation(id: u64, body: &[u8]) -> Option<Input> {
     let mut fields = str::from_utf8(body).ok()?.split_ascii_whitespace();
-    let limit = decimal::<usize>(fields.next()?)?;
+    let first = fields.next()?;
+    let (hint, limit) = if first == "peer" {
+        let hint = Hint {
+            target: decimal(fields.next()?)?,
+            donor: decimal(fields.next()?)?,
+            epoch: decimal(fields.next()?)?,
+            from: decimal(fields.next()?)?,
+            to: decimal(fields.next()?)?,
+        };
+        if hint.target == 0 || hint.donor == 0 || hint.epoch == 0 || hint.from >= hint.to {
+            return None;
+        }
+        (Some(hint), fields.next()?)
+    } else {
+        (None, first)
+    };
+    let limit = decimal::<usize>(limit)?;
     if limit == 0 || limit > MAX_OUTPUT {
         return None;
     }
@@ -176,10 +202,10 @@ fn parse_generation(id: u64, body: &[u8]) -> Option<Input> {
         }
         prompt.push(token);
     }
-    if prompt.is_empty() {
+    if prompt.is_empty() || hint.is_some_and(|h| h.to > (prompt.len() - 1) / 16) {
         return None;
     }
-    Some(Input::Generate(id, limit, prompt))
+    Some(Input::Generate(id, limit, prompt, hint))
 }
 
 pub fn parse(bytes: &[u8]) -> Input {

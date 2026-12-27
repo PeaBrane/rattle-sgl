@@ -1,6 +1,12 @@
 use std::collections::HashSet;
 
-pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE [--crtc]] [--qwen3-tools]";
+pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE [--crtc|--peer]] [--qwen3-tools]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexMode {
+    Crtc,
+    Peer,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Target<'a> {
@@ -9,7 +15,7 @@ pub enum Target<'a> {
         binary: &'a str,
         instance: u32,
         ports: Vec<u16>,
-        crtc: bool,
+        mode: IndexMode,
     },
 }
 
@@ -26,7 +32,8 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
         return None;
     };
     let mut route = tail;
-    let (mut tools, mut crtc) = (false, false);
+    let mut tools = false;
+    let mut mode = None;
     loop {
         let (flag, rest) = match route {
             [flag, rest @ ..] if flag.starts_with("--") => (flag, rest),
@@ -35,7 +42,8 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
         };
         match flag.as_str() {
             "--qwen3-tools" if !tools => tools = true,
-            "--crtc" if !crtc => crtc = true,
+            "--crtc" if mode.is_none() => mode = Some(IndexMode::Crtc),
+            "--peer" if mode.is_none() => mode = Some(IndexMode::Peer),
             _ => return None,
         }
         route = rest;
@@ -51,14 +59,14 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
         return None;
     }
     let target = match route {
-        [] if ports.len() == 1 && !crtc => Target::Direct(ports[0]),
+        [] if ports.len() == 1 && mode.is_none() => Target::Direct(ports[0]),
         [binary, instance] if !binary.is_empty() => {
             let instance = instance.parse::<u32>().ok().filter(|&i| i > 0)?;
             Target::Indexed {
                 binary,
                 instance,
                 ports,
-                crtc,
+                mode: mode.unwrap_or(IndexMode::Crtc),
             }
         }
         _ => return None,
@@ -85,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_and_indexed_with_optional_tools() {
+    fn direct_and_default_crtc_with_optional_tools() {
         for tail in ["", "--qwen3-tools"] {
             let argv = args("9011", tail);
             let cfg = parse(&argv).unwrap();
@@ -105,7 +113,7 @@ mod tests {
                     binary: "route",
                     instance: 11,
                     ports: vec![9011, 9012],
-                    crtc: false,
+                    mode: IndexMode::Crtc,
                 }
             );
             assert_eq!(cfg.tools, tail.contains("--qwen3-tools"));
@@ -117,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn crtc_requires_an_index_and_combines_with_tools() {
+    fn crtc_alias_requires_an_index_and_combines_with_tools() {
         for tail in [
             "route 11 --crtc",
             "--crtc route 11",
@@ -136,7 +144,7 @@ mod tests {
                     binary: "route",
                     instance: 11,
                     ports: vec![9011, 9012],
-                    crtc: true,
+                    mode: IndexMode::Crtc,
                 },
                 "{tail}"
             );
@@ -145,6 +153,26 @@ mod tests {
         for tail in ["--crtc", "--qwen3-tools --crtc", "--crtc --qwen3-tools"] {
             assert!(parse(&args("9011", tail)).is_none(), "{tail}");
         }
+    }
+
+    #[test]
+    fn peer_is_an_index_mode_and_combines_with_tools() {
+        for tail in ["route 11 --peer", "--peer --qwen3-tools route 11"] {
+            let argv = args("9011,9012", tail);
+            let cfg = parse(&argv).unwrap();
+            assert_eq!(
+                cfg.target,
+                Target::Indexed {
+                    binary: "route",
+                    instance: 11,
+                    ports: vec![9011, 9012],
+                    mode: IndexMode::Peer,
+                },
+                "{tail}"
+            );
+            assert_eq!(cfg.tools, tail.contains("--qwen3-tools"), "{tail}");
+        }
+        assert!(parse(&args("9011", "--peer")).is_none());
     }
 
     #[test]
@@ -160,7 +188,11 @@ mod tests {
             "--qwen3-tools route 11 --crtc --qwen3-tools",
             "route 11 --crtc --crtc",
             "--crtc route 11 --qwen3-tools --crtc",
+            "--peer route 11 --peer",
+            "--crtc route 11 --peer",
+            "--peer route 11 --crtc",
             "route --crtc 11",
+            "route 11 --live",
             "--unknown 1",
         ] {
             assert!(parse(&args("9011,9012", tail)).is_none(), "{tail}");

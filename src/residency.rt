@@ -1,0 +1,244 @@
+#![dialect(Rattle)]
+
+//! Lazy split serving. A row pin protects the same page number in both
+//! pools. D is authoritative for every published radix edge. P may read
+//! that page only after a complete image has arrived on this allocation.
+//! A pull reads immutable D and exclusively writes its missing P image.
+
+use crate::{ledger, page};
+
+#[derive(Copy, Clone)]
+pub struct Slot {
+    generation: u64,
+    decode: bool,
+    prefill: bool,
+    flight: u64,
+}
+
+#[total]
+pub fn empty() -> Slot
+    ensures vacant {
+        (result.generation ≡ 0) × (result.decode ≡ false) ×
+        (result.prefill ≡ false) × (result.flight ≡ 0)
+    }
+{
+    Slot { generation: 0, decode: false, prefill: false, flight: 0 }
+}
+
+/// Called immediately after growing a private table, including on eviction.
+/// The allocator supplies a fresh first pin, not a hit on an existing edge.
+#[total]
+pub fn allocate(slot: &mut Slot, refs: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((refs ≡ 1) × (slot.old.flight ≡ 0) ×
+            (slot.old.generation < types.page-MAX))
+    }
+    ensures fresh {
+        result ≡ true → (slot.new.generation ≡ slot.old.generation + 1) ×
+        (slot.new.decode ≡ false) × (slot.new.prefill ≡ false) × (slot.new.flight ≡ 0)
+    }
+    ensures unchanged { result ≡ false → slot.new ≡ slot.old }
+{
+    if refs != 1 || slot.flight != 0 || slot.generation == page::MAX {
+        return false;
+    }
+    slot.generation += 1;
+    slot.decode = false;
+    slot.prefill = false;
+    true
+}
+
+/// After an accepted producer receipt, the caller walks exactly the newly
+/// completed full pages. P writes become eligible only after the P→D copy.
+/// A page ending on D can contain a previously mirrored partial P chunk.
+#[total]
+pub fn fill(slot: &mut Slot, refs: usize, lane: u8) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((refs ≡ 1) × (0 < slot.old.generation) ×
+            (slot.old.flight ≡ 0) × (slot.old.decode ≡ false) ×
+            (slot.old.prefill ≡ false) × ((lane ≡ 2) ⊎ (lane ≡ 3)))
+    }
+    ensures resident {
+        result ≡ true → (slot.new.generation ≡ slot.old.generation) ×
+        (slot.new.flight ≡ 0) × (slot.new.decode ≡ true) × (slot.new.prefill ≡ eqb lane 3)
+    }
+    ensures unchanged { result ≡ false → slot.new ≡ slot.old }
+{
+    if refs != 1 || slot.generation == 0 || slot.flight != 0 || slot.decode || slot.prefill {
+        return false;
+    }
+    if lane != 2 && lane != 3 {
+        return false;
+    }
+    slot.decode = true;
+    slot.prefill = lane == 3;
+    true
+}
+
+#[total]
+pub fn present(slot: &Slot) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < slot.now.generation) × (slot.now.decode ≡ true) ×
+            (slot.now.prefill ≡ true) × (slot.now.flight ≡ 0))
+    }
+{
+    slot.generation != 0 && slot.decode && slot.prefill && slot.flight == 0
+}
+
+#[total]
+pub fn available(slot: &Slot) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < slot.now.generation) × (slot.now.decode ≡ true) ×
+            (slot.now.prefill ≡ false) × (slot.now.flight ≡ 0))
+    }
+{
+    slot.generation != 0 && slot.decode && !slot.prefill && slot.flight == 0
+}
+
+/// Idle prompt rows only. Local extension takes the whole remaining prompt,
+/// so D never leaves a private partial page for P to consume. A nonlocal
+/// extension must first pull any full pages missing from the pinned prefix.
+#[total]
+pub fn choose(
+    ready: usize, prompt: usize, width: usize, chunk: usize, missing: bool, pressure: bool,
+) -> u8
+    ensures invalid {
+        (result ≡ 0) ↔ ((prompt ≤ ready) ⊎ (width ≡ 0) ⊎ (chunk ≡ 0))
+    }
+    ensures local {
+        (result ≡ 2) ↔ ((0 < ready) × (ready < prompt) × (0 < width) ×
+            (ready % width ≡ 0) × (prompt - ready ≤ width) × (prompt - ready ≤ chunk) ×
+            (prompt - ready ≤ 16) × (pressure ≡ false))
+    }
+    ensures remote {
+        result ≢ 0 → result ≢ 2 → result ≡ cond missing 4 1
+    }
+    ensures prefill { result ≡ 1 → missing ≡ false }
+    ensures pressure_veto {
+        ready < prompt → 0 < width → 0 < chunk → pressure ≡ true → result ≡ cond missing 4 1
+    }
+{
+    if ready >= prompt || width == 0 || chunk == 0 {
+        return 0;
+    }
+    let delta = prompt - ready;
+    if !pressure && ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {
+        return 2;
+    }
+    if missing { 4 } else { 1 }
+}
+
+/// Return the generation to bind to this exact page in the request's
+/// table. The global ticket also prevents ABA across requests or retries
+/// on the same generation. A competing reader must wait or use D locally.
+#[total]
+pub fn pull(slot: &mut Slot, refs: usize, ticket: &mut u64, serial: &mut u64, stopped: bool) -> u64
+    ensures exact {
+        (0 < result) ↔ ((0 < refs) × (ticket.old ≡ 0) × (serial.old < types.page-MAX) ×
+            (stopped ≡ false) × (0 < slot.old.generation) × (slot.old.decode ≡ true) ×
+            (slot.old.prefill ≡ false) × (slot.old.flight ≡ 0))
+    }
+    ensures issued {
+        0 < result → (result ≡ slot.old.generation) × (slot.new.generation ≡ result) ×
+        (slot.new.decode ≡ true) × (slot.new.prefill ≡ false) ×
+        (slot.new.flight ≡ ticket.new) × (ticket.new ≡ serial.old + 1) × (serial.new ≡ ticket.new)
+    }
+    ensures unchanged {
+        result ≡ 0 → (slot.new ≡ slot.old) × (serial.new ≡ serial.old) × (ticket.new ≡ ticket.old)
+    }
+{
+    if refs == 0 || *ticket != 0 || *serial == page::MAX || stopped || !available(slot) {
+        return 0;
+    }
+    *serial += 1;
+    *ticket = *serial;
+    slot.flight = *ticket;
+    slot.generation
+}
+
+/// Only a quiescent copy receipt unpins the destination. A stopped row
+/// keeps its matching ticket for ledger::close in this same reactor turn.
+/// The D image remains valid even when the P image is discarded.
+#[total]
+pub fn finish(
+    slot: &mut Slot, refs: usize, generation: u64, lane: u8, received_lane: u8,
+    ticket: &mut u64, received: u64, stopped: bool,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < refs) × (0 < generation) × (slot.old.generation ≡ generation) ×
+            (slot.old.decode ≡ true) × (slot.old.prefill ≡ false) ×
+            (lane ≡ 4) × (received_lane ≡ 4) × (0 < received) ×
+            (ticket.old ≡ received) × (slot.old.flight ≡ received))
+    }
+    ensures drained {
+        result ≡ true → (slot.new.generation ≡ generation) × (slot.new.flight ≡ 0) ×
+        (slot.new.decode ≡ true) × (slot.new.prefill ≡ not stopped) ×
+        (ticket.new ≡ cond stopped received 0)
+    }
+    ensures unchanged { result ≡ false → (slot.new ≡ slot.old) × (ticket.new ≡ ticket.old) }
+{
+    if lane != 4 || received_lane != 4 || received == 0 || *ticket != received || slot.flight != received {
+        return false;
+    }
+    if refs == 0 || generation == 0 || slot.generation != generation || !slot.decode || slot.prefill {
+        return false;
+    }
+    slot.flight = 0;
+    if !stopped {
+        slot.prefill = true;
+        *ticket = 0;
+    }
+    true
+}
+
+/// Scratch trace on an admitted row, with no intervening peer edits. The
+/// caller supplies the D-only slot for table[index]. Stop consumes the
+/// terminal but the ledger cannot release the table before the late receipt.
+#[total]
+pub fn cancel_pull_trace(
+    slot: &mut Slot, refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize, demand: usize, index: usize, frontier: u64,
+)
+    requires source {
+        (0 < slot.old.generation) × (slot.old.decode ≡ true) ×
+        (slot.old.prefill ≡ false) × (slot.old.flight ≡ 0) × (frontier < types.page-MAX)
+    }
+    requires row {
+        (index < length table.now) × (length ranks.old ≡ length refs.old) ×
+        specs.funded (length refs.old) pinned.old committed.old (length table.now) demand ×
+        specs.releasable refs.old table.now
+    }
+    ensures retryable {
+        (slot.new.generation ≡ slot.old.generation) × (slot.new.flight ≡ 0) ×
+        (slot.new.decode ≡ true) × (slot.new.prefill ≡ false)
+    }
+    ensures once {
+        (committed.new - pinned.new + (demand - length table.now) ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    let p = table[index];
+    let readers = refs[p];
+    let mut ticket = 0u64;
+    let mut closed = false;
+    let mut serial = frontier;
+    let generation = pull(slot, readers, &mut ticket, &mut serial, closed);
+    prove! { (0 < generation) × (ticket ≡ frontier + 1) };
+    let sent = ticket;
+    let stop = ledger::close(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+    );
+    let held = refs[p];
+    prove! { (stop ≡ (true, true, false)) × (closed ≡ true) × (ticket ≡ sent) × (held ≡ readers) };
+    let stale = finish(slot, held, generation - 1, 4, 4, &mut ticket, sent, closed);
+    let reuse = allocate(slot, 1);
+    prove! { (stale ≡ false) × (reuse ≡ false) × (ticket ≡ sent) };
+    let done = finish(slot, held, generation, 4, 4, &mut ticket, sent, closed);
+    let duplicate = finish(slot, held, generation, 4, 4, &mut ticket, sent, closed);
+    prove! { (done ≡ true) × (duplicate ≡ false) × (ticket ≡ sent) };
+    let drained = ledger::close(
+        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, false, sent,
+    );
+    prove! { (drained ≡ (true, false, true)) × (ticket ≡ 0) };
+}

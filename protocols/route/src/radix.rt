@@ -10,13 +10,21 @@ use std::sync::Arc;
 pub const ROOT: u64 = 0xcbf29ce484222325;
 const MAX: usize = 63; // (1024 - 1) / 16, with one token left for logits
 pub type Pages = HashMap<u64, (u64, bool)>;
+pub type Exports = HashMap<u64, u64>;
 
 // Validate the entire forest, including disconnected cycles. Host pages may
 // outlive an evicted parent. They stay unreachable until a full reconciliation.
-pub fn decode(gpu: usize, pairs: &[u64]) -> Option<Pages> {
+pub fn decode(gpu: usize, pairs: &[u64], peer: bool) -> Option<(Pages, Exports)> {
     let mut pages = HashMap::with_capacity(pairs.len() / 2);
+    let mut exports = Exports::new();
     for (i, pair) in pairs.chunks_exact(2).enumerate() {
         let (parent, key) = (pair[0], pair[1]);
+        if peer && i >= gpu {
+            if exports.insert(key, parent).is_some() { return None; }
+            // A host copy of an identical GPU edge is exportable. It adds
+            // no second page or tier transition to the local radix tree.
+            if pages.get(&key) == Some(&(parent, true)) { continue; }
+        }
         if key == ROOT || pages.insert(key, (parent, i < gpu)).is_some() {
             return None;
         }
@@ -34,7 +42,7 @@ pub fn decode(gpu: usize, pairs: &[u64]) -> Option<Pages> {
         }
         done.extend(pending.drain(..));
     }
-    Some(pages)
+    Some((pages, exports))
 }
 
 #[derive(Clone, Copy, Default)]

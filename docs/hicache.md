@@ -40,9 +40,11 @@ Keep it private because it contains raw token IDs. An idle
 hit counters. Active or waiting requests return 409. The metrics endpoint
 adds `cpu_cached`, `dma`, `spills` and `restores`.
 
-The [checked lane decisions](../src/tier_gate.rt) reject stale or crossed
-replies and suppress publication on cancellation. The [page transitions](../src/page.rt)
-bind both copy endpoints to a ticket and allocation generations.
+The [shared scheduler decision](../src/schedule.rt) selects among compute,
+spill, restore and eligible peer pulls. The [checked lane decisions](../src/tier_gate.rt)
+reject stale or crossed replies and suppress publication on cancellation.
+The [page transitions](../src/page.rt) bind both copy endpoints to a
+ticket and allocation generations.
 The [Rust-dialect coordinator](../src/tier.rt) constructs the views,
 maintains the directory and applies those decisions. It remains trusted.
 An issued copy retains its pins through cancellation until a matching,
@@ -55,7 +57,76 @@ modal run tools/validate.py --mode cpu --binary "$BINARY" --out results/cpu
 modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/tier
 ```
 
+## Peer KV pulls
+
+Peer mode runs independent aggregate replicas with HiCache. Each replica
+runs the full request and can pull a retained CPU image from another
+replica. [Split serving](disagg.md) moves a single request between prefill
+and decode pools. Peer TCP sends raw tokens and KV in plaintext and relies
+on network isolation and static trusted workers for access control.
+Configure the same nonzero
+`--peer-domain` only for replicas with identical weights and tokenizer
+and compatible page layout and KV semantics. Set `--route-epoch` on each
+host and increase it when replacing that host at the same port.
+
+For two loopback checksum replicas, run the commands in separate terminals.
+Substitute the five ports each executor prints, in compute, spill, restore,
+pull and export order. Each `--peer` maps the donor's token host port to its
+separate data listener. `MODEL` supplies the frontend's tokenizer files.
+
+```sh
+"$DEVICE" --mode peer --model mock --peer-listen 127.0.0.1:9211 --peer 9012=127.0.0.1:9212
+"$DEVICE" --mode peer --model mock --peer-listen 127.0.0.1:9212 --peer 9011=127.0.0.1:9211
+"$BINARY" --serve-peer 9011 "$COMPUTE_A" "$SPILL_A" "$RESTORE_A" "$PULL_A" "$EXPORT_A" \
+    --route-epoch 1 --peer-domain 7
+"$BINARY" --serve-peer 9012 "$COMPUTE_B" "$SPILL_B" "$RESTORE_B" "$PULL_B" "$EXPORT_B" \
+    --route-epoch 1 --peer-domain 7
+"$FRONTEND" 9011,9012 9021 Qwen3-0.6B "$MODEL" "$ROUTE" 11 --peer
+```
+
+The [CRTC hint](local-index.md#peer-routing) suggests an import range.
+An exact local image wins. The donor pins a CPU image by the complete
+token prefix, stages a private copy, then releases its read pin after
+the matching local receipt. The destination reserves an unpublished
+CPU slot and waits for a complete response before writing it. Only a
+matching, successful receipt for a live request can publish the image.
+The normal restore lane then moves it to GPU. One import and one export
+can be pending per replica. A refused or unavailable peer image falls
+back to local service. An ambiguous local failure is fail-stop. Recovery
+requires restarting the affected host and executor with fresh pools.
+
+[Rattle's peer transitions](../src/peer_gate.rt) cover full-prefix
+matching, pin and reservation changes, ticket and generation checks,
+and settlement. The [Rattle host coordinator](../src/peer.rt),
+[Rust peer transport](../native/device/src/peer.rs), adapter layout and
+truthful completion are trusted integration boundaries.
+The host reports `peer_imports`, `peer_exports`, `peer_misses` and
+`peer_pending`. The [checksum test](../tests/peer_cache.py) exercises
+route hints, exact-lineage misses, stale epochs, cancellation, donor
+loss and drain. It takes the host, executor and route binaries in that
+order. Add `--frontend "$FRONTEND"` to exercise a real HTTP disconnect
+and retry via a Rust frontend and two CPU workers.
+
+### One-L4 peer validation
+
+The [reuse driver](../tests/reuse_parity.py) ran two Qwen3-0.6B BF16
+workers on one L4, with checkpoint `c1899de`, checked host `cbffdf2d021d`
+and Rust executor `20513521787d`. The 157-token prompt left nine complete
+16-token pages eligible for reuse. Stop arrived while a successful
+import receipt was held. The cancelled request published no page or token.
+The next request imported and restored all nine pages. Repeating it
+hit 144 tokens on the GPU with no peer traffic. A stale epoch produced
+one miss and local computation.
+
+Each of four eight-token comparisons matched the corresponding reference
+IDs. All workers drained. This checks KV contents indirectly through
+generation. The test supplied the hint directly and used loopback TCP.
+The [routing tests](local-index.md) cover hint selection separately.
+Hardware evidence is in `control/peer12/peerL4a/peer.json`.
+
 ### One-L4 validation with the Python reference worker
+
+These recorded runs used a single replica with local spill and restore.
 
 In `comboTier2`, the [Qwen3-0.6B test](../tests/tier_qwen.py) compared
 13 requests against the same model implementation with private KV,

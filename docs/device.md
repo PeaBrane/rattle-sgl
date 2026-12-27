@@ -3,7 +3,8 @@
 The [Rattle host](reactor.md) grants work and controls each request.
 `sgl-executor` accepts one host on loopback and owns the device protocol,
 physical batch layouts, stream completion and KV movement. The device
-links have no authentication. Run both on an isolated machine with trusted peers.
+links use trusted loopback. [Peer KV](hicache.md#peer-kv-pulls) adds a
+separate TCP listener for raw KV on an isolated private network.
 
 ## CPU quick start
 
@@ -27,8 +28,11 @@ order below. Restart both processes after drain or failure.
 | compute | `--serve` | forward | One GPU |
 | [tier](hicache.md) | `--serve-hicache` | forward, spill, restore | One GPU and pinned host memory |
 | [spec](spec-native.md) | `--serve-spec` | forward and scrub | One GPU |
-| [pd](disagg.md) | `--serve-pd` | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
+| [pd](disagg.md) | `--serve-pd` (lazy), `--serve-pd-eager` (eager) | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
+| [peer](hicache.md#peer-kv-pulls) | `--serve-peer` with `--route-epoch` and `--peer-domain` | forward, spill, restore, pull, export | One GPU and pinned host memory per replica |
 
+Peer mode also requires `--peer-listen IP:PORT` on the executor.
+Configure donors with `--peer HOSTPORT=IP:PORT`.
 [TP2](tp_native.md) uses its own rank worker.
 
 ## Qwen3-0.6B on Linux
@@ -72,6 +76,9 @@ The Python reference workers remain available for migration tests.
    the size of any rollback. [NIXL](../native/transfer/) registers both
    pools, copies authorized slot intervals and waits for a terminal
    success. Both PD directions share one serialized transfer agent.
+   The [Rust peer adapter](../native/device/src/peer.rs) stages CPU
+   images over TCP. Each Rattle host grants and settles logical slots
+   in its own pools. The adapter supplies the bytes and receipt.
 5. A success reply permits the host to settle that exact ticket.
 
 The model must preserve addresses, plane order, device and dtype, keep its
@@ -106,9 +113,12 @@ The parity test runs the reference worker twice before comparing native
 token IDs, cancellation, recovery and drain. With a mock it holds a real
 worker reply across Stop and checks that the host keeps the pages pinned.
 On a GPU it sends Stop after reading the first token and compares every
-delivered ID to the recovery. Repeat with each supported mode, then five
-rounds and a fresh report. Only compute times balanced serial warm-prefix
-requests. The [split replay](disagg.md#two-l4-validation-with-the-rust-nixl-worker)
+delivered ID to the recovery. The `pd` parity arm uses eager mode. The
+[reuse tests](../notes/protocols.md#peer-and-split-reuse-checks) compare
+lazy split with eager and cold controls and check peer transfers.
+Repeat with each supported parity mode, then five rounds and a fresh
+report. Only compute times balanced serial warm-prefix requests.
+The [split replay](disagg.md#two-l4-validation-with-the-rust-nixl-worker)
 compares workers on the same recorded batches.
 All arms share the same numerical implementation. This checks the device
 migration, independently of the [SGLang comparison](benchmark.md).

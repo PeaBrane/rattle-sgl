@@ -84,13 +84,15 @@ for changes from the retired Python server.
 | [Device worker](docs/device.md) | Rust handles the device protocol, packed batches, stream fences, host copies, speculative cleanup and optional NIXL transfers. |
 | [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through an external agent harness. |
 | [Dynamo worker](docs/dynamo.md) | Native Rust registration and [KV publication](docs/kv-events.md) use the same [token transport](native/host/client.rs). |
-| [Mini-Dynamo](docs/local-index.md) | Each frontend scores GPU and CPU hits plus queue load with per-worker maps or a concurrent compressed radix tree (`--crtc`). Workers revalidate the full prompt. |
-| [Split serving](docs/disagg.md) | Independent prefill, decode and transfer lanes with versioned handoffs on two GPUs. |
-| [HiCache](docs/hicache.md) | Unrelated requests can progress while cancelled transfers retain their pages until completion. |
+| [Mini-Dynamo](docs/local-index.md) | Each indexed frontend uses one concurrent compressed radix tree to score GPU and CPU hits against queue pressure. Workers revalidate the prefix. |
+| [Split serving](docs/disagg.md) | Decode keeps completed pages by default. A short append can run locally. A longer extension pulls missing history to prefill and sends back the new KV. |
+| [HiCache](docs/hicache.md) | Overlap CPU spills and restores with forward work. With `--peer`, the router can also suggest a direct fetch from another worker's CPU cache on a trusted network. |
 | [Speculation](docs/spec-native.md) | Batched n-gram proposals with rollback and cleanup before publication. |
 | [Two ranks](docs/tp_native.md) | Coordinated launch and retirement on a synthetic hybrid fixture. |
 
-These modes have separate tests. The native worker embeds a Python/PyTorch
+The [checked dispatch function](src/schedule.rt) selects the next action for
+each row in the shared request loop. Split and peer serving still use
+separate worker layouts. The native worker embeds a Python/PyTorch
 model for weights, tensors, CUDA graphs and forward execution. Python device
 adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),
 [MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)

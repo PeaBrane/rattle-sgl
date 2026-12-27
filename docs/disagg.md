@@ -18,6 +18,9 @@ directory for two separate checksum stores.
 The four independent links serve prefill on GPU 0, decode on GPU 1,
 copies to GPU 1 and copies to GPU 0. Each can have one outstanding
 batch. The host can admit a new request while another lane is busy.
+The default `--serve-pd` copies decode history back to prefill on demand.
+Use `--serve-pd-eager` with the same ports to mirror every completed decode
+page before publishing it.
 Build `DEVICE` with [NIXL](../native/transfer/README.md) for real inference.
 A Rust adapter registers both GPU pools with one UCX agent. It coalesces
 adjacent physical slots and copies every KV plane for the requested
@@ -32,26 +35,37 @@ Different identities fail startup before the HTTP listener opens.
 This catches accidental mixing of worker ports. It provides no peer
 authentication. Run all processes on trusted loopback.
 
-| Acknowledged operation | Next step for a live request |
+| Acknowledged operation | Next step in lazy split serving |
 | --- | --- |
 | Prompt chunk | Queue a copy of just the written slots to decode. Hold the prediction. |
 | Forward copy | Commit the prompt span. Only the final chunk can emit the first token. |
-| Decode inside a page | Commit one step. The partial page stays private to decode. |
-| Decode filling a page | Queue a reverse copy of the entire completed page. Hold the prediction. |
-| Reverse copy | Commit the step and make a complete page eligible for prefix reuse on either GPU. |
+| Decode step | Commit the prediction. Publish full pages with decode residency. A partial page stays private to the request. |
+| On-demand reverse copy | Mark the pinned full history page resident on prefill so a later prompt chunk can read it. |
 
-The [checked decisions](../src/handoff.rt) select the lane and reject
-idle, stale or wrong-lane replies. Every launched copy gets a new ticket.
-The producer is already quiescent when a copy queues. Cancelling before
-dispatch can release the table immediately. Cancelling after dispatch
-stops new output and retains the table until the matching acknowledgement.
-An earlier immutable cache edge may survive. One physical page number
-names the corresponding slots on both devices. An edge becomes shared
-only after both have the complete contents. This conservative rule
-delays first-token delivery until the forward copy has finished.
+Decode is authoritative for published radix edges. With no other admitted
+or waiting request, a warm request can run a whole prompt suffix of at most
+16 tokens on decode if its prefix ends at a page boundary and its own
+prefill has yet to start. Under pressure, or for a longer suffix, the host
+first pulls any missing pinned history pages from decode to prefill. This
+gives a D→P→D path for an extension, with the final P→D copy acknowledging
+the newly computed slots before publication. In eager mode, a decode step
+that completes a page holds its prediction through the reverse copy.
+The split metrics count acknowledged forward tokens (`pd_tokens`), reverse
+pages (`dp_pages`) and prompt suffixes run on decode (`local_prefills`).
 
-The caller still supplies the truthful operation identity, prompt and
-boundary, walks the correct tables and preserves disjoint private writes.
+The [shared scheduler decision](../src/schedule.rt) calls the checked
+[handoff](../src/handoff.rt) and [residency](../src/residency.rt) rules.
+One physical page number names the corresponding slots on both devices.
+Each launched copy has a fresh ticket. A lazy pull also records the
+allocation generation and keeps the table pinned until its matching
+quiescent acknowledgement. Stop before dispatch can release the table
+immediately. Stop in flight suppresses new output immediately and defers
+retirement until the acknowledgement. A cancelled pull preserves the old
+decode image. The residency trace composes cancellation, late completion
+and retirement for one funded row under its table and isolation assumptions.
+
+The Rust-dialect host supplies the operation identity, prompt and boundary,
+walks the page tables and preserves disjoint private writes.
 The protocol assumes ordered reliable links within one incarnation,
 fair polling, terminating transfers and truthful device completion.
 These assumptions, PyTorch, transport, the full table invariant and
@@ -63,9 +77,19 @@ whole-server liveness are outside the transition proofs.
 modal run tools/validate.py --mode split --binary "$BINARY" --out results/split
 ```
 
-These commands use the [Python reference worker](../serving/pd_device.py)
-with pinned host staging. For the NIXL worker use the
-[device parity test](device.md#reproduce-the-checks).
+These commands check eager mode. The real-model trace and Modal split
+check use the [Python reference worker](../serving/pd_device.py) with
+pinned host staging. Use the
+[device parity test](device.md#reproduce-the-checks) for eager NIXL parity.
+The lazy policy has a separate checksum test for the matching host.
+
+```sh
+.venv/bin/python -B -m tests.pd_lazy --binary "$BINARY"
+```
+
+The [lazy test](../tests/pd_lazy.py) checks D→P→D, the short suffix under
+decode pressure, Stop during a pull and recovery against eager and cold
+checksum recomputation.
 
 The [controlled test](../tests/pd_reactor.py) withholds each direction,
 injects old replies and cancels both queued and issued copies.
@@ -75,7 +99,42 @@ an origin only within each GPU. Overlapping event intervals can include
 launch gaps. The trace alone cannot establish concurrent kernel residency
 or a throughput advantage.
 
+### Two-L4 comparison of lazy and eager copies
+
+The [reuse driver](../notes/protocols.md#peer-and-split-reuse-checks)
+ran Qwen3-0.6B BF16 at `c1899de` on two L4s with checked host
+`cbffdf2d021d`, worker `20513521787d` and NIXL 1.3.2. The preflight
+content check matched both planes including untouched slots. The runtime
+warned that it could not scan PCI devices. This run used local UCX
+with `self,sm,cuda_copy`.
+
+The first three requests had identical prompt and generated token IDs
+in both modes. The table counts logical token positions copied across
+all KV planes, once per position per direction.
+
+| Prompt / output tokens | Eager P→D | Eager D→P | Lazy P→D | Lazy D→P |
+| --- | ---: | ---: | ---: | ---: |
+| Seed 157 / 12 | 157 | 16 | 157 | 0 |
+| Short append 169 / 8 | 9 | 16 | 0 | 0 |
+| Long extension 329 / 8 | 153 | 16 | 153 | 32 |
+| Total | 319 | 48 | 310 | 32 |
+
+The short append ran entirely on decode. The next request pulled two
+missing pages before prefill. In this one sequence, lazy mode copied
+342 positions versus 367 with eager mirroring, a 6.8% reduction.
+This measures work requested from the transfer lanes. Physical bytes,
+overlap and latency benefits remain unmeasured.
+
+All six exact ID comparisons passed, including cold recomputation of
+the long extension. A separate cancellation case held a reverse copy
+while two readers shared a prefix. The surviving reader retried with
+a fresh ticket and matched the eager reference. All four processes
+serving the model exited with zero outstanding reservations. See
+`control/peer12/pdL4a/pd.json` for the ordered receipts.
+
 ### Two-L4 validation with the Rust NIXL worker
+
+The following earlier comparison uses eager mirroring.
 
 Use the same environment as the [device checks](device.md) with
 `UCX_TLS=self,sm,cuda_copy` and two visible GPUs.

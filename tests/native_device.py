@@ -51,8 +51,7 @@ def check_prefix(port, mode):
     if mode == "spec":
         assert 0 < warm["spec_accepted"] < warm["spec_proposed"], warm
 
-    # A longer request must recover pages completed during decode. In PD
-    # mode these have to travel back to the prefill pool before reuse.
+    # Recover a page completed during decode. Lazy PD can extend it locally.
     history = prompt + expected[:-1]
     published = len(history) // 16 * 16
     assert published > len(prompt)
@@ -61,7 +60,15 @@ def check_prefix(port, mode):
     ], mode
     fork = history[:published] + [3001, 3002]
     assert sample(port, 3, fork, 8) == reactor.expected_tokens(fork, 8), mode
-    return reactor.wait_metrics(port, **reactor.IDLE, terminals=3, hits=prefix + published,
+    idle = reactor.wait_metrics(port, **reactor.IDLE, terminals=3, hits=prefix + published,
+                                cancelled=0, stale=0)
+    if mode != "pd":
+        return idle
+
+    # A suffix longer than a page sends the same decode prefix back to P.
+    extension = history[:published] + list(range(3100, 3121))
+    assert sample(port, 4, extension, 8) == reactor.expected_tokens(extension, 8), mode
+    return reactor.wait_metrics(port, **reactor.IDLE, terminals=4, hits=prefix + 2 * published,
                                 cancelled=0, stale=0)
 
 

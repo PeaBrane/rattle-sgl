@@ -1,7 +1,8 @@
 #![dialect(Rattle)]
 
 //! Lane 1 computes prompt chunks, 2 decodes, 3 mirrors P to D and
-//! 4 mirrors a newly completed D page back to P. Zero is idle.
+//! 4 copies D to P. Zero is idle. In lazy mode residency::choose
+//! may place a short prompt suffix on 2 or pull a missing page on 4.
 //! Every issued operation, including each copy, has its own ticket.
 
 use crate::{ledger, row};
@@ -29,6 +30,8 @@ pub fn select(active: u64, pending: u8, prompt: usize, ready: usize) -> u8
 
 /// Zero rejects the reply, 3 and 4 queue a copy with publication withheld,
 /// and 5 passes the prediction to the cancellation and stream gate.
+/// Boundary requests an eager reverse copy. Lazy pulls have no pending
+/// prediction and are acknowledged separately by residency::finish.
 /// A reply attests quiescence of all device accesses for its ticket.
 #[total]
 pub fn ack(

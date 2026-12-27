@@ -4,12 +4,14 @@
 mod coherence;
 mod crtc;
 mod live;
+mod peer;
 mod radix;
 mod policy;
 
 use std::collections::HashMap;
 use std::io::{stdin, stdout, BufRead, Write};
 
+// The flat map is an offline replay oracle for snapshots and deltas.
 struct Row {
     epoch: u64,
     seq: u64,
@@ -94,8 +96,12 @@ fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) -> Option<(
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(op) = args.next() {
-        assert!(op == "--live" || op == "--crtc");
-        live::run(args, op == "--crtc");
+        let version = match op.as_str() {
+            "--crtc" => 2,
+            "--peer" => 3,
+            _ => panic!("invalid routing mode"),
+        };
+        live::run(args, version);
         return;
     }
     let mut reader = stdin().lock();

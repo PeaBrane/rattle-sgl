@@ -3,7 +3,7 @@
 use crate::device::Device;
 use crate::spec_native::Event;
 use crate::wire::Input;
-use crate::{Scheduler, cache, handoff, wire};
+use crate::{Scheduler, cache, handoff, peer, residency, wire};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{stdout, ErrorKind, Read, Write};
@@ -104,6 +104,10 @@ struct Registry {
     stale: usize,
     max_batch: usize,
     speculative: SpecCounts,
+    peers: Option<peer::Links>,
+    dp_pages: usize,
+    local_prefills: usize,
+    pd_tokens: usize,
 }
 
 #[derive(Default)]
@@ -177,7 +181,7 @@ impl Registry {
     // One event-loop turn captures both tiers and pressure. Every poll is a
     // complete snapshot, so sequence gaps between independent readers are fine.
     fn routing(&mut self, s: &Scheduler, version: u8) -> Vec<u8> {
-        if self.route_epoch == 0 {
+        if self.route_epoch == 0 || (version == 3 && self.peers.is_none()) {
             return wire::response(404, "{}");
         }
         if self.admission_closed() || self.route_seq == u64::MAX {
@@ -185,11 +189,16 @@ impl Registry {
         }
         self.route_seq += 1;
         let gpu = s.pool.hints();
-        let cpu = s.tier.as_ref().map_or_else(HashMap::new, |tier| tier.hints(&gpu));
+        let cpu = s.tier.as_ref().map_or_else(HashMap::new, |tier| {
+            if version == 3 { tier.exportable() } else { tier.hints(&gpu) }
+        });
         let mut body = format!("[{version},{},{},{},{},{},{}", s.pool.width, self.route_epoch,
                                self.route_seq, s.active.len() + s.waiting.len(), gpu.len(), cpu.len());
+        if version == 3 {
+            write!(body, ",{}", self.peers.as_ref().unwrap().domain).unwrap();
+        }
         for (key, parent) in gpu.iter().chain(cpu.iter()) {
-            if version == 2 {
+            if version >= 2 {
                 write!(body, ",{parent}").unwrap();
             }
             write!(body, ",{key}").unwrap();
@@ -224,17 +233,20 @@ impl Registry {
                 busy = true;
             }
         }
-        if scheduler.idle() {
-            return busy;
-        }
         if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(scheduler) == 0) {
             scheduler.admit_fifo();
+        }
+        if let Some(peers) = &mut self.peers {
+            busy |= peers.tick(scheduler, self.draining, &mut self.stale);
+        }
+        if scheduler.idle() {
+            return busy;
         }
         for device in devices {
             if device.busy(scheduler) {
                 continue;
             }
-            let count = scheduler.dispatch(device.lane);
+            let count = scheduler.dispatch(device.lane, None);
             if count != 0 {
                 self.max_batch = self.max_batch.max(count);
                 device.submit(scheduler, count);
@@ -254,16 +266,33 @@ impl Registry {
             return;
         }
         let (id, ticket, token, eos) = row;
-        let Some(r) = s.active.iter_mut().find(|r| r.id == id) else {
+        let Some(i) = s.active.iter().position(|r| r.id == id) else {
             self.stale += 1;
             return;
         };
+        let r = &mut s.active[i];
+        if let Some((index, generation)) = r.pull {
+            let p = r.table[index];
+            let slot = &mut s.lazy.as_mut().unwrap()[p];
+            if !residency::finish(slot, s.pool.refs[p], generation, r.lane, lane,
+                                  &mut r.ticket, ticket, r.cancelled) {
+                self.stale += 1;
+                return;
+            }
+            r.pull = None;
+            self.dp_pages += 1;
+            if r.cancelled {
+                assert!(!s.retire(i, ticket));
+            }
+            return;
+        }
         let settled = if let Some(tier) = &mut s.tier {
             tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos))
         } else {
             match handoff::receive(
                 r.lane, lane, &mut r.ticket, ticket, r.cancelled,
-                r.issued % s.pool.width == 0, &mut r.pending, &mut r.prediction, token, eos,
+                s.lazy.is_none() && r.issued % s.pool.width == 0,
+                &mut r.pending, &mut r.prediction, token, eos,
             ) {
                 0 => None,
                 5 => Some(true),
@@ -274,6 +303,21 @@ impl Registry {
             None => self.stale += 1,
             Some(false) => {}
             Some(true) => {
+                if lane == 3 {
+                    self.pd_tokens += r.issued - r.ready;
+                } else if lane == 4 {
+                    self.dp_pages += 1;
+                } else if lane == 2 && r.ready < r.prompt {
+                    self.local_prefills += 1;
+                }
+                if !r.cancelled {
+                    if let Some(slots) = &mut s.lazy {
+                        for j in r.ready / s.pool.width..r.issued / s.pool.width {
+                            let p = r.table[j];
+                            assert!(residency::fill(&mut slots[p], s.pool.refs[p], lane));
+                        }
+                    }
+                }
                 let (token, eos) = r.prediction;
                 self.complete(s, (id, ticket, token, eos));
             }
@@ -337,10 +381,15 @@ impl Registry {
             }
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
-                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}}}",
+                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}{}{}}}",
                 s.active.len(), s.waiting.len(), s.pool.pinned, s.pool.committed, s.pool.hits,
                 inflight(s), self.terminals, self.cancelled, self.stale, self.max_batch,
                 s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()), self.speculative.metrics(),
+                self.peers.as_ref().map_or_else(String::new, |p| p.metrics()),
+                if s.lazy.is_some() || self.pd_tokens != 0 {
+                    format!(",\"dp_pages\":{},\"local_prefills\":{},\"pd_tokens\":{}",
+                            self.dp_pages, self.local_prefills, self.pd_tokens)
+                } else { String::new() },
             )),
             Input::Drain => {
                 self.draining = true;
@@ -353,7 +402,7 @@ impl Registry {
                     wire::response(404, "{}")
                 }
             }
-            Input::Generate(id, limit, tokens) => {
+            Input::Generate(id, limit, tokens, hint) => {
                 if self.ids.contains(&id) {
                     wire::response(409, "{}")
                 } else if self.admission_closed() {
@@ -364,6 +413,9 @@ impl Registry {
                 } else if tokens.iter().any(|&token| token >= self.vocab) || !s.submit(id, limit, tokens) {
                     wire::response(400, "{}")
                 } else {
+                    if self.peers.is_some() {
+                        s.waiting.last_mut().unwrap().hint = hint;
+                    }
                     self.ids.insert(id);
                     self.clients[i].id = Some(id);
                     self.clients[i].queue(wire::head(), false);
@@ -408,7 +460,7 @@ impl Registry {
 }
 
 pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events: bool,
-           epoch: u64, mut ranks: Option<crate::rank_native::Group>) {
+           epoch: u64, mut ranks: Option<crate::rank_native::Group>, peers: Option<peer::Links>) {
     scheduler.limit = scheduler.limit.min(8);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}").as_str()).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -420,6 +472,7 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
         clients: Vec::new(), ids: HashSet::new(), draining: false,
         terminals: 0, cancelled: 0, stale: 0, max_batch: 0,
         speculative: SpecCounts::default(),
+        peers, dp_pages: 0, local_prefills: 0, pd_tokens: 0,
     };
     loop {
         // Keep cancellation and metrics reachable during drain while device
@@ -449,7 +502,8 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
         } else {
             busy |= registry.tick_devices(&mut scheduler, &mut devices);
         }
-        if registry.draining && registry.clients.is_empty() && scheduler.idle() {
+        if registry.draining && registry.clients.is_empty() && scheduler.idle()
+            && registry.peers.as_ref().is_none_or(|links| links.idle()) {
             break;
         }
         if !busy {

@@ -21,10 +21,28 @@ the calling protocol. Their composition needs tests and review.
 | `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
 | `stream_gate::settle` | Compose ticket resolution and publication. A matching late completion after Stop returns retirement code 3 with no output or second terminal. A stale completion returns 5 with no effects. | The same request supplies the current ticket, cancellation bit, final chunk and stable stream credit. Apply each returned action once. |
 | `stream_gate::stop` | Decide a terminal only for a live request and retain an outstanding ticket | Supply true liveness and keep that ticket's pages pinned until physical completion |
+| [`schedule::next`](../src/schedule.rt) | Exclude stopped and in-flight rows. Select ordinary forward, split compute or copy, tier compute or copy, peer fetch, or idle. Enforce the pressure veto on short local extensions. | Supply the true lane configuration, cursor, next-page presence and queue state. Dispatch only the selected action. |
+| [`residency::finish`](../src/residency.rt) | A stale pull leaves both slot and ticket intact. A cancelled pull drains without making the prefill image readable. | Map the ticket back to the same pinned table entry. Bind every allocation to a fresh generation. Wait for device quiescence. |
+| [`peer_gate::settle`](../src/peer_gate.rt) | Require matching row, lane, destination and generation. On Stop or a lost directory race, discard the incoming image. Stop keeps the ticket for retirement. | Bind the directory entry to the exact tokens and model, supply a truthful copy result, and install the image only on acceptance. |
 | `lifecycle::chunk`, `progress::advance` | Positive bounded work and strict decrease of pending inputs plus remaining outputs | Feed the accepted span and implement the returned transition |
 | `drain::count` | Termination and exact number of successful service steps in the model below | Keep a positive budget fixed and continue service |
 
 ## Progress and capacity
+
+The shared dispatcher can ask a peer for each offered page at most once
+per hint. [`consume`](../src/peer_gate.rt) advances the lower bound past
+the requested page. The caller keeps the remaining suffix or drops the
+hint. If the imported page is evicted before restore, local computation
+can proceed without another fetch of that page. This bound depends on
+the caller never reinstalling a consumed hint. It gives no network
+latency bound.
+
+[`cancel_pull_trace`](../src/residency.rt) connects the actual pull,
+Stop, completion and ledger release functions for an admitted row.
+It starts with a funded table and a pinned decode-only page. It assumes
+the supplied slot belongs to that table and that other requests leave
+the represented state unchanged during the trace. Tests exercise
+competing readers. The trace proof covers a single cancellation history.
 
 For p positive pending inputs after reuse, b positive tokens per chunk
 and g positive requested outputs, the checked loop takes

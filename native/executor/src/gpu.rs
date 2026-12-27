@@ -203,11 +203,35 @@ impl Backend for Worker {
 
     fn tier(&self, restore: bool, pages: &[(usize, usize)]) -> Result<(), String> {
         let tier = self.tier.as_ref().ok_or("no host pool")?;
-        // SAFETY: the Rattle host holds source pins and exclusive destination
-        // grants until copy completion. Page indices are checked at both ends.
+        // SAFETY: the Rattle host spills only fully written pages and holds
+        // source pins and exclusive destination grants through completion.
         unsafe { tier.copy(restore, pages) }.map_err(|e| e.to_string())?;
         self.counters[4 + usize::from(restore)].fetch_add(pages.len() as u64, Relaxed);
         Ok(())
+    }
+
+    fn peer_format(&self) -> u64 {
+        if self.tier.is_some() { 2 } else { 0 }
+    }
+
+    fn peer_size(&self) -> usize {
+        self.tier.as_ref().map_or(0, Tier::peer_size)
+    }
+
+    fn peer_export(&self, slot: usize) -> Result<Vec<u8>, String> {
+        self.tier
+            .as_ref()
+            .ok_or("no host pool")?
+            .peer_export(slot)
+            .map_err(|e| e.to_string())
+    }
+
+    fn peer_import(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
+        self.tier
+            .as_ref()
+            .ok_or("no host pool")?
+            .peer_import(slot, bytes)
+            .map_err(|e| e.to_string())
     }
 
     fn clear(&self, ranges: &[(usize, usize)]) -> Result<(), String> {

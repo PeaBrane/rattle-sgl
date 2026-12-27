@@ -1,4 +1,4 @@
-"""Exercise the four-lane Rattle host with mock pools or two CUDA Qwen3 workers."""
+"""Exercise eager PD with mock pools or two CUDA Qwen3 workers."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -333,8 +333,9 @@ def replay(model, batches, cases):
 
 def run(binary, model, trace, report):
     reactor.TIMEOUT = 1200
+    report["host_mode"] = "--serve-pd-eager"
     with device_child(model, trace) as (ports, cancel_gate):
-        with child(binary, "--serve-pd", "0", *ports, "--kv-events") as host:
+        with child(binary, report["host_mode"], "0", *ports, "--kv-events") as host:
             port = reactor.listen_port(host.stdout)
             reactor.TIMEOUT = 150
             exercise(port, model, report, cancel_gate)

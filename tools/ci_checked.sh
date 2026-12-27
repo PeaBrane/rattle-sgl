@@ -74,6 +74,7 @@ cargo build --locked --release --no-default-features --target-dir "$scratch/nati
     --manifest-path native/executor/Cargo.toml 2>&1 | tee "$out/native-build.log"
 worker=$scratch/native/release/sgl-executor
 [[ -x $worker ]] || die "missing mock executor: $worker"
+install -m 700 "$worker" "$out/mock-executor"
 
 python=$root/.venv/bin/python
 if [[ ! -x $python ]]; then
@@ -101,6 +102,12 @@ for suite in pd_qwen tier_qwen; do
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
+run_case pd-lazy -m tests.pd_lazy --binary "$binary"
+run_case peer-cache -m tests.peer_cache "$binary" "$worker" "$route"
+for mode in peer pd; do
+    run_case "reuse-$mode" -m tests.reuse_parity --binary "$binary" --worker "$worker" \
+        --model mock --mode "$mode" --report "$out/reuse-$mode.json"
+done
 run_case lane_overlap -m tests.lane_overlap --binary "$binary" --worker "$worker"
 for mode in compute tier spec pd; do
     run_case "device-$mode" -m tests.device_parity --binary "$binary" --worker "$worker" \

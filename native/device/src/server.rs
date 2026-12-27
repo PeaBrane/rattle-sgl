@@ -1,8 +1,12 @@
-use crate::{Backend, DeviceResult, Error, Layout, Mode};
+use crate::{
+    Backend, DeviceResult, Error, Layout, Mode,
+    peer::{Peer, PeerConfig},
+};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, BufReader, Read, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -40,8 +44,31 @@ pub fn serve(
     port: u16,
     factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
 ) -> Result<(), String> {
+    serve_inner(mode, port, None, factory)
+}
+
+/// Enable peer exchange for a tier worker on a trusted private network.
+/// The extra loopback lanes are pull and export, in that order. The separate
+/// peer listener serves raw KV without authentication or encryption.
+pub fn serve_peer(
+    port: u16,
+    listen: SocketAddr,
+    donors: BTreeMap<u16, SocketAddr>,
+    factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(listen).map_err(|e| format!("peer listen: {e}"))?;
+    let config = PeerConfig { listener, donors };
+    serve_inner(Mode::Tier, port, Some(config), factory)
+}
+
+fn serve_inner(
+    mode: Mode,
+    port: u16,
+    peer: Option<PeerConfig>,
+    factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
+) -> Result<(), String> {
     guarded(|| {
-        let listeners = bind(mode, port)?;
+        let listeners = bind(mode, port, peer.is_some())?;
         {
             let mut stdout = io::stdout().lock();
             write!(stdout, "DEVICE")?;
@@ -51,13 +78,14 @@ pub fn serve(
             writeln!(stdout)?;
             stdout.flush()?;
         }
-        start(mode, listeners, factory)
+        start(mode, listeners, peer, factory)
     })
     .map_err(|err| err.to_string())
 }
 
-fn bind(mode: Mode, port: u16) -> io::Result<Vec<TcpListener>> {
-    (0..mode.lanes().len())
+fn bind(mode: Mode, port: u16, peer: bool) -> io::Result<Vec<TcpListener>> {
+    let lanes = mode.lanes().len() + if peer { 2 } else { 0 };
+    (0..lanes)
         .map(|i| TcpListener::bind((Ipv4Addr::LOCALHOST, if i == 0 { port } else { 0 })))
         .collect()
 }
@@ -117,6 +145,7 @@ fn connect(
 fn start(
     mode: Mode,
     listeners: Vec<TcpListener>,
+    peer: Option<PeerConfig>,
     factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
 ) -> DeviceResult<()> {
     let ready = ready(mode)?;
@@ -138,10 +167,19 @@ fn start(
     for link in &links {
         link.set_nonblocking(false)?;
     }
-    run(mode, layout, &links, &*backend)
+    let peer = peer
+        .map(|cfg| Peer::open(cfg, &links[mode.lanes().len()..], &*backend, STARTUP))
+        .transpose()?;
+    run(mode, layout, &links, &*backend, peer.as_ref())
 }
 
-fn run(mode: Mode, layout: Layout, links: &[TcpStream], backend: &dyn Backend) -> DeviceResult<()> {
+fn run(
+    mode: Mode,
+    layout: Layout,
+    links: &[TcpStream],
+    backend: &dyn Backend,
+    peer: Option<&Peer>,
+) -> DeviceResult<()> {
     let stopped = &AtomicBool::new(false);
     let stop = || {
         let first = !stopped.swap(true, Ordering::AcqRel);
@@ -154,10 +192,15 @@ fn run(mode: Mode, layout: Layout, links: &[TcpStream], backend: &dyn Backend) -
     };
     thread::scope(|scope| {
         let mut threads = Vec::new();
-        for (&lane, link) in mode.lanes().iter().zip(links) {
+        for (index, link) in links.iter().enumerate() {
             let worker = move || {
-                let result =
-                    guarded(|| lane.run(BufReader::new(link), link, layout, backend, stopped));
+                let result = guarded(|| {
+                    if let Some(lane) = mode.lanes().get(index) {
+                        return lane.run(BufReader::new(link), link, layout, backend, stopped);
+                    }
+                    let peer = peer.ok_or(Error::Protocol("unexpected device lane"))?;
+                    peer.run(index - mode.lanes().len(), link, backend, stopped)
+                });
                 // Interrupt sibling reads/writes *before* waiting for their
                 // threads. Never turn a shutdown into a backend success.
                 if stop() || !matches!(result, Err(Error::Io(_))) {

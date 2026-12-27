@@ -83,6 +83,8 @@ jobs:
           checked="$RUNNER_TEMP/rattle-sgl-checked"
           engine=("$checked/checked/sgl" "$checked/protocols/route")
           .venv/bin/python -B -m tests.local_index "${engine[@]}" --frontend native/frontend/target/debug/rattle-dynamo
+          .venv/bin/python -B -m tests.peer_cache "$checked/checked/sgl" "$checked/mock-executor" \
+            "$checked/protocols/route" --frontend native/frontend/target/debug/rattle-dynamo
           .venv/bin/python -B -m native.frontend.tests.indexed_tools "${engine[@]}" native/frontend/target/debug/rattle-dynamo
       - name: Remove the temporary build and reports
         if: always()

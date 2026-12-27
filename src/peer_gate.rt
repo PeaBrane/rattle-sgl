@@ -1,0 +1,179 @@
+#![dialect(Rattle)]
+
+//! A local spill/restore needs a private GPU endpoint. Even if every GPU
+//! page is in flight, allow one additional CPU page per peer direction.
+
+use crate::page;
+
+/// Even if the imported page is evicted before restore, the same offer
+/// cannot be retried at this cursor. A new request gets a fresh hint.
+#[total]
+pub fn consume(from: &mut usize, to: usize, page: usize, current: bool) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((current ≡ true) × (from.old ≤ page) × (page < to))
+    }
+    ensures progress {
+        result ≡ true → (from.old < from.new) × (from.new ≡ page + 1) × (from.new ≤ to)
+    }
+    ensures unchanged { result ≡ false → from.new ≡ from.old }
+{
+    if !current || page < *from || page >= to { return false; }
+    *from = page + 1;
+    true
+}
+
+#[total]
+pub fn available(busy: bool, gpu: usize, cpu: usize) -> bool
+    ensures exact { (result ≡ true) ↔ ((busy ≡ false) × (gpu + 2 ≤ cpu)) }
+{
+    !busy && gpu < cpu && cpu - gpu >= 2
+}
+
+/// Compare the full directory key, including all ancestors. The fresh
+/// ticket identifies this read, even on a second read of the same image.
+#[total]
+pub fn pin(
+    p: &mut page::Page, stored: &[u32], wanted: &[u32], serial: &mut u64,
+) -> u64
+    ensures eligible {
+        0 < result → (stored.now ≡ wanted.now) × (0 < length stored.now) ×
+        (0 < p.old.key) × (0 < p.old.generation) ×
+        (p.old.ticket ≡ 0) × (p.old.readers ≡ 0)
+    }
+    ensures acquired {
+        0 < result → (result ≡ serial.old + 1) × (serial.new ≡ result) ×
+        (p.new.readers ≡ 1) × (p.new.key ≡ p.old.key) ×
+        (p.new.generation ≡ p.old.generation) × (p.new.ticket ≡ 0)
+    }
+    ensures complete {
+        stored.now ≡ wanted.now → 0 < length stored.now → 0 < p.old.key →
+        0 < p.old.generation → p.old.ticket ≡ 0 → p.old.readers ≡ 0 →
+        serial.old < types.page-MAX → 0 < result
+    }
+    ensures unchanged { result ≡ 0 → (p.new ≡ p.old) × (serial.new ≡ serial.old) }
+{
+    if stored.len() == 0 || stored != wanted || p.generation == 0 ||
+        p.ticket != 0 || p.readers != 0 || *serial == page::MAX {
+        return 0;
+    }
+    let key = p.key;
+    if !page::read(p, key, true) {
+        return 0;
+    }
+    *serial += 1;
+    *serial
+}
+
+/// Only a quiescent local staging copy may release the source. A restore
+/// launched during staging has an independent DMA ticket which survives.
+#[total]
+pub fn release(
+    p: &mut page::Page, grant: &mut u64, key: u64, generation: u64,
+    received: u64, observed: u64,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < grant.old) × (grant.old ≡ received) ×
+        (0 < generation) × (generation ≡ observed) × (p.old.generation ≡ generation) ×
+        (0 < key) × (p.old.key ≡ key) × (p.old.readers ≡ 1))
+    }
+    ensures drained {
+        result ≡ true → (grant.new ≡ 0) × (p.new.readers ≡ 0) ×
+        (p.new.ticket ≡ p.old.ticket) × (p.new.key ≡ key) × (p.new.generation ≡ generation)
+    }
+    ensures unchanged { result ≡ false → (p.new ≡ p.old) × (grant.new ≡ grant.old) }
+{
+    if *grant == 0 || *grant != received || generation == 0 || generation != observed ||
+        p.generation != generation || p.readers != 1 {
+        return false;
+    }
+    if !page::read(p, key, false) {
+        return false;
+    }
+    *grant = 0;
+    true
+}
+
+/// A private, one-use logical source represents the inbound image. It
+/// never enters the directory. Its key is the local transfer ticket.
+#[total]
+pub fn reserve(
+    dst: &mut page::Page, serial: &mut u64, tokens: usize, width: usize, cached: bool,
+) -> (u64, page::Page)
+    ensures eligible {
+        0 < result.0 → (cached ≡ false) × (0 < width) × (width ≤ tokens) ×
+        (tokens % width ≡ 0) × (dst.old.ticket ≡ 0) × (dst.old.readers ≡ 0)
+    }
+    ensures fresh {
+        0 < result.0 → (result.0 ≡ serial.old + 1) × (serial.new ≡ result.0) ×
+        (result.1.key ≡ result.0) × (result.1.ticket ≡ result.0) ×
+        (result.1.generation ≡ 1) × (result.1.readers ≡ 0)
+    }
+    ensures staged {
+        0 < result.0 → (dst.new.key ≡ 0) × (dst.new.ticket ≡ result.0) ×
+        (dst.new.readers ≡ 0) × (dst.new.generation ≡ dst.old.generation + 1)
+    }
+    ensures complete {
+        cached ≡ false → 0 < width → width ≤ tokens → tokens % width ≡ 0 →
+        dst.old.ticket ≡ 0 → dst.old.readers ≡ 0 → dst.old.generation < types.page-MAX →
+        serial.old < types.page-MAX → 0 < result.0
+    }
+    ensures unchanged { result.0 ≡ 0 → (dst.new ≡ dst.old) × (serial.new ≡ serial.old) }
+{
+    let mut source = page::vacant();
+    if cached || width == 0 || tokens < width || tokens % width != 0 ||
+        dst.ticket != 0 || dst.readers != 0 || dst.generation == page::MAX || *serial == page::MAX {
+        return (0, source);
+    }
+    let old = dst.key;
+    if old != 0 {
+        let evicted = page::evict(dst, old);
+        prove! { evicted ≡ true };
+    }
+    let key = *serial + 1;
+    let seeded = page::seed(&mut source, key);
+    prove! { seeded ≡ true };
+    let ticket = page::issue(&mut source, dst, key, serial);
+    prove! { ticket ≡ key };
+    (ticket, source)
+}
+
+/// Consume only after all local writers have stopped. A local spill can
+/// win the directory race during the copy, just like two cold requests.
+#[total]
+pub fn settle(
+    source: &mut page::Page, dst: &mut page::Page, ticket: u64, generation: u64,
+    lane: u8, row: &mut u64, stopped: bool, success: bool, cached: bool,
+) -> (bool, bool)
+    ensures exact {
+        (result.0 ≡ true) ↔ ((lane ≡ 8) × (row.old ≡ ticket) × (0 < ticket) ×
+        (source.old.ticket ≡ ticket) ×
+        (source.old.key ≡ ticket) × (source.old.generation ≡ 1) × (source.old.readers ≡ 0) ×
+        (dst.old.ticket ≡ ticket) × (0 < generation) × (dst.old.generation ≡ generation) ×
+        (dst.old.key ≡ 0) × (dst.old.readers ≡ 0))
+    }
+    ensures rejected {
+        result.0 ≡ false → (result.1 ≡ false) × (row.new ≡ row.old) ×
+        (source.new ≡ source.old) × (dst.new ≡ dst.old)
+    }
+    ensures drained {
+        result.0 ≡ true → (source.new.ticket ≡ 0) × (dst.new.ticket ≡ 0) ×
+        (dst.new.generation ≡ generation) × (dst.new.readers ≡ 0)
+    }
+    ensures continuation {
+        result.0 ≡ true → (row.new ≡ cond stopped ticket 0)
+    }
+    ensures publication {
+        result.0 ≡ true → (result.1 ≡ (success && not stopped && not cached)) ×
+        (dst.new.key ≡ cond result.1 ticket 0)
+    }
+{
+    if lane != 8 || *row != ticket || generation == 0 || source.readers != 0 {
+        return (false, false);
+    }
+    let keep = success && !stopped && !cached;
+    if !page::finish(source, dst, ticket, ticket, 1, generation, keep) {
+        return (false, false);
+    }
+    if !stopped { *row = 0; }
+    (true, keep)
+}

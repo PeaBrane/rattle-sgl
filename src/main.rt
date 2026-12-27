@@ -10,6 +10,8 @@ mod ledger;
 mod lifecycle;
 mod page;
 mod pages;
+mod peer;
+mod peer_gate;
 mod peer_trace;
 mod prefix;
 mod progress;
@@ -17,7 +19,9 @@ mod protocol;
 mod rank_gate;
 mod rank_native;
 mod reactor;
+mod residency;
 mod row;
+mod schedule;
 mod spec_batch;
 mod spec_gate;
 mod spec_native;
@@ -44,11 +48,15 @@ struct Request {
     issued: usize,
     ticket: u64,
     cancelled: bool,
+    hint: Option<wire::Hint>,
+    pull: Option<(usize, u64)>,
+    checked_pages: usize,
 }
 
 struct Scheduler {
     pool: cache::Pool,
     tier: Option<tier::HiCache>,
+    lazy: Option<Vec<residency::Slot>>,
     waiting: Vec<Request>,
     active: Vec<Request>,
     limit: usize,
@@ -95,6 +103,7 @@ impl Scheduler {
             prompt: tokens.len(), lane: 0, pending: 0, prediction: (0, false),
             id, tokens, left, demand, table: Vec::new(), ready: 0, issued: 0,
             ticket: 0, cancelled: false,
+            hint: None, pull: None, checked_pages: 0,
         });
         true
     }
@@ -142,29 +151,68 @@ impl Scheduler {
     fn issue(&mut self) {
         assert!(self.active.iter().all(|r| r.ticket == 0));
         self.admit_fifo();
-        self.dispatch(0);
+        self.dispatch(0, None);
     }
 
-    // Lane zero is the aggregate device. Split lanes progress independently.
-    fn dispatch(&mut self, lane: u8) -> usize {
-        if let Some(tier) = &mut self.tier {
-            return tier.dispatch(lane, &mut self.active, &mut self.pool, &mut self.serial);
-        }
+    // One scheduler for logical forward, split, tier and peer lanes.
+    // A pending copy owns its existing table. Only a forward or restore
+    // may extend that table, within the same admission reservation.
+    fn dispatch(&mut self, lane: u8, mut peers: Option<&mut peer::Links>) -> usize {
+        let pressure = self.active.len() > 1 || !self.waiting.is_empty();
+        let width = self.pool.width;
         let mut count = 0;
         for r in &mut self.active {
-            if lane != 0 && handoff::select(r.ticket, r.pending, r.prompt, r.ready) != lane {
+            let full = r.ready / width;
+            if let Some(slots) = &self.lazy {
+                while r.checked_pages < full && residency::present(&slots[r.table[r.checked_pages]]) {
+                    r.checked_pages += 1;
+                }
+            }
+            let cpu = self.tier.as_ref().and_then(|t| t.hit(r, width));
+            let next = schedule::next(
+                (1..=4).contains(&lane), self.lazy.is_some(), self.tier.is_some(),
+                r.ticket, r.cancelled, r.pending, r.prompt, r.ready, r.tokens.len(), width,
+                self.chunk, r.checked_pages < full, pressure || r.issued != 0,
+                cpu.is_some(), peers.is_some() && r.hint.is_some(),
+            );
+            if next != lane { continue; }
+            if lane == peer::IMPORT {
+                if peers.as_deref_mut().unwrap().attempt(
+                    r, self.tier.as_mut().unwrap(), &mut self.serial, width,
+                ) { count += 1; }
                 continue;
             }
-            assert!(!r.cancelled && r.ticket == 0);
+            if lane == 4 && self.lazy.is_some() {
+                let p = r.table[r.checked_pages];
+                let slot = &mut self.lazy.as_mut().unwrap()[p];
+                if !residency::available(slot) { continue; }
+                let generation = residency::pull(
+                    slot, self.pool.refs[p], &mut r.ticket, &mut self.serial, r.cancelled,
+                );
+                assert_ne!(generation, 0);
+                r.pull = Some((r.checked_pages, generation));
+            } else if matches!(lane, tier::RESTORE | tier::SPILL) {
+                if !self.tier.as_mut().unwrap().transfer(
+                    r, &mut self.pool, &mut self.serial, lane, cpu,
+                ) { continue; }
+            } else {
+                if matches!(lane, 3 | 4) {
+                    assert_eq!(r.pending, lane);
+                    r.pending = 0;
+                } else {
+                    let old = r.table.len();
+                    let chunk = if lane == tier::COMPUTE { width - r.ready % width } else { self.chunk };
+                    r.prepare(&mut self.pool, chunk);
+                    if let Some(slots) = &mut self.lazy {
+                        for &p in &r.table[old..] {
+                            assert!(residency::allocate(&mut slots[p], self.pool.refs[p]));
+                        }
+                    }
+                }
+                r.issue(&self.pool, &mut self.serial);
+            }
             r.lane = lane;
             count += 1;
-            if lane >= 3 {
-                assert_eq!(r.pending, lane);
-                r.pending = 0;
-            } else {
-                r.prepare(&mut self.pool, self.chunk);
-            }
-            r.issue(&self.pool, &mut self.serial);
         }
         count
     }
@@ -205,23 +253,30 @@ impl Scheduler {
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
-        let split = mode == "--serve-pd";
-        let hicache = mode == "--serve-hicache";
+        let lazy = mode == "--serve-pd";
+        let split = mode == "--serve-pd-eager" || lazy;
+        let peer = mode == "--serve-peer";
+        let hicache = mode == "--serve-hicache" || peer;
         let speculative = mode == "--serve-spec";
         let tp2 = mode == "--serve-tp2";
         assert!(mode == "--serve" || split || hicache || speculative || tp2);
         let port: u16 = args.next().unwrap().parse().unwrap();
         let mut ports = Vec::new();
-        for _ in 0..if split { 4 } else if hicache { 3 } else if tp2 { 2 } else { 1 } {
+        for _ in 0..if split { 4 } else if peer { 5 } else if hicache { 3 } else if tp2 { 2 } else { 1 } {
             let worker: u16 = args.next().unwrap().parse().unwrap();
             assert!(worker != 0 && !ports.contains(&worker));
             ports.push(worker);
         }
         let mut events = false;
         let mut epoch = 0u64;
+        let mut domain = 0u64;
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--kv-events" if !events => events = true,
+                "--peer-domain" if peer && domain == 0 => {
+                    domain = args.next().unwrap().parse().unwrap();
+                    assert!(domain > 0);
+                }
                 "--route-epoch" if epoch == 0 => {
                     epoch = args.next().unwrap().parse().unwrap();
                     assert!(epoch > 0);
@@ -229,9 +284,11 @@ fn main() {
                 _ => panic!("invalid host flag"),
             }
         }
+        assert!(!peer || (epoch != 0 && domain != 0));
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
             tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
+            lazy: lazy.then(|| vec![residency::empty(); 256]),
             limit: 8, chunk: 128, serial: 0,
         };
         let mut devices = Vec::new();
@@ -243,7 +300,12 @@ fn main() {
             devices.push(device::Device::connect(&scheduler, worker, lane, speculative, &mut incarnation));
         }
         let ranks = tp2.then(|| rank_native::Group::new(incarnation.unwrap()));
-        reactor::run(scheduler, port, devices, events, epoch, ranks);
+        let links = peer.then(|| {
+            let export = devices.pop().unwrap().into_link();
+            let import = devices.pop().unwrap().into_link();
+            peer::Links::new(import, export, epoch, domain)
+        });
+        reactor::run(scheduler, port, devices, events, epoch, ranks, links);
         return;
     }
     let mut reader = stdin().lock();
@@ -254,7 +316,7 @@ fn main() {
     assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
-        tier: None,
+        tier: None, lazy: None,
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();

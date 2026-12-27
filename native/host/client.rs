@@ -17,6 +17,15 @@ pub enum Error {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerHint {
+    pub target_epoch: u64,
+    pub donor_port: u16,
+    pub donor_epoch: u64,
+    pub from_page: usize,
+    pub to_page: usize,
+}
+
 pub struct Generation {
     id: u64,
     lease: Lease,
@@ -33,7 +42,7 @@ pub enum Output {
 
 impl Generation {
     pub async fn start(port: u16, tokens: &[u32], limit: u32) -> Result<Self, Error> {
-        Self::start_at(port, None, tokens, limit).await
+        Self::start_at(port, None, tokens, limit, None).await
     }
 
     pub async fn start_at(
@@ -41,6 +50,7 @@ impl Generation {
         assigned: Option<u64>,
         tokens: &[u32],
         limit: u32,
+        peer: Option<PeerHint>,
     ) -> Result<Self, Error> {
         if tokens.is_empty()
             || tokens.len() > 1024
@@ -56,7 +66,20 @@ impl Generation {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| Error::Unavailable)?,
         };
-        let mut body = limit.to_string();
+        let mut body = match peer {
+            Some(PeerHint {
+                target_epoch,
+                donor_port,
+                donor_epoch,
+                from_page,
+                to_page,
+            }) => {
+                format!(
+                    "peer {target_epoch} {donor_port} {donor_epoch} {from_page} {to_page} {limit}"
+                )
+            }
+            None => limit.to_string(),
+        };
         for token in tokens {
             write!(body, " {token}").unwrap();
         }
@@ -161,4 +184,52 @@ async fn next_frame(lease: &mut Lease, id: u64) -> Result<Frame, Error> {
         return Err(Error::Protocol);
     }
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn peer_prefix_changes_only_the_generation_body() {
+        let hint = PeerHint {
+            target_epoch: 8,
+            donor_port: 9002,
+            donor_epoch: 9,
+            from_page: 0,
+            to_page: 1,
+        };
+        let id = (17u64 << 32) + 1;
+        for (peer, prefix) in [(None, ""), (Some(hint), "peer 8 9002 9 0 1 ")] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body = format!("{prefix}2{}", " 109".repeat(17));
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let expected = format!(
+                    "POST /generate/{id} HTTP/1.1\r\nHost: localhost:{port}\r\n\
+                     Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut request = vec![0; expected.len()];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(request.as_slice(), expected.as_bytes());
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let _generation = timeout(
+                Duration::from_secs(2),
+                Generation::start_at(port, Some(id), &[109; 17], 2, peer),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.await.unwrap();
+        }
+    }
 }

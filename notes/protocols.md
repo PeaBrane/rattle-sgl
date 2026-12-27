@@ -51,6 +51,45 @@ It gives no wall-clock bound or starvation guarantee for arbitrary arrivals.
   General hybrid reuse needs the deepest compatible checkpoint on both
   ranks and replay from there. This remains open.
 
+## Peer and split reuse checks
+
+The [reuse driver](../tests/reuse_parity.py) compares exact token IDs
+across fresh native processes. In peer mode, the receiver starts empty.
+The test holds a successful import receipt during Stop, checks that no
+image was published, retries and exercises a stale donor epoch. In split
+mode, it records each transfer's direction, range, page table and ticket.
+Two readers contend for a missing prefill image. The test cancels the
+first reader and checks that the survivor gets a new ticket.
+
+With the [checked host](../docs/build.md) and Rust executor, run each
+case with `MODEL=mock` for CPU checks. To use Qwen3-0.6B, set `MODEL` to
+the checkpoint directory and follow the [device setup](../docs/device.md).
+Peer mode uses two processes on one GPU. Split mode requires two GPUs
+and the NIXL build.
+
+```sh
+for mode in peer pd; do
+    .venv/bin/python -B -m tests.reuse_parity --binary "$BINARY" --worker "$DEVICE" \
+        --mode "$mode" --model "$MODEL" --report "reuse-$mode.json"
+done
+```
+
+The checked Linux host `cbffdf2d021d`, router `acc06a49d194` and worker
+`20513521787d` passed the CPU checks in `control/peer12/linuxB`.
+All seven configurations drained to zero pins and outstanding reservations.
+All ten token comparisons passed. The three new
+[negative controls](../docs/build.md#replay-negative-controls) failed
+at their expected proof goals. Restoring the source reproduced the host
+verdict byte for byte. The host and router verdicts cover checked Rattle
+functions. They rely on the caller, Rust transport and truthful completion
+as described in the [scheduler notes](scheduler.md).
+
+With real Qwen3-0.6B weights the same host and worker passed
+[one-L4 peer reuse](../docs/hicache.md#one-l4-peer-validation) and
+[two-L4 split reuse](../docs/disagg.md#two-l4-comparison-of-lazy-and-eager-copies).
+The CPU frontend tests cover route selection. The GPU tests supply
+the hint and verify cache use and output separately.
+
 ## Reproduce the CPU checks
 
 Use the [checked Linux build](../docs/build.md) and its sibling controllers.
@@ -60,6 +99,8 @@ Run from the repository root. Use a fresh output directory for each Modal run.
 .venv/bin/python -B -m tests.spec_batch "$BINARY" "$CONTROLLERS/spec"
 .venv/bin/python -B -m protocols.route.test_index "$CONTROLLERS/route"
 .venv/bin/python -B -m tests.local_index "$BINARY" "$CONTROLLERS/route" --frontend "$FRONTEND"
+.venv/bin/python -B -m tests.peer_cache "$BINARY" "$DEVICE" "$CONTROLLERS/route" --frontend "$FRONTEND"
+.venv/bin/python -B -m tests.pd_lazy --binary "$BINARY"
 modal run tools/validate.py --mode cpu --seeds 1024 --binary "$BINARY" \
   --controller "$CONTROLLERS/spec" --delta "$CONTROLLERS/delta" --out results/cpu
 modal run tools/validate.py --mode route --binary "$BINARY" \

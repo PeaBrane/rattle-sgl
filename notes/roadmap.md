@@ -118,8 +118,11 @@ and terminating device work and collectives.
 
 The [local index](../docs/local-index.md) uses static membership, worker
 epochs and periodic snapshots. It scores queue pressure and estimated
-GPU and CPU prefix hits. Replicas can disagree without blocking
-each other. No remote indexer is required. Compare routing decisions with
+GPU and CPU prefix hits. Each frontend now keeps one compressed radix
+tree. In [peer mode](../docs/hicache.md#peer-kv-pulls), a busy donor can
+send CPU pages directly to a less loaded worker. A failed fetch falls
+back to local service. Replicas can disagree without blocking each
+other. No remote indexer is required. Compare routing decisions with
 Dynamo on identical traces if useful. Treat events as hints. The serving
 worker must revalidate a hit even after lost, stale, duplicated or
 reordered events. Test eventual convergence after traffic stabilizes and
@@ -128,7 +131,13 @@ remote pooling for a separate reliability target.
 
 ## 4. Separate prefill and decode workers
 
-Fence transfers with request and allocation generations. Establish a
+The [split host](../docs/disagg.md) now uses decode as the owner of
+published pages. It requests missing history on demand before prefill
+and transfers the computed suffix back. This uses a shared page numbering
+scheme and one scheduler. Independent workers with distinct allocators
+remain a separate step.
+
+Fence cross-worker transfers with request and allocation generations. Establish a
 single commit point for ownership and require an acknowledgement before
 recycling pages. Cancel on both sides of that boundary. Model the smallest
 interleavings, replay counterexamples deterministically and inject real

@@ -3,6 +3,8 @@ use super::*;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[derive(Default)]
 struct Fake {
@@ -12,6 +14,7 @@ struct Fake {
     host: Vec<u8>,
     pending: Vec<(*const u8, *mut u8, usize)>,
     captured: bool,
+    pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 thread_local! {
@@ -110,6 +113,10 @@ fn finish(name: &'static str) -> i32 {
     call(name)
 }
 extern "C" fn wait(_: Handle) -> i32 {
+    if let Some((paused, resume)) = state(|s| s.pause.take()) {
+        let _ = paused.send(());
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    }
     finish("wait")
 }
 extern "C" fn drain(_: Handle) -> i32 {
@@ -217,6 +224,66 @@ fn copy_remaps_both_planes_and_fans_out_only_after_completion() {
 }
 
 #[test]
+fn peer_snapshot_is_private_and_restores_all_planes_without_an_extra_fence() {
+    let cuda = cuda();
+    let (mut k, mut v) = ([1, 2, 3, 4], [5, 6, 7, 8, 9, 10, 11, 12]);
+    let tier = unsafe {
+        cuda.tier(&[plane(&mut k, 1), plane(&mut v, 2)], 2, 3)
+            .unwrap()
+    };
+    unsafe { tier.copy(false, &[(1, 2)]).unwrap() };
+    state(|s| s.log.clear());
+    let expected = [3, 4, 9, 10, 11, 12];
+    assert_eq!(tier.peer_size(), expected.len());
+    let mut snapshot = tier.peer_export(2).unwrap();
+    tier.peer_import(2, &[0; 6]).unwrap();
+    assert_eq!(snapshot, expected);
+    tier.peer_import(1, &snapshot).unwrap();
+    snapshot.fill(0);
+    assert!(tier.peer_export(usize::MAX).is_err());
+    assert!(tier.peer_import(3, &expected).is_err());
+    assert!(tier.peer_import(0, &[1; 5]).is_err());
+    assert!(tier.peer_export(0).is_err());
+    assert!(tier.peer_import(1, &[1; 7]).is_err());
+    state(|s| assert!(s.log.is_empty()));
+    unsafe { tier.copy(true, &[(0, 1), (1, 2)]).unwrap() };
+    assert_eq!(k, [3, 4, 0, 0]);
+    assert_eq!(v, [9, 10, 11, 12, 0, 0, 0, 0]);
+}
+
+#[test]
+fn peer_access_observes_per_page_exclusion_through_dma_completion() {
+    let cuda = cuda();
+    let mut buf = [1, 2, 3, 4];
+    let tier = unsafe { cuda.tier(&[plane(&mut buf, 1)], 2, 2).unwrap() };
+    tier.peer_import(1, &[5, 6]).unwrap();
+    for restore in [false, true] {
+        std::thread::scope(|scope| {
+            let tier = &tier;
+            let (paused, pending) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let lane = scope.spawn(move || {
+                state(|s| s.pause = Some((paused, resume)));
+                unsafe { tier.copy(restore, &[(usize::from(restore), 1)]) }
+            });
+            pending.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(tier.peer_import(1, &[7, 8]).is_err());
+            if restore {
+                assert_eq!(tier.peer_export(1).unwrap(), [1, 2]);
+            } else {
+                assert!(tier.peer_export(1).is_err());
+            }
+            tier.peer_import(0, &[9, 10]).unwrap();
+            assert_eq!(tier.peer_export(0).unwrap(), [9, 10]);
+            release.send(()).unwrap();
+            lane.join().unwrap().unwrap();
+        });
+        assert_eq!(tier.peer_export(1).unwrap(), [1, 2]);
+    }
+    assert_eq!(buf, [1, 2, 1, 2]);
+}
+
+#[test]
 fn invalid_geometry_or_late_bad_entry_prevents_any_submission() {
     let cuda = cuda();
     let mut buf = [3; 8];
@@ -260,6 +327,8 @@ fn partial_spill_revokes_prior_contents_and_drains_before_drop() {
     unsafe {
         assert!(tier.copy(false, &[(1, 0), (0, 1)]).is_err());
         assert!(tier.copy(true, &[(0, 0)]).is_err());
+        assert!(tier.peer_export(0).is_err());
+        assert!(tier.peer_export(1).is_err());
     }
     drop(cuda);
     drop(tier);

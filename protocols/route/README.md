@@ -1,12 +1,16 @@
 # Per-frontend KV hints
 
-Every frontend starts its own persistent `route` process. Static slot numbers
-identify workers in one model, tokenizer and page-size namespace. Each query
-returns a destination and diagnostics. The worker receives the complete
-prompt, checks token contents and parent links against its own cache, and
-pins pages before using them. No index result grants reuse. See the
-[live snapshot protocol](../../docs/local-index.md). The delta replay
-below uses a separate encoding and an independent Python oracle.
+Each indexed native frontend starts its own persistent `route` process.
+Static slot numbers identify workers in one model, tokenizer and page-size
+namespace. Both live modes use the concurrent compressed radix tree (CRTC).
+`route --crtc` reads v2 snapshots. `route --peer` reads v3 snapshots and can
+return an optional donor and page range with the destination and diagnostics.
+The Rust frontend forwards that hint with the complete prompt. The
+worker checks token contents and parent links against its own cache
+and pins pages before using them. See the
+[live snapshot protocol](../../docs/local-index.md).
+The flat map is used for offline delta replay with its own encoding and
+an independent Python oracle.
 
 With the [pinned Linux build environment](../../docs/build.md), run from the
 project root and use a fresh output directory.
@@ -38,7 +42,7 @@ tools/build_protocols.sh "$RATTLE" "$run/bin" route
   rejected by the [adapter](index.py) before writing to the private pipe.
   Exclude the affected worker until a valid snapshot arrives.
 
-## Ordering and choice
+## Delta replay ordering and choice
 
 Old epochs, lower sequence numbers and repeated deltas leave the row
 unchanged. A jump in sequence, a new epoch without a snapshot or any newer
@@ -59,10 +63,12 @@ estimates a dense KV prefix and has no recurrent-state checkpoint feed.
 
 ## Verification scope
 
-[policy.rt](src/policy.rt) and [coherence.rt](src/coherence.rt) define the
-total Rattle functions. The map uses `advance` and `extend`. The CRTC uses
-`publish`, `split`, `credit` and `reclaim`. Both use `cost` and `prefer`.
-The AnTT contracts cover these decisions given the inputs supplied.
+[policy.rt](src/policy.rt), [coherence.rt](src/coherence.rt) and
+[peer.rt](src/peer.rt) define the total Rattle functions. The replay map
+uses `advance` and `extend`. The CRTC uses `publish`, `split`, `credit`
+and `reclaim`. Both use `cost` and `prefer`. The peer mode adds
+`eligible` and `quote` to the live choice. The AnTT contracts specify
+these decisions given the inputs supplied.
 
 | Function | Checked property |
 | --- | --- |
@@ -74,11 +80,15 @@ The AnTT contracts cover these decisions given the inputs supplied.
 | `split` | Clip both tier boundaries at the fork and preserve suffix membership exactly for longer owners |
 | `credit` | Require matching topology stamps, eligibility, age below three seconds and bounded endpoints. Clip GPU and total credit to the matched prefix |
 | `reclaim` | Delete only an inactive worker with the exact retired epoch and sequence |
+| `eligible` | Require different slots, a shared nonzero domain, a fresh donor and at least two more queued or running requests on the donor |
+| `quote` | Bound the fetch range after the credited local prefix and charge for the remaining misses, local CPU reuse and peer transfer |
 
-The Rust-dialect [map, scan and pipe](src/main.rt), [tree](src/radix.rt),
-[concurrent view](src/crtc.rt), Python replay transport,
-publication, eventual delivery and worker behavior are outside these
-proofs. [The replay](test_index.py) records complete publisher histories
+The Rust-dialect [map, scan and pipe](src/main.rt), [tree](src/radix.rt)
+and [concurrent view](src/crtc.rt) supply the trusted views and inputs.
+Their integration relies on correct snapshot publication, frontend hint
+forwarding, exact-prefix checks and truthful transfer completion at
+the workers. Convergence depends on eventual delivery. The
+[replay](test_index.py) records complete publisher histories
 independently of delta application. It compares two isolated index
 processes with a longest-prefix oracle under delayed, lost and repeated
 events, replacements and snapshots. Directed checks cover detached

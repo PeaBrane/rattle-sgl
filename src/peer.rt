@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+//! Two independent, ordered control links to our own executor. Only tokens,
+//! tickets and local grants cross them. The remote peer never names a slot.
+use crate::{Scheduler, peer_gate, tier};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::Instant;
+
+pub const IMPORT: u8 = 8;
+
+struct Link {
+    io: TcpStream,
+    tx: Vec<u8>,
+    sent: usize,
+    rx: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl Link {
+    fn new(io: TcpStream, epoch: u64, domain: u64) -> Self {
+        let mut link = Self {
+            io, tx: Vec::new(), sent: 0, rx: Vec::new(), since: None,
+        };
+        link.queue(&[epoch, domain], &[]);
+        link
+    }
+
+    fn queue(&mut self, fields: &[u64], tokens: &[u32]) {
+        assert_eq!(self.sent, self.tx.len());
+        self.tx.clear();
+        self.sent = 0;
+        for word in fields {
+            self.tx.extend_from_slice(&word.to_le_bytes());
+        }
+        for token in tokens {
+            self.tx.extend_from_slice(&token.to_le_bytes());
+        }
+        self.since = Some(Instant::now());
+    }
+
+    // A timeout kills this entire local instance. It cannot release pins.
+    fn flush(&mut self) -> bool {
+        if let Some(start) = self.since {
+            assert!(start.elapsed().as_secs() < 120, "peer control stalled");
+        }
+        if self.sent < self.tx.len() {
+            match self.io.write(&self.tx[self.sent..]) {
+                Ok(0) => panic!("peer control closed"),
+                Ok(n) => self.sent += n,
+                Err(e) if retry(&e) => {}
+                Err(_) => panic!("peer control write failed"),
+            }
+        }
+        self.sent == self.tx.len()
+    }
+
+    fn read(&mut self, size: usize) -> bool {
+        if self.rx.len() >= size { return true; }
+        let mut buf = [0; 4096];
+        let remaining = size - self.rx.len();
+        match self.io.read(&mut buf[..remaining]) {
+            Ok(0) => panic!("peer control closed"),
+            Ok(n) => self.rx.extend_from_slice(&buf[..n]),
+            Err(e) if retry(&e) => {}
+            Err(_) => panic!("peer control read failed"),
+        }
+        self.rx.len() == size
+    }
+
+    fn word(&self, index: usize) -> u64 {
+        u64::from_le_bytes(self.rx[index * 8..index * 8 + 8].try_into().unwrap())
+    }
+
+    fn receipt(&mut self) -> Option<(u64, u64, u64)> {
+        if !self.read(24) { return None; }
+        let result = (self.word(0), self.word(1), self.word(2));
+        self.rx.clear();
+        Some(result)
+    }
+}
+
+fn retry(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}
+
+pub struct Links {
+    pub domain: u64,
+    epoch: u64,
+    pull: Link,
+    serve: Link,
+    borrower: Option<u64>,
+    pinned: bool,
+    imports: usize,
+    exports: usize,
+    misses: usize,
+}
+
+impl Links {
+    pub fn new(pull: TcpStream, serve: TcpStream, epoch: u64, domain: u64) -> Self {
+        Self {
+            domain, epoch, pull: Link::new(pull, epoch, domain), serve: Link::new(serve, epoch, domain),
+            borrower: None, pinned: false, imports: 0, exports: 0, misses: 0,
+        }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.borrower.is_none() && !self.pinned
+    }
+
+    pub fn metrics(&self) -> String {
+        let pending = self.pinned as usize + self.borrower.is_some() as usize;
+        format!(",\"peer_imports\":{},\"peer_exports\":{},\"peer_misses\":{},\"peer_pending\":{}",
+                self.imports, self.exports, self.misses, pending)
+    }
+
+    fn export(&mut self, t: &mut tier::HiCache, serial: &mut u64, draining: bool, stale: &mut usize) -> bool {
+        if !self.serve.flush() { return false; }
+        if self.pinned {
+            let Some((ticket, generation, ok)) = self.serve.receipt() else { return false };
+            if ok > 1 || !t.end_export(ticket, generation) {
+                *stale += 1;
+                return true;
+            }
+            self.pinned = false;
+            self.exports += ok as usize;
+            self.serve.since = None;
+            return true;
+        }
+        self.serve.since = None;
+        if !self.serve.read(8) { return false; }
+        let n = self.serve.word(0);
+        assert!(n > 0 && n <= 1008 && n % 16 == 0);
+        if !self.serve.read(8 + 4 * n as usize) { return false; }
+        let prefix: Vec<u32> = self.serve.rx[8..].chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        self.serve.rx.clear();
+        let grant = if draining { None } else { t.begin_export(&prefix, serial) };
+        if let Some((ticket, slot, generation)) = grant {
+            self.serve.queue(&[ticket, generation, slot as u64], &[]);
+            self.pinned = true;
+        } else {
+            self.serve.queue(&[0; 3], &[]);
+        }
+        self.serve.flush();
+        true
+    }
+
+    fn receive(&mut self, s: &mut Scheduler, id: u64, stale: &mut usize) -> bool {
+        let Some((ticket, generation, ok)) = self.pull.receipt() else { return false };
+        let i = s.active.iter().position(|r| r.id == id).unwrap();
+        let r = &mut s.active[i];
+        let t = s.tier.as_mut().unwrap();
+        if ok > 1 {
+            *stale += 1;
+            return true;
+        }
+        let Some(installed) = t.end_import(r, ticket, generation, ok == 1) else {
+            *stale += 1;
+            return true;
+        };
+        self.borrower = None;
+        self.pull.since = None;
+        if r.cancelled {
+            assert!(!s.retire(i, ticket));
+            return true;
+        }
+        if installed {
+            self.imports += 1;
+        } else if !t.contains(&r.tokens[..r.ready + s.pool.width]) {
+            self.misses += 1;
+            r.hint = None;
+        }
+        true
+    }
+
+    pub fn tick(&mut self, s: &mut Scheduler, draining: bool, stale: &mut usize) -> bool {
+        let mut busy = self.export(s.tier.as_mut().unwrap(), &mut s.serial, draining, stale);
+        let ready = self.pull.flush();
+        if let Some(id) = self.borrower {
+            if ready { busy |= self.receive(s, id, stale); }
+        } else if ready {
+            self.pull.since = None;
+        }
+        if ready && !draining && !s.idle() {
+            busy |= s.dispatch(IMPORT, Some(self)) != 0;
+        }
+        busy
+    }
+
+    pub fn attempt(
+        &mut self, r: &mut crate::Request, t: &mut tier::HiCache, serial: &mut u64, width: usize,
+    ) -> bool {
+        let mut h = r.hint.take().unwrap();
+        let page = r.ready / width;
+        let prefix = &r.tokens[..r.ready + width];
+        let grant = if self.borrower.is_none() &&
+            peer_gate::consume(&mut h.from, h.to, page, h.target == self.epoch) {
+            t.begin_import(prefix, width, serial)
+        } else { None };
+        let Some((ticket, cpu, generation)) = grant else {
+            self.misses += 1;
+            return false;
+        };
+        if h.from < h.to { r.hint = Some(h); }
+        self.pull.queue(&[ticket, generation, cpu as u64, h.donor as u64,
+                         h.epoch, prefix.len() as u64], prefix);
+        self.pull.flush();
+        self.borrower = Some(r.id);
+        r.lane = IMPORT;
+        r.ticket = ticket;
+        true
+    }
+}

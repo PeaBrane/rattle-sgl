@@ -207,7 +207,8 @@ def main():
         signal.alarm(510)
         require(report["flashinfer"].split("+")[0] == "0.5.3", "requires FlashInfer 0.5.3")
         count = 3 if args.mode == "tier" else 4
-        switch = "--serve-hicache" if args.mode == "tier" else "--serve-pd"
+        switch = "--serve-hicache" if args.mode == "tier" else "--serve-pd-eager"
+        report["host_mode"] = switch
         reactor.TIMEOUT = 485
         with TemporaryDirectory() as tmp:
             capture = Path(tmp) / "snapshots.pt"

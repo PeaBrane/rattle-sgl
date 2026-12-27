@@ -2,10 +2,10 @@
 
 Each indexed [native frontend](native.md#run-the-cpu-test) starts its own
 Rattle route process to score GPU and CPU snapshots from its token hosts.
-By default it looks up page hashes in one [map](../protocols/route/src/main.rt)
-per worker. Add `--crtc` to walk one compressed radix tree shared across
-workers in that frontend. Both charge for queued work, missing pages and CPU
-restores. [Stock Dynamo](dynamo.md) runs its own router.
+The concurrent compressed radix tree (CRTC) is the live index in both
+routing modes. It charges for queued work, missing pages and CPU restores.
+The optional frontend `--crtc` selects the default snapshot mode.
+[Stock Dynamo](dynamo.md) runs its own router.
 
 Start two [device workers](device.md) with the same model, tokenizer,
 page width and KV semantics. Build `ROUTE` with the
@@ -15,8 +15,8 @@ ports 9111 and 9112, run each command in its own terminal.
 ```sh
 "$BINARY" --serve 9011 9111 --route-epoch 1
 "$BINARY" --serve 9012 9112 --route-epoch 1
-"$FRONTEND" 9011,9012 9021 Qwen3-0.6B "$MODEL" "$ROUTE" 11 --crtc
-"$FRONTEND" 9011,9012 9022 Qwen3-0.6B "$MODEL" "$ROUTE" 12 --crtc
+"$FRONTEND" 9011,9012 9021 Qwen3-0.6B "$MODEL" "$ROUTE" 11
+"$FRONTEND" 9011,9012 9022 Qwen3-0.6B "$MODEL" "$ROUTE" 12
 ```
 
 Give a replacement host a strictly larger positive u64 epoch at the same
@@ -29,15 +29,16 @@ radix lineage at admission and matches CPU images by exact token vector.
 
 ## Snapshot contract
 
-`GET /routing` is private and disabled without `--route-epoch`. An enabled
-host samples active plus waiting requests, acknowledged GPU edges and
-retained CPU images in one reactor turn. Its JSON array is
+`GET /routing` is the legacy diagnostic endpoint. All snapshot endpoints
+are private and require `--route-epoch`. An enabled host samples active
+plus waiting requests, acknowledged GPU edges and retained CPU images
+in one reactor turn. Its v1 JSON array is
 `[1,16,epoch,sequence,pressure,gpu_count,cpu_count,...gpu_keys,...cpu_keys]`.
 
-The tree polls `GET /routing/v2` under the same flag. It returns
+The default CRTC mode polls `GET /routing/v2`. It returns
 `[2,16,epoch,sequence,pressure,gpu_count,cpu_count,...pairs]`, one
 `parent_key,key` pair per page with the GPU group first. Order within
-each group is arbitrary. Both versions use the same sequence counter.
+each group is arbitrary. All versions use the same sequence counter.
 Every sample increments the sequence. Drain, request-ID exhaustion and
 snapshot sequence exhaustion return 503. HiCache hashes each CPU prefix
 once on publication and removes it on eviction. GPU credit takes
@@ -49,10 +50,10 @@ root to a full page, XORing each token into the key then multiplying by
 the Python and Dynamo hash namespaces. The keys reveal equality, may
 collide and give no authority to read a page. Use trusted loopback.
 
-The frontend starts `route --live INSTANCE 250 PORT...` or replaces
-`--live` with `--crtc`. One poller per
-host fetches complete snapshots outside the index lock, with a 750 ms
-network budget and a 17 KiB (v1) or 33 KiB (v2) frame bound. Up to 32 static slots are allowed.
+The frontend starts `route --crtc INSTANCE 250 PORT...`. One poller per
+loopback host fetches complete snapshots outside the index lock, with a
+750 ms network budget and a 33 KiB frame bound. Up to 32 static slots are
+allowed.
 A malformed reply, older version or failed poll excludes a slot without
 forgetting the watermark. Duplicates cannot renew eligibility. A slot
 also expires after three seconds. Any later valid newer snapshot repairs
@@ -61,6 +62,34 @@ on this path. With a stable reachable host, eventual successful sampling
 and fair scheduling, frontends converge on the same advertised pressure
 and membership after changes stop. Sample sequence numbers can differ.
 Generation requires an eligible slot, including on startup.
+
+## Peer routing
+
+With [peer hosts](hicache.md#peer-kv-pulls), the frontend flag `--peer`
+starts `route --peer INSTANCE 250 PORT...`. The same CRTC polls
+`GET /routing/v3`. Its array is
+`[3,16,epoch,sequence,pressure,gpu_count,cpu_count,domain,...pairs]`.
+The CPU group lists exportable host images. The GPU and CPU groups can
+contain the same edge. That edge counts once as GPU for local routing
+and remains eligible as a CPU export.
+
+The [checked quote](../protocols/route/src/peer.rt) requires a fresh
+donor in the same nonzero domain with sampled pressure at least two
+above the destination's. An offer covers contiguous exportable pages
+immediately after the destination's locally credited prefix. The heuristic
+charges one unit for each restore and another half unit per network page.
+Local service wins ties against a fetch. Sticky order breaks other ties.
+The Rust frontend validates the selected slot, epochs and page bounds,
+resolves the donor slot to a configured port and sends the full prompt
+with the optional hint. The private generation body begins
+`peer TARGET_EPOCH DONOR_PORT DONOR_EPOCH FROM_PAGE TO_PAGE LIMIT`
+and then lists the prompt IDs. Page offsets are zero-based and
+`TO_PAGE` is exclusive.
+
+Rattle rechecks residency from the full prompt, with local CPU restore
+taking priority. The donor compares the exact token prefix before
+granting access. Stale or unavailable offers can fall back to local
+computation. Use the private endpoints and trusted static peers.
 
 ## Concurrent compressed radix tree
 
@@ -115,6 +144,10 @@ and recovery, and suppression of retry after a midstream device failure.
 `modesNative6` passed the native fixture and indexed tool-call test.
 `modesRoute6` used an independent incremental-event replay with 2,048
 routing choices, 534 dropped updates and 667 detected gaps. The live
-snapshot poller reconciles by replacing a whole snapshot. The current
-scope is static discovery, per-frontend request ownership and KV-only
-routing. The checks measure routing behavior under controlled CPU workloads.
+snapshot poller reconciles by replacing a whole snapshot. These records
+cover controlled routing workloads from before peer pulls. The
+[peer fixture](../tests/peer_cache.py) checks routing hints with static
+workers, bounded imports, and local fallback. A three-worker case
+checks that a cold replica fetching 63 remote pages cannot outrank an
+equally idle replica with the same pages already in CPU memory.
+Another case checks the local tie break.

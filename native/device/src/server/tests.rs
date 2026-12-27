@@ -82,14 +82,22 @@ impl Server {
         mode: Mode,
         factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String> + Send + 'static,
     ) -> Self {
-        let listeners = bind(mode, 0).unwrap();
+        Self::with_peer(mode, None, factory)
+    }
+
+    fn with_peer(
+        mode: Mode,
+        peer: Option<PeerConfig>,
+        factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String> + Send + 'static,
+    ) -> Self {
+        let listeners = bind(mode, 0, peer.is_some()).unwrap();
         let ports = listeners
             .iter()
             .map(|l| l.local_addr().unwrap().port())
             .collect();
         let (tx, done) = mpsc::channel();
         thread::spawn(move || {
-            let result = guarded(|| start(mode, listeners, factory));
+            let result = guarded(|| start(mode, listeners, peer, factory));
             tx.send(result).unwrap();
         });
         Self { ports, done }
@@ -107,14 +115,18 @@ impl Server {
     }
 
     fn multi(&self, mode: Mode) -> (Vec<TcpStream>, Vec<u8>) {
-        let (count, magic, layout) = match mode {
-            Mode::Pd => (4, 0x50443101, SMALL),
-            Mode::Tier => (3, 0x48433101, STANDARD),
+        self.multi_layout(mode, if mode == Mode::Pd { SMALL } else { STANDARD })
+    }
+
+    fn multi_layout(&self, mode: Mode, layout: Layout) -> (Vec<TcpStream>, Vec<u8>) {
+        let magic = match mode {
+            Mode::Pd => 0x50443101,
+            Mode::Tier => 0x48433101,
             _ => panic!("not a multi-lane mode"),
         };
         let mut incarnation = Vec::new();
         let mut links = Vec::new();
-        for i in 0..count {
+        for i in 0..self.ports.len() {
             let mut link = self.connect(i);
             let mut frame = config(magic + i as u32, layout);
             if mode == Mode::Tier {
@@ -233,6 +245,30 @@ fn split_round_trip_mirrors_decode_page_for_next_prefill() {
 }
 
 #[test]
+fn decode_side_prefill_then_mirror_interior_page() {
+    let server = Server::mock(Mode::Pd);
+    let (mut links, _) = server.multi_layout(Mode::Pd, STANDARD);
+    let tokens: Vec<_> = (1..=33).collect();
+    let table = [43, 12, 29];
+    let mut request = |lane: usize, ticket, start: usize, end: usize| {
+        let frame = batch(&[row(8, ticket, start as u32, &table, &tokens[start..end])]);
+        let token = if lane < 2 {
+            checksum(&tokens[..end])
+        } else {
+            0
+        };
+        transact(&mut links[lane], &frame, &ack(8, ticket, token));
+    };
+    request(0, 1, 0, 16);
+    request(2, 2, 0, 16);
+    request(1, 3, 16, 32);
+    request(3, 4, 16, 32);
+    request(0, 5, 32, 33);
+    drop(links);
+    server.finish().unwrap();
+}
+
+#[test]
 fn tier_spill_restore_relocates_prefix() {
     let server = Server::mock(Mode::Tier);
     let (mut links, stamp) = server.multi(Mode::Tier);
@@ -259,6 +295,226 @@ fn tier_spill_restore_relocates_prefix() {
     assert_ne!(stamp, replacement);
     drop(links);
     next.finish().unwrap();
+}
+
+fn make_peer(
+    epoch: u64,
+    donors: BTreeMap<u16, SocketAddr>,
+) -> (Server, Vec<TcpStream>, SocketAddr) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::with_peer(
+        Mode::Tier,
+        Some(PeerConfig { listener, donors }),
+        |layout| Ok(Box::new(Mock::new(layout))),
+    );
+    assert_eq!(server.ports.len(), 5);
+    let (mut links, _) = server.multi(Mode::Tier);
+    for link in &mut links[3..] {
+        link.write_all(&ids(&[epoch, 77])).unwrap();
+    }
+    (server, links, addr)
+}
+
+fn pull_command(ticket: u64, port: u64, epoch: u64, tokens: &[u32]) -> Vec<u8> {
+    [
+        ids(&[ticket, 9, 511, port, epoch, tokens.len() as u64]),
+        words(tokens),
+    ]
+    .concat()
+}
+
+fn peer_request(epoch: u64, tokens: &[u32]) -> Vec<u8> {
+    [
+        b"HKVPULL1".to_vec(),
+        ids(&[epoch, 77, 1, 64, 16, tokens.len() as u64]),
+        words(tokens),
+    ]
+    .concat()
+}
+
+fn raw_peer(addr: SocketAddr, request: &[u8]) -> TcpStream {
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(WAIT)).unwrap();
+    c.write_all(request).unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    c
+}
+
+#[test]
+fn tier_peer_rejects_stale_routes_then_relocates_a_page() {
+    let epoch = 1 << 34;
+    let (source, mut src, addr) = make_peer(epoch, BTreeMap::new());
+    let (dest, mut dst, _) = make_peer(82, BTreeMap::from([(8080, addr)]));
+    let tokens: Vec<_> = (1..=17).collect();
+    let prefix = &tokens[..16];
+    transact(
+        &mut src[0],
+        &batch(&[row(9, 1, 0, &[44], prefix)]),
+        &ack(9, 1, checksum(prefix)),
+    );
+    transact(
+        &mut src[1],
+        &batch(&[[ids(&[9, 2]), words(&[44, 3])].concat()]),
+        &ack(9, 2, 0),
+    );
+    for (ticket, port, incarnation) in [
+        (1, 8080, epoch - 1),
+        (2, 8081, epoch),
+        (3, 65536 + 8080, epoch),
+    ] {
+        transact(
+            &mut dst[3],
+            &pull_command(ticket, port, incarnation, prefix),
+            &ids(&[ticket, 9, 0]),
+        );
+    }
+    let key = [ids(&[16]), words(prefix)].concat();
+    for ticket in [4, 5, 6] {
+        dst[3]
+            .write_all(&pull_command(ticket, 8080, epoch, prefix))
+            .unwrap();
+        assert_eq!(read(&mut src[4], key.len()), key);
+        match ticket {
+            4 => src[4].write_all(&ids(&[0, 0, 0])).unwrap(),
+            // Uninitialized host page. A local export error still releases its pin.
+            5 => transact(&mut src[4], &ids(&[55, 12, 1]), &ids(&[55, 12, 0])),
+            _ => transact(&mut src[4], &ids(&[56, 13, 3]), &ids(&[56, 13, 1])),
+        }
+        assert_eq!(
+            read(&mut dst[3], 24),
+            ids(&[ticket, 9, u64::from(ticket == 6)])
+        );
+    }
+    transact(
+        &mut dst[2],
+        &batch(&[[ids(&[9, 7]), words(&[15, 511])].concat()]),
+        &ack(9, 7, 0),
+    );
+    transact(
+        &mut dst[0],
+        &batch(&[row(9, 8, 16, &[15, 7], &tokens[16..])]),
+        &ack(9, 8, checksum(&tokens)),
+    );
+    drop(src.remove(4));
+    source.finish().unwrap();
+    drop(dst);
+    dest.finish().unwrap();
+}
+
+#[test]
+fn bad_peer_requests_cannot_take_pins_and_disconnect_cannot_strand_one() {
+    let (server, mut links, addr) = make_peer(7, BTreeMap::new());
+    let tokens = [42; 16];
+    let request = peer_request(7, &tokens);
+    let mut silent = TcpStream::connect(addr).unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
+    closed(&mut silent);
+    for word in 0..7 {
+        let mut bad = request.clone();
+        bad[word * 8..][..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        closed(&mut raw_peer(addr, &bad));
+    }
+    for bad in [
+        peer_request(7, &[VOCAB; 16]),
+        peer_request(7, &[42; 17]),
+        request[..request.len() - 1].to_vec(),
+        [request.clone(), vec![0]].concat(),
+    ] {
+        closed(&mut raw_peer(addr, &bad));
+    }
+    transact(
+        &mut links[0],
+        &batch(&[row(8, 1, 0, &[4], &tokens)]),
+        &ack(8, 1, checksum(&tokens)),
+    );
+    transact(
+        &mut links[1],
+        &batch(&[[ids(&[8, 2]), words(&[4, 1])].concat()]),
+        &ack(8, 2, 0),
+    );
+    let remote = raw_peer(addr, &request);
+    assert_eq!(
+        read(&mut links[4], 72),
+        [ids(&[16]), words(&tokens)].concat()
+    );
+    drop(remote);
+    transact(&mut links[4], &ids(&[17, 2, 1]), &ids(&[17, 2, 1]));
+    drop(links);
+    server.finish().unwrap();
+}
+
+#[test]
+fn partial_wrong_and_silent_donors_miss_without_stopping_the_other_lanes() {
+    let donor = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    donor.set_nonblocking(true).unwrap();
+    let (server, mut links, addr) =
+        make_peer(7, BTreeMap::from([(8001, donor.local_addr().unwrap())]));
+    let tokens = [123; 16];
+    let request = peer_request(9, &tokens);
+    for ticket in 1..=6 {
+        links[3]
+            .write_all(&pull_command(ticket, 8001, 9, &tokens))
+            .unwrap();
+        let start = Instant::now();
+        let mut remote = loop {
+            match donor.accept() {
+                Ok((remote, _)) => break remote,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < WAIT => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("pull did not reach donor: {e}"),
+            }
+        };
+        remote.set_nonblocking(false).unwrap();
+        remote.set_read_timeout(Some(WAIT)).unwrap();
+        let mut received = Vec::new();
+        remote.read_to_end(&mut received).unwrap();
+        assert_eq!(received, request);
+        if ticket == 1 {
+            // Answer an independent export while the inbound payload stalls.
+            let mut pull = raw_peer(addr, &peer_request(7, &tokens));
+            assert_eq!(
+                read(&mut links[4], 72),
+                [ids(&[16]), words(&tokens)].concat()
+            );
+            links[4].write_all(&ids(&[0; 3])).unwrap();
+            closed(&mut pull);
+        } else {
+            let mut reply = [request.clone(), vec![0; 64]].concat();
+            match ticket {
+                2 => reply.truncate(reply.len() - 1),
+                3 => reply[request.len() - 1] ^= 1,
+                4 => reply.push(0),
+                5 => reply[request.len()..].fill(0xff),
+                _ => {}
+            }
+            remote.write_all(&reply).unwrap();
+            remote.shutdown(Shutdown::Write).unwrap();
+        }
+        assert_eq!(
+            read(&mut links[3], 24),
+            ids(&[ticket, 9, u64::from(ticket == 6)])
+        );
+    }
+    drop(links);
+    server.finish().unwrap();
+}
+
+#[test]
+fn peer_boot_rejects_split_scheduler_identity() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = PeerConfig {
+        listener,
+        donors: BTreeMap::new(),
+    };
+    let server = Server::with_peer(Mode::Tier, Some(peer), |layout| {
+        Ok(Box::new(Mock::new(layout)))
+    });
+    let (mut links, _) = server.multi(Mode::Tier);
+    links[3].write_all(&ids(&[3, 99])).unwrap();
+    links[4].write_all(&ids(&[4, 99])).unwrap();
+    assert!(matches!(server.finish(), Err(Error::Protocol(_))));
 }
 
 #[test]

@@ -92,8 +92,10 @@ mod tests {
         assert_eq!(batch.sizes, [12, 3, 3, 5, 2, 3]);
         let words: Vec<_> = batch
             .bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_ne_bytes(b))
             .collect();
         assert_eq!(
             words,

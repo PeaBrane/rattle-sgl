@@ -13,12 +13,16 @@ preserves the earlier interface and commands.
 | OpenAI completions and chat | [Rust frontend](native.md) with a tokenizer directory |
 | Token streaming | [`POST /generate/{id}`](reactor.md#run-on-linux) with an output limit followed by input IDs |
 | Stop a token stream | Close its socket or send `DELETE /generate/{id}` to the same host |
-| Split prefill and decode | [`--serve-pd`](disagg.md) with `sgl-executor --mode pd` |
+| Split prefill and decode | [`--serve-pd`](disagg.md) with `sgl-executor --mode pd`. Use `--serve-pd-eager` to opt into eager reverse copies. |
 | GPU and CPU KV | [`--serve-hicache`](hicache.md) with `sgl-executor --mode tier` |
+| Peer KV pulls | [`--serve-peer`](hicache.md#peer-kv-pulls) with `sgl-executor --mode peer` on a trusted private network |
 | Greedy speculative batches | [`--serve-spec`](spec-native.md) with `sgl-executor --mode spec` |
-| Route by prefix | [One local index per frontend](local-index.md) |
+| Route by prefix | [One CRTC index per indexed frontend](local-index.md) |
 
 Clients must adopt the [token wire format and lifetime IDs](reactor.md#run-on-linux).
+For peer routing, the Rust frontend forwards a bounded advisory range and
+the full prompt over the private token wire. The Rattle hosts retain the
+cache grants and request lifecycle. See [peer routing](local-index.md#peer-routing).
 The legacy cache-flush endpoint and cancellation fence header are retired.
 See the [host's Stop and retirement contract](reactor.md#decisions-and-assumptions)
 and the [Agents SDK example](agents.md) for private tool use.
