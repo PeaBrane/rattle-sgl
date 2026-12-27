@@ -30,19 +30,14 @@ decisions on one real request preserve the same checked invariant.
 
 ## Migration priorities
 
-1. Integrate optional modes in the [Rattle host](../docs/reactor.md).
-   Start with concurrent prefill, transfer and decode. Keep the old
-   single-slot workers as references while testing the same native loop
-   with controlled checksum devices and CUDA. Admit unrelated work
-   during HiCache copies, with separate residency, eviction and pins for
-   the host and device pools. Have Rattle retire each transfer ticket.
-   For speculation, commit a verified batch once and promote only its
-   accepted KV span. Discard the suffix before exposing tokens or tools.
-2. Move event reconciliation, replica state, request ownership and
-   cancellation forwarding into each Rattle frontend. Keep the worker
-   authoritative. Connect the checked rank protocol to batch dispatch and
-   retirement. Let Rattle decide which text and tool deltas can be published
-   while Rust libraries handle parsing and incremental detokenization.
+1. Prove that the [host](../docs/reactor.md) passes a consistent row,
+   generation, page table and quiescence certificate between checked
+   transitions. Extend the integrated modes to work together, starting
+   with cross-device and tiered page ownership.
+2. Connect the per-frontend index to checked forwarding and cancellation
+   lifetimes. Keep the worker authoritative. Let Rattle decide which text
+   and tool deltas can be published while Rust libraries handle parsing
+   and incremental detokenization.
 
 The order of preference for orchestration is checked Rattle, then native
 Rust. Keep Python for model plugins and test orchestration.
@@ -54,11 +49,13 @@ prefill, decode and copy batches. The original single-request Qwen
 configurations remain available as references for prefill/decode,
 asynchronous host copies and greedy n-gram speculation.
 The [native Dynamo worker](../docs/dynamo.md) currently supports the
-integrated, aggregated token host. Connecting the other modes to this
-same host and proving their shared retirement conditions remains open. A separate
-mini-router uses a local index at each frontend. An unmodified Agents SDK
-executes fixture tools against the private chat endpoint. The two-rank
-controller has run with synthetic Mamba, attention and expert layers.
+aggregated token host. That same host executable has separate native
+modes for [HiCache](../docs/hicache.md), [speculation](../docs/spec-native.md)
+and [two-rank dispatch](../docs/tp_native.md). Each Rust frontend can own
+a [local Rattle index](../docs/local-index.md). The [Agents SDK](../docs/agents.md)
+ran fixture tools against both ordinary and speculative private chat
+endpoints. The two-rank controller ran synthetic Mamba, attention and
+expert layers on two GPUs.
 These configurations have separate evidence. Combining them safely and
 moving more of the service into checked Rattle remain open.
 

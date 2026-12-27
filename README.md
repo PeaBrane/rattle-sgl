@@ -18,8 +18,11 @@ should establish the next step's preconditions while preserving the same
 ownership invariant. A stale completion must leave a successor untouched.
 Once all users of the allocation finish, the matching completion should
 retire the request exactly once, assuming fair service and eventual delivery.
-Today the caller still connects the registry, ticket and physical page
-table. The integrated proof of that sequence is open.
+Today the [checked reservation logic](src/ledger.rt) counts overlap
+directly on the live page table, grows it as pages are assigned, and
+retires it against a matching ticket. The caller still has to supply
+the right request, original demand and evidence that every user has
+finished. The integrated proof of that sequence is open.
 
 That distinction shapes our work on admission and scheduling, asynchronous
 request lifetimes, KV ownership, distributed handoffs, speculative commit
@@ -28,7 +31,7 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 
 | Evidence | Scope today |
 | --- | --- |
-| [Proved transitions](notes/scheduler.md) | Reservation arithmetic, pin updates, ticket resolution, chunk progress and selected [protocol decisions](notes/protocols.md). |
+| [Proved transitions](notes/scheduler.md) | Admission and pin accounting on real page tables, ticket resolution, chunk progress and selected [protocol decisions](notes/protocols.md). |
 | [Tested integration](docs/reactor.md) | HTTP/SSE scheduling, cancellation, stale replies and drain. Other serving modes have separate tests. |
 | Assumptions | The caller supplies coherent state and truthful completion fences. Progress needs fair service and terminating device work. |
 | Open goals | Composition over the whole control plane and competitive [end-to-end performance](notes/measurements.md). Model quality, foreign code, transports and GPU kernels are outside the proof. |
@@ -40,7 +43,7 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 [Deployment and validation](demo/README.md) ·
 [Synthetic TP2 hybrid test](docs/hybrid-lab.md) ·
 [DeepSeek-V3 attention test](docs/mla.md) ·
-[Attention, FP8 and distributed expert tests](docs/blocks.md)
+[Attention, hybrid, sparse, FP8 and distributed expert tests](docs/blocks.md)
 
 The public demo runs a checked Rattle scheduler with native Transformers
 on free ZeroGPU. The default Nemotron replays full history each turn.
@@ -63,10 +66,12 @@ single-slot workers remain separate reference configurations.
 | --- | --- |
 | [Rust frontend](docs/native.md) | Real Qwen3-0.6B JSON, SSE and chat on one L4. OpenEngine gRPC and cancellation with a controlled CPU worker. |
 | [Dynamo](docs/dynamo.md) | Rust registration and [KV publication](docs/kv-events.md). Stock Dynamo 1.8 served Qwen3-0.6B chat, JSON and SSE on one L4. A controlled worker exercises cancellation and eviction. |
-| [Mini-Dynamo](docs/routing.md) | An independent Rattle index at each frontend, queue pressure and tier-aware routing |
+| [Mini-Dynamo](docs/local-index.md) | One local Rattle index per native frontend, queue pressure, GPU and CPU hints, full worker revalidation |
 | [Chat Completions](docs/chat.md) | Greedy Qwen tool calls with an [OpenAI Agents SDK client](docs/agents.md) |
 | [Concurrent prefill and decode](docs/disagg.md) | Rattle dispatches four independent lanes, orders copies, fences cancellation and gates shared page publication. |
 | [Asynchronous HiCache](docs/hicache.md) | The token host schedules compute, spill and restore separately. Cancelled copies retain both endpoints until completion. |
+| [Speculative batches](docs/spec-native.md) | The host verifies n-gram proposals and waits for rejected slots to be cleared before exposing the accepted prefix. |
+| [Two-rank host](docs/tp_native.md) | The host orders collectives and waits for both ranks to release their work before retiring a row. |
 | [Single-request workers](docs/http.md#optional-workers) | [Two-GPU prefill and decode](docs/disagg.md), [host offload](docs/hicache.md) or [greedy speculation](docs/speculative.md) |
 | [Rank coordination](docs/ranks.md) | Two GPU ranks with synthetic hybrid weights, plus [expert dispatch and combine](docs/blocks.md#expert-parallel-dispatch-and-combine) with cancellation |
 

@@ -26,6 +26,11 @@ SPEC_FILES = (
     "serving/serialized.py", "serving/spec_backend.py", "serving/speculative.py",
     "protocols/spec/adapter.py",
 )
+NATIVE_FILES = (
+    "serving/__init__.py", "serving/driver.py", "serving/qwen.py", "serving/compute_worker.py",
+    "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py", "tests/native_frontend.py",
+    "tests/native_qwen.py",
+)
 PORT = 8000
 app = modal.App("rattle-sgl-agent-test", include_source=False)
 image = (
@@ -96,9 +101,26 @@ def run_chat(root, results, model, spec):
     return 0
 
 
+def run_native(root, results, model, mode):
+    with (results / "client.jsonl").open("wb") as output, (results / "server.log").open("wb") as log:
+        proc = subprocess.run(
+            [sys.executable, "-Bu", "-m", "tests.native_agents", "--binary", "./sgl",
+             "--frontend", "./front", "--native", mode, "--model", model, "--sdk", "/opt/sdk"],
+            cwd=root, stdout=output, stderr=log, timeout=620,
+        )
+    if proc.returncode:
+        return proc.returncode
+    evidence = [json.loads(line) for line in (results / "client.jsonl").read_text().splitlines()]
+    hosts = {"base": ["--serve"], "spec": ["--serve-spec"], "both": ["--serve", "--serve-spec"]}
+    expected = [(host, SERVED_MODEL, transport) for host in hosts[mode] for transport in ("json", "stream")]
+    if [(item["host"], item["model"], item["mode"]) for item in evidence] != expected:
+        raise RuntimeError("incomplete native SDK evidence")
+    return 0
+
+
 @app.function(image=image.add_local_file(__file__, "/root/agent_test.py"), gpu="L4", cpu=(2, 8),
               memory=(8192, 32768), timeout=720, retries=0, max_containers=1)
-def gpu(files):
+def gpu(files, native=""):
     from huggingface_hub import snapshot_download
 
     with tempfile.TemporaryDirectory() as directory:
@@ -109,7 +131,7 @@ def gpu(files):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
-        for name in ("sgl", "spec"):
+        for name in ("sgl", "spec", "front"):
             if name in files:
                 (root / name).chmod(0o700)
         try:
@@ -121,7 +143,10 @@ def gpu(files):
                 MODEL, revision=REVISION, allow_patterns=["*.json", "model.safetensors", "merges.txt"],
                 local_dir=str(root / SERVED_MODEL),
             )
-            code = run_chat(root, results, model, "spec" in files)
+            if native:
+                code = run_native(root, results, model, native)
+            else:
+                code = run_chat(root, results, model, "spec" in files)
         except Exception:
             (results / "failure.txt").write_text(traceback.format_exc())
             code = 1
@@ -137,10 +162,25 @@ def checked(binary):
 
 
 @app.local_entrypoint()
-def main(binary: str, out: str, spec: str = ""):
+def main(binary: str, out: str, spec: str = "", native: str = "", frontend: str = "", source: str = ""):
     root = Path(__file__).resolve().parents[1]
-    names = FILES + SPEC_FILES if spec else FILES
-    files = {name: (root / name).read_bytes() for name in names}
+    if native:
+        if native not in ("base", "spec", "both") or not frontend or spec:
+            raise ValueError("native requires base/spec/both, --frontend and no Python --spec controller")
+        names = NATIVE_FILES + (("serving/spec_device.py",) if native != "base" else ())
+        files = {name: ((Path(source) if source else root) / name).read_bytes() for name in names}
+        for name in ("tests/native_agents.py", "tests/native_wire.py", "tests/agent_client.py"):
+            files[name] = (root / name).read_bytes()
+        front = Path(frontend)
+        receipt = json.loads(front.with_name("receipt.json").read_bytes())
+        files["front"] = front.read_bytes()
+        if not receipt["compatible"] or receipt["sha256"] != hashlib.sha256(files["front"]).hexdigest():
+            raise ValueError("incompatible or mismatched Rust frontend")
+    else:
+        if frontend or source:
+            raise ValueError("--frontend and --source require --native")
+        names = FILES + SPEC_FILES if spec else FILES
+        files = {name: (root / name).read_bytes() for name in names}
     files["sgl"] = checked(Path(binary))
     if spec:
         files["spec"] = checked(Path(spec))
@@ -157,12 +197,13 @@ def main(binary: str, out: str, spec: str = ""):
     start = time.monotonic()
     code = 1
     try:
-        code, evidence = gpu.remote(files)
+        code, evidence = gpu.remote(files, native)
         for name, data in evidence.items():
             (output / name).write_bytes(data)
     finally:
         receipt = {
-            "mode": "spec" if spec else "base", "model": MODEL, "revision": REVISION,
+            "mode": f"native-{native}" if native else ("spec" if spec else "base"),
+            "model": MODEL, "revision": REVISION,
             "sdk": SDK, "exit_code": code, "seconds": time.monotonic() - start,
         }
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
