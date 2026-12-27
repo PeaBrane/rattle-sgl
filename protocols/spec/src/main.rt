@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod transaction;
+
+use std::io::{stdin, stdout, BufRead, Write};
+
+fn main() {
+    let mut last = 0;
+    let mut live = false;
+    let mut cancelled = false;
+    let mut base = 0;
+    let mut pending = 0;
+    let mut left = 0;
+    let mut draft = Vec::new();
+    let mut writer = stdout().lock();
+    for line in stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut words = line.split_whitespace();
+        let op = words.next().unwrap();
+        let ticket = words.next().unwrap().parse().unwrap();
+        match op {
+            "B" => {
+                let start = words.next().unwrap().parse().unwrap();
+                let count = words.next().unwrap().parse().unwrap();
+                let budget = words.next().unwrap().parse().unwrap();
+                let proposal: Vec<u32> = words.map(|s| s.parse().unwrap()).collect();
+                let ok = transaction::begin(&mut last, &mut live, &mut cancelled, ticket,
+                                            start, count, budget, proposal.len());
+                if ok {
+                    base = start;
+                    pending = count;
+                    left = budget;
+                    draft = proposal;
+                }
+                writeln!(writer, "{}", ok as u8).unwrap();
+            }
+            "C" => {
+                let ok = transaction::cancel(last, live, &mut cancelled, ticket);
+                writeln!(writer, "{}", ok as u8).unwrap();
+            }
+            "D" => {
+                let target: Vec<u32> = words.map(|s| s.parse().unwrap()).collect();
+                let (code, keep, accepted, emitted) = transaction::finish(
+                    last, &mut live, cancelled, ticket, base, pending, left, &draft, &target,
+                );
+                let status = match code {
+                    0 => "stale",
+                    1 => "invalid",
+                    2 => "cancel",
+                    3 => "commit",
+                    _ => panic!("unknown decision"),
+                };
+                write!(writer, "{} {} {}", status, keep, accepted).unwrap();
+                for token in emitted {
+                    write!(writer, " {}", token).unwrap();
+                }
+                writeln!(writer).unwrap();
+            }
+            _ => panic!("unknown command"),
+        }
+        writer.flush().unwrap();
+    }
+}

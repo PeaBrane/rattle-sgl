@@ -1,0 +1,147 @@
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? };
+
+pub const MAX_EXTENT: usize = usize::MAX;
+pub const MAX_DRAFT: usize = 256;
+
+#[total]
+pub fn fits(base: usize, pending: usize, left: usize, n: usize) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < pending) × (n ≤ types.transaction-MAX_DRAFT) ×
+            (n < left) × (base + pending + n ≤ types.transaction-MAX_EXTENT))
+    }
+{
+    pending > 0 && n <= MAX_DRAFT && n < left &&
+        pending <= MAX_EXTENT - base && n <= MAX_EXTENT - base - pending
+}
+
+// The high water mark survives retirement, including after cancellation.
+#[total]
+pub fn begin(
+    last: &mut u64, live: &mut bool, cancelled: &mut bool, ticket: u64,
+    base: usize, pending: usize, left: usize, n: usize,
+) -> bool
+    ensures fresh {
+        (result ≡ true) ↔ ((live.old ≡ false) × (last.old < ticket) ×
+            (0 < pending) × (n ≤ types.transaction-MAX_DRAFT) ×
+            (n < left) × (base + pending + n ≤ types.transaction-MAX_EXTENT))
+    }
+    ensures issued {
+        result ≡ true → (last.new ≡ ticket) × (live.new ≡ true) × (cancelled.new ≡ false)
+    }
+    ensures refused {
+        result ≡ false → (last.new ≡ last.old) × (live.new ≡ live.old) ×
+            (cancelled.new ≡ cancelled.old)
+    }
+    ensures monotone { last.old ≤ last.new }
+{
+    if *live || ticket <= *last || !fits(base, pending, left, n) {
+        return false;
+    }
+    *last = ticket;
+    *live = true;
+    *cancelled = false;
+    true
+}
+
+#[total]
+pub fn cancel(last: u64, live: bool, cancelled: &mut bool, ticket: u64) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((live ≡ true) × (ticket ≡ last) × (cancelled.old ≡ false))
+    }
+    ensures marked { result ≡ true → cancelled.new ≡ true }
+    ensures unchanged { result ≡ false → cancelled.new ≡ cancelled.old }
+{
+    if !live || ticket != last || *cancelled {
+        return false;
+    }
+    *cancelled = true;
+    true
+}
+
+// The target gives one extra prediction, even for an empty draft.
+#[total]
+pub fn verify(draft: &[u32], target: &[u32]) -> (usize, Vec<u32>)
+    requires shape { length target.now ≡ length draft.now + 1 }
+    ensures bound { result.0 ≤ length draft.now }
+    ensures matched { take result.0 draft.now ≡ take result.0 target.now }
+    ensures maximal {
+        result.0 < length draft.now →
+            get_elem? draft.now result.0 ≢ get_elem? target.now result.0
+    }
+    ensures output { result.1 ≡ take (result.0 + 1) target.now }
+    ensures size { length result.1 ≡ result.0 + 1 }
+{
+    let mut i = 0;
+    let mut output = Vec::new();
+    while i < draft.len() {
+        let prediction = target[i];
+        if draft[i] != prediction {
+            output.push(prediction);
+            return (i, output);
+        }
+        output.push(prediction);
+        i += 1;
+    }
+    output.push(target[i]);
+    (i, output)
+}
+
+// Result = (status, committed KV extent, accepted count, public tokens).
+// 0 stale, 1 invalid, 2 cancelled, 3 committed. A valid completion consumes live.
+#[total]
+pub fn finish(
+    last: u64, live: &mut bool, cancelled: bool, ticket: u64,
+    base: usize, pending: usize, left: usize, draft: &[u32], target: &[u32],
+) -> (u8, usize, usize, Vec<u32>)
+    ensures stale {
+        (live.old ≡ false) ⊎ (ticket ≢ last) →
+            (result ≡ (0, 0, 0, [])) × (live.new ≡ live.old)
+    }
+    ensures invalid {
+        result.0 ≡ 1 → (live.new ≡ live.old) × (result ≡ (1, 0, 0, []))
+    }
+    ensures cancelled {
+        live.old ≡ true → last ≡ ticket → cancelled ≡ true →
+            (result ≡ (2, base, 0, [])) × (live.new ≡ false)
+    }
+    ensures complete {
+        live.old ≡ true → last ≡ ticket → cancelled ≡ false →
+        0 < pending → length draft.now ≤ types.transaction-MAX_DRAFT →
+        length draft.now < left → base + pending + length draft.now ≤ types.transaction-MAX_EXTENT →
+        length target.now ≡ length draft.now + 1 → result.0 ≡ 3
+    }
+    ensures consumed {
+        result.0 ≡ 3 → (live.old ≡ true) × (ticket ≡ last) ×
+            (cancelled ≡ false) × (live.new ≡ false)
+    }
+    ensures rollback {
+        result.0 ≡ 3 → (result.2 ≤ length draft.now) ×
+            (result.1 ≡ base + pending + result.2) ×
+            (base + pending + length draft.now - result.1 ≡ length draft.now - result.2)
+    }
+    ensures longest {
+        result.0 ≡ 3 → (take result.2 draft.now ≡ take result.2 target.now) ×
+            (result.2 < length draft.now →
+               get_elem? draft.now result.2 ≢ get_elem? target.now result.2)
+    }
+    ensures publication {
+        result.0 ≡ 3 → (result.3 ≡ take (result.2 + 1) target.now) ×
+            (length result.3 ≡ result.2 + 1) × (length result.3 ≤ left)
+    }
+{
+    if !*live || ticket != last {
+        return (0, 0, 0, Vec::new());
+    }
+    if cancelled {
+        *live = false;
+        return (2, base, 0, Vec::new());
+    }
+    if !fits(base, pending, left, draft.len()) || target.len() != draft.len() + 1 {
+        return (1, 0, 0, Vec::new());
+    }
+    let (accepted, output) = verify(draft, target);
+    *live = false;
+    (3, base + pending + accepted, accepted, output)
+}

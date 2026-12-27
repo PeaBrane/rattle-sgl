@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod protocol;
+
+use std::io::{stdin, stdout, BufRead, Write};
+
+// Private pipe. The first line binds the worker group incarnation for its lifetime.
+fn main() {
+    let mut lines = stdin().lock().lines();
+    let Some(first) = lines.next() else { return; };
+    let epoch = first.unwrap().parse::<u64>().unwrap();
+    assert_ne!(epoch, 0);
+    let mut plan: protocol::Plan = (epoch, 0, 0, 0);
+    let mut cursor: protocol::Cursor = (0, 4, 4, false, 2);
+    let mut out = stdout().lock();
+    for line in lines {
+        let words: Vec<u64> = line.unwrap().split_whitespace()
+            .map(|s| s.parse::<u64>().unwrap()).collect();
+        assert_eq!(words.len(), 7);
+        let p = (words[2], words[3], words[4], words[5]);
+        let next = protocol::step(plan, cursor, p, words[0], words[1], words[6]);
+        let changed = next != (plan, cursor);
+        (plan, cursor) = next;
+        writeln!(out, "{} {} {} {} {} {} {} {} {} {}", changed as u64,
+                 plan.0, plan.1, plan.2, plan.3, cursor.0, cursor.1, cursor.2,
+                 cursor.3 as u64, cursor.4).unwrap();
+        out.flush().unwrap();
+    }
+}

@@ -66,6 +66,8 @@ REPLIES
 
 run_bazel() {
     local label=$1
+    shift
+    if (( $# == 0 )); then set -- //pilot/serving:sgl; fi
     local -a caches=()
     if [[ -n ${RATTLE_CACHE_DIR:-} ]]; then
         [[ $RATTLE_CACHE_DIR == /* ]] || die "RATTLE_CACHE_DIR must be absolute"
@@ -77,7 +79,7 @@ run_bazel() {
         "$scratch/bazel" --batch --nosystem_rc --nohome_rc --bazelrc=/dev/null \
             --output_user_root="$scratch/outputs" build --jobs=1 --spawn_strategy=local "${caches[@]}" \
             '--remote_download_regex=.*\.verdict$' --color=no --noshow_progress \
-            --nokeep_going //pilot/serving:sgl
+            --nokeep_going "$@"
     ) > "$out/$label.log" 2>&1 || bazel_exit=$?
     printf '%s\n' "$bazel_exit" > "$out/$label.exit"
 }

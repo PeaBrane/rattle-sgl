@@ -1,0 +1,29 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod handoff;
+
+use std::io::{stdin, stdout, BufRead, Write};
+
+fn main() {
+    let mut reader = stdin().lock();
+    let mut line = String::new();
+    let mut state = (0, 0, 0, 0);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 { break; }
+        let mut fields = line.split_whitespace();
+        let op = fields.next().unwrap().parse().unwrap();
+        let generation = fields.next().unwrap().parse().unwrap();
+        let request = fields.next().unwrap().parse().unwrap();
+        let attempt = fields.next().unwrap().parse().unwrap();
+        assert!(fields.next().is_none());
+        let (phase, g, r, a, changed, src, dst, grant) = handoff::step(
+            state.0, state.1, state.2, state.3, op, generation, request, attempt,
+        );
+        state = (phase, g, r, a);
+        writeln!(stdout(), "{} {} {} {} {} {} {} {}", phase, g, r, a,
+                 changed as u8, src as u8, dst as u8, grant as u8).unwrap();
+        stdout().flush().unwrap();
+    }
+}

@@ -1,0 +1,185 @@
+#![dialect(Rattle)]
+
+// With a fixed key phase numbers can only increase. Both buffers are held
+// through READY. The destination stays held through DRAIN_DECODE.
+const IDLE: u8 = 0;
+const COPYING: u8 = 1;
+const DRAIN_COPY: u8 = 2;
+const READY: u8 = 3;
+const DECODING: u8 = 4;
+const DRAIN_DECODE: u8 = 5;
+const RETRYABLE: u8 = 6;
+const RETIRED: u8 = 7;
+
+const BEGIN: u8 = 1;
+const COPIED: u8 = 2;
+const INSTALL: u8 = 3;
+const DONE: u8 = 4;
+const CANCEL: u8 = 5;
+const FAIL: u8 = 6;
+
+#[total]
+fn can_start(p: u8, g: u64, r: u64, a: u64, ng: u64, nr: u64, na: u64) -> bool
+    ensures eligible {
+        result ≡ true →
+        ((p ≡ 0) ⊎ (p ≡ 6) ⊎ (p ≡ 7)) × (0 < nr) ×
+        (((g < ng) × (na ≡ 1)) ⊎
+         ((p ≡ 6) × (0 < g) × (ng ≡ g) × (nr ≡ r) × (na ≡ a + 1)))
+    }
+    ensures fresh {
+        (p ≡ 0) ⊎ (p ≡ 6) ⊎ (p ≡ 7) →
+        0 < nr → g < ng → na ≡ 1 → result ≡ true
+    }
+    ensures retry {
+        p ≡ 6 → 0 < g → 0 < r → ng ≡ g → nr ≡ r → na ≡ a + 1 → result ≡ true
+    }
+{
+    if p != IDLE && p != RETRYABLE && p != RETIRED { return false; }
+    if nr == 0 { return false; }
+    if ng > g { return na == 1; }
+    p == RETRYABLE && g > 0 && ng == g && nr == r && na > 0 && na - 1 == a
+}
+
+#[total]
+fn advance(p: u8, op: u8) -> u8
+    ensures copy {
+        p ≡ 1 → result ≡ cond (eqb op 2) 3 (cond (eqb op 5) 2 (cond (eqb op 6) 6 1))
+    }
+    ensures drain_copy { p ≡ 2 → result ≡ cond (eqb op 2 || eqb op 6) 7 2 }
+    ensures install {
+        p ≡ 3 → result ≡ cond (eqb op 3) 4 (cond (eqb op 5) 7 (cond (eqb op 6) 6 3))
+    }
+    ensures decode { p ≡ 4 → result ≡ cond (eqb op 4) 7 (cond (eqb op 5) 5 4) }
+    ensures drain_decode { p ≡ 5 → result ≡ cond (eqb op 4) 7 5 }
+    ensures retryable { p ≡ 6 → result ≡ cond (eqb op 5) 7 6 }
+    ensures inactive { (p ≡ 0) ⊎ (7 ≤ p) → result ≡ p }
+    ensures monotone { (p ≤ result) × (result ≤ max p 7) }
+    ensures authority { result ≡ 4 → p ≢ 4 → (p ≡ 3) × (op ≡ 3) }
+    ensures quiescent { 0 < p → p ≤ 2 → 3 < result → (op ≡ 2) ⊎ (op ≡ 6) }
+    ensures decoded { 4 ≤ p → p ≤ 5 → 5 < result → op ≡ 4 }
+{
+    if op == COPIED {
+        if p == COPYING { return READY; }
+        if p == DRAIN_COPY { return RETIRED; }
+    }
+    if op == INSTALL && p == READY { return DECODING; }
+    if op == DONE && (p == DECODING || p == DRAIN_DECODE) { return RETIRED; }
+    if op == CANCEL {
+        if p == COPYING { return DRAIN_COPY; }
+        if p == READY || p == RETRYABLE { return RETIRED; }
+        if p == DECODING { return DRAIN_DECODE; }
+    }
+    if op == FAIL {
+        if p == COPYING || p == READY { return RETRYABLE; }
+        if p == DRAIN_COPY { return RETIRED; }
+    }
+    p
+}
+
+/// Returns (phase, generation, request, attempt, changed, release_src, release_dst, grant).
+#[total]
+pub fn step(
+    p: u8, g: u64, r: u64, a: u64, op: u8, ng: u64, nr: u64, na: u64,
+) -> (u8, u64, u64, u64, bool, bool, bool, bool)
+    ensures stale {
+        op ≢ 1 → (ng ≢ g) ⊎ (nr ≢ r) ⊎ (na ≢ a) →
+        result ≡ (p, g, r, a, false, false, false, false)
+    }
+    ensures ignored {
+        result.4 ≡ false → result ≡ (p, g, r, a, false, false, false, false)
+    }
+    ensures local {
+        op ≢ 1 → (result.1 ≡ g) × (result.2 ≡ r) × (result.3 ≡ a) ×
+        (p ≤ result.0) × (result.0 ≤ max p 7)
+    }
+    ensures start_only {
+        result.0 ≡ 1 → result.4 ≡ true → op ≡ 1
+    }
+    ensures fenced {
+        result.4 ≡ true →
+        (result.1 ≡ ng) × (result.2 ≡ nr) × (result.3 ≡ na) ×
+        ((g < ng) ⊎ ((ng ≡ g) × (nr ≡ r) × (a < na)) ⊎
+         ((ng ≡ g) × (nr ≡ r) × (na ≡ a) × (p < result.0)))
+    }
+    ensures begin {
+        op ≡ 1 → result.4 ≡ true →
+        (result.0 ≡ 1) × ((p ≡ 0) ⊎ (p ≡ 6) ⊎ (p ≡ 7)) × (0 < ng) × (0 < nr) ×
+        (((g < ng) × (na ≡ 1)) ⊎ ((p ≡ 6) × (ng ≡ g) × (nr ≡ r) × (na ≡ a + 1)))
+    }
+    ensures fresh {
+        op ≡ 1 → (p ≡ 0) ⊎ (p ≡ 6) ⊎ (p ≡ 7) → g < ng → 0 < nr → na ≡ 1 →
+        result ≡ (1, ng, nr, na, true, false, false, false)
+    }
+    ensures retry {
+        op ≡ 1 → p ≡ 6 → 0 < g → 0 < r → ng ≡ g → nr ≡ r → na ≡ a + 1 →
+        result ≡ (1, ng, nr, na, true, false, false, false)
+    }
+    ensures source {
+        result.5 ≡ (ltb 0 p && leb p 3 && ltb 3 result.0)
+    }
+    ensures destination {
+        result.6 ≡ (ltb 0 p && leb p 5 && ltb 5 result.0)
+    }
+    ensures no_early_copy {
+        p ≤ 2 → result.5 ≡ true → (op ≡ 2) ⊎ (op ≡ 6)
+    }
+    ensures no_early_decode {
+        4 ≤ p → result.6 ≡ true → op ≡ 4
+    }
+    ensures only_install {
+        result.7 ≡ true → (p ≡ 3) × (op ≡ 3) × (result.0 ≡ 4) ×
+        (result.4 ≡ true) × (result.5 ≡ true) × (result.6 ≡ false)
+    }
+    ensures install {
+        p ≡ 3 → op ≡ 3 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (4, g, r, a, true, true, false, true)
+    }
+    ensures copied {
+        p ≡ 1 → op ≡ 2 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (3, g, r, a, true, false, false, false)
+    }
+    ensures abort {
+        p ≡ 1 → op ≡ 5 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (2, g, r, a, true, false, false, false)
+    }
+    ensures drained {
+        p ≡ 2 → (op ≡ 2) ⊎ (op ≡ 6) → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (7, g, r, a, true, true, true, false)
+    }
+    ensures failed {
+        (p ≡ 1) ⊎ (p ≡ 3) → op ≡ 6 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (6, g, r, a, true, true, true, false)
+    }
+    ensures cancel_ready {
+        p ≡ 3 → op ≡ 5 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (7, g, r, a, true, true, true, false)
+    }
+    ensures cancel_decode {
+        p ≡ 4 → op ≡ 5 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (5, g, r, a, true, false, false, false)
+    }
+    ensures cancel_retry {
+        p ≡ 6 → op ≡ 5 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (7, g, r, a, true, false, false, false)
+    }
+    ensures terminal {
+        p ≡ 7 → op ≢ 1 → result ≡ (7, g, r, a, false, false, false, false)
+    }
+    ensures finish {
+        4 ≤ p → p ≤ 5 → op ≡ 4 → ng ≡ g → nr ≡ r → na ≡ a →
+        result ≡ (7, g, r, a, true, false, true, false)
+    }
+{
+    if op == BEGIN {
+        if can_start(p, g, r, a, ng, nr, na) {
+            return (COPYING, ng, nr, na, true, false, false, false);
+        }
+        return (p, g, r, a, false, false, false, false);
+    }
+    if ng != g || nr != r || na != a {
+        return (p, g, r, a, false, false, false, false);
+    }
+    let next = advance(p, op);
+    (next, g, r, a, next != p, p > 0 && p <= READY && next > READY,
+     p > 0 && p <= DRAIN_DECODE && next > DRAIN_DECODE, next == DECODING && next != p)
+}

@@ -1,0 +1,196 @@
+#![dialect(Rattle)]
+
+//! A nonzero key grants read access. A nonzero ticket pins a DMA endpoint.
+//! An incoming page has a ticket but no key until successful completion.
+
+#[derive(Copy, Clone)]
+pub struct Page {
+    pub key: u64,
+    pub generation: u64,
+    pub readers: u64,
+    pub ticket: u64,
+}
+
+pub const MAX: u64 = u64::MAX;
+
+#[total]
+pub fn vacant() -> Page
+    ensures empty {
+        (result.key ≡ 0) × (result.generation ≡ 0) ×
+        (result.readers ≡ 0) × (result.ticket ≡ 0)
+    }
+{
+    Page { key: 0, generation: 0, readers: 0, ticket: 0 }
+}
+
+#[total]
+pub fn seed(p: &mut Page, key: u64) -> bool
+    ensures eligible {
+        result ≡ true → (0 < key) × (p.old.key ≡ 0) × (p.old.ticket ≡ 0) ×
+        (p.old.readers ≡ 0) × (p.old.generation < types.page-MAX)
+    }
+    ensures complete {
+        0 < key → p.old.key ≡ 0 → p.old.ticket ≡ 0 → p.old.readers ≡ 0 →
+        p.old.generation < types.page-MAX → result ≡ true
+    }
+    ensures publish {
+        result ≡ true → (p.new.key ≡ key) × (p.new.ticket ≡ 0) ×
+        (p.new.readers ≡ 0) × (p.new.generation ≡ p.old.generation + 1)
+    }
+    ensures unchanged { result ≡ false → p.new ≡ p.old }
+{
+    if key == 0 || p.key != 0 || p.ticket != 0 || p.readers != 0 || p.generation == MAX {
+        return false;
+    }
+    p.generation += 1;
+    p.key = key;
+    true
+}
+
+#[total]
+pub fn evict(p: &mut Page, key: u64) -> bool
+    ensures idle {
+        result ≡ true → (0 < key) × (p.old.key ≡ key) ×
+        (p.old.ticket ≡ 0) × (p.old.readers ≡ 0)
+    }
+    ensures complete {
+        0 < key → p.old.key ≡ key → p.old.ticket ≡ 0 → p.old.readers ≡ 0 → result ≡ true
+    }
+    ensures free {
+        result ≡ true → (p.new.key ≡ 0) × (p.new.ticket ≡ 0) ×
+        (p.new.readers ≡ 0) × (p.new.generation ≡ p.old.generation)
+    }
+    ensures unchanged { result ≡ false → p.new ≡ p.old }
+{
+    if key == 0 || p.key != key || p.ticket != 0 || p.readers != 0 {
+        return false;
+    }
+    p.key = 0;
+    true
+}
+
+#[total]
+pub fn read(p: &mut Page, key: u64, acquire: bool) -> bool
+    ensures published { result ≡ true → (0 < key) × (p.old.key ≡ key) }
+    ensures frame {
+        (p.new.generation ≡ p.old.generation) ×
+        (p.new.ticket ≡ p.old.ticket) × (p.new.key ≡ p.old.key)
+    }
+    ensures pin {
+        result ≡ true → acquire ≡ true →
+        (p.old.readers < types.page-MAX) × (p.new.readers ≡ p.old.readers + 1)
+    }
+    ensures release {
+        result ≡ true → acquire ≡ false →
+        (0 < p.old.readers) × (p.new.readers + 1 ≡ p.old.readers)
+    }
+    ensures complete {
+        0 < key → p.old.key ≡ key →
+        (acquire ≡ true → p.old.readers < types.page-MAX) →
+        (acquire ≡ false → 0 < p.old.readers) → result ≡ true
+    }
+    ensures unchanged { result ≡ false → p.new ≡ p.old }
+{
+    if key == 0 || p.key != key {
+        return false;
+    }
+    if acquire {
+        if p.readers == MAX {
+            return false;
+        }
+        p.readers += 1;
+    } else {
+        if p.readers == 0 {
+            return false;
+        }
+        p.readers -= 1;
+    }
+    true
+}
+
+/// The same operation covers either direction. A source can serve many
+/// readers but only one DMA. Only a free destination can be staged.
+#[total]
+pub fn issue(src: &mut Page, dst: &mut Page, key: u64, serial: &mut u64) -> u64
+    ensures eligible {
+        0 < result → (0 < key) × (src.old.key ≡ key) × (src.old.ticket ≡ 0) ×
+        (dst.old.key ≡ 0) × (dst.old.ticket ≡ 0) × (dst.old.readers ≡ 0) ×
+        (dst.old.generation < types.page-MAX) × (serial.old < types.page-MAX)
+    }
+    ensures complete {
+        0 < key → src.old.key ≡ key → src.old.ticket ≡ 0 →
+        dst.old.key ≡ 0 → dst.old.ticket ≡ 0 → dst.old.readers ≡ 0 →
+        dst.old.generation < types.page-MAX → serial.old < types.page-MAX → 0 < result
+    }
+    ensures fresh { 0 < result → (result ≡ serial.old + 1) × (serial.new ≡ result) }
+    ensures pinned {
+        0 < result → (src.new.key ≡ key) × (src.new.ticket ≡ result) ×
+        (src.new.readers ≡ src.old.readers) × (src.new.generation ≡ src.old.generation)
+    }
+    ensures staged {
+        0 < result → (dst.new.key ≡ 0) × (dst.new.ticket ≡ result) ×
+        (dst.new.readers ≡ 0) × (dst.new.generation ≡ dst.old.generation + 1)
+    }
+    ensures unchanged {
+        result ≡ 0 → (src.new ≡ src.old) × (dst.new ≡ dst.old) × (serial.new ≡ serial.old)
+    }
+{
+    if key == 0 || src.key != key || src.ticket != 0 {
+        return 0;
+    }
+    if dst.key != 0 || dst.ticket != 0 || dst.readers != 0 {
+        return 0;
+    }
+    if dst.generation == MAX || *serial == MAX {
+        return 0;
+    }
+    *serial += 1;
+    src.ticket = *serial;
+    dst.ticket = *serial;
+    dst.generation += 1;
+    *serial
+}
+
+/// The caller has observed that all writes for this ticket have stopped,
+/// including on failure. Cancellation alone is never a completion.
+#[total]
+pub fn finish(
+    src: &mut Page, dst: &mut Page, key: u64, ticket: u64,
+    source_generation: u64, dest_generation: u64, success: bool,
+) -> bool
+    ensures fenced {
+        result ≡ true → (0 < ticket) × (src.old.ticket ≡ ticket) × (dst.old.ticket ≡ ticket) ×
+        (src.old.generation ≡ source_generation) × (dst.old.generation ≡ dest_generation) ×
+        (0 < key) × (src.old.key ≡ key) × (dst.old.key ≡ 0) × (dst.old.readers ≡ 0)
+    }
+    ensures complete {
+        0 < ticket → src.old.ticket ≡ ticket → dst.old.ticket ≡ ticket →
+        src.old.generation ≡ source_generation → dst.old.generation ≡ dest_generation →
+        0 < key → src.old.key ≡ key → dst.old.key ≡ 0 → dst.old.readers ≡ 0 → result ≡ true
+    }
+    ensures retained {
+        result ≡ true → (src.new.key ≡ key) × (src.new.ticket ≡ 0) ×
+        (src.new.generation ≡ source_generation) × (src.new.readers ≡ src.old.readers)
+    }
+    ensures commit {
+        result ≡ true → (dst.new.key ≡ cond success key 0) × (dst.new.ticket ≡ 0) ×
+        (dst.new.generation ≡ dest_generation) × (dst.new.readers ≡ 0)
+    }
+    ensures unchanged { result ≡ false → (src.new ≡ src.old) × (dst.new ≡ dst.old) }
+{
+    if ticket == 0 || src.ticket != ticket || dst.ticket != ticket {
+        return false;
+    }
+    if src.generation != source_generation || dst.generation != dest_generation {
+        return false;
+    }
+    if key == 0 || src.key != key || dst.key != 0 || dst.readers != 0 {
+        return false;
+    }
+    src.ticket = 0;
+    dst.ticket = 0;
+    if success {
+        dst.key = key;
+    }
+    true
+}

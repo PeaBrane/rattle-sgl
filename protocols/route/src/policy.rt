@@ -1,0 +1,124 @@
+#![dialect(Rattle)]
+
+//! Per-worker version, prefix and scoring rules. Only snapshots can close a gap.
+
+/// (incarnation, watermark, ready, pressure, action). Actions are
+/// 0 keep, 1 patch, 2 replace, 3 invalidate. An invalid row retains its watermark.
+#[total]
+pub fn advance(
+    epoch: u64, seq: u64, ready: bool, queue: u32,
+    incoming: u64, id: u64, load: u32, snapshot: bool, fits: bool,
+) -> (u64, u64, bool, u32, u8)
+    ensures monotone {
+        (epoch < result.0) ⊎ ((epoch ≡ result.0) × (seq ≤ result.1))
+    }
+    ensures stale {
+        incoming < epoch → result ≡ (epoch, seq, ready, queue, 0)
+    }
+    ensures rollback {
+        incoming ≡ epoch → id < seq → result ≡ (epoch, seq, ready, queue, 0)
+    }
+    ensures duplicate {
+        snapshot ≡ false → incoming ≡ epoch → id ≡ seq →
+        result ≡ (epoch, seq, ready, queue, 0)
+    }
+    ensures refresh {
+        snapshot ≡ true → ((epoch < incoming) ⊎ ((epoch ≡ incoming) × (seq ≤ id))) →
+        result ≡ (incoming, id, true, load, 2)
+    }
+    ensures patch {
+        (result.4 ≡ 1) ↔ ((snapshot ≡ false) × (ready ≡ true) × (fits ≡ true) ×
+                          (incoming ≡ epoch) × (id ≡ seq + 1))
+    }
+    ensures update { result.4 ≡ 1 → result ≡ (incoming, id, true, load, 1) }
+    ensures restart {
+        snapshot ≡ false → epoch < incoming → result ≡ (incoming, id, false, 0, 3)
+    }
+    ensures gap {
+        snapshot ≡ false → epoch ≡ incoming → seq < id →
+        ((ready ≡ false) ⊎ (seq + 1 < id) ⊎ (fits ≡ false)) →
+        result ≡ (incoming, id, false, 0, 3)
+    }
+{
+    if incoming < epoch || (incoming == epoch && id < seq) {
+        return (epoch, seq, ready, queue, 0);
+    }
+    if snapshot {
+        return (incoming, id, true, load, 2);
+    }
+    if incoming != epoch {
+        return (incoming, id, false, 0, 3);
+    }
+    if id == seq {
+        return (epoch, seq, ready, queue, 0);
+    }
+    // Never add to an exhausted u64 counter.
+    if !ready || !fits || id - seq != 1 {
+        return (incoming, id, false, 0, 3);
+    }
+    (incoming, id, true, load, 1)
+}
+
+/// A child must have been observed at least as recently as its parent.
+/// A GPU prefix may continue on the CPU, but cannot jump back onto the GPU.
+#[total]
+pub fn extend(parent: u64, observed: u64, gpu: u32, cpu: u32, device: bool, pages: u32)
+    -> Option<(u32, u32)>
+    ensures reachable {
+        (p : ℕ × ℕ) → result ≡ Some p →
+        (parent ≤ observed) × (p.0 + p.1 ≡ gpu + cpu + 1) × (p.0 + p.1 ≤ pages)
+    }
+    ensures device_hit {
+        (result ≡ Some (gpu + 1, cpu)) ↔
+        ((parent ≤ observed) × (gpu + cpu < pages) × (device ≡ true) × (cpu ≡ 0))
+    }
+    ensures host_hit {
+        (result ≡ Some (gpu, cpu + 1)) ↔
+        ((parent ≤ observed) × (gpu + cpu < pages) × (device ≡ false))
+    }
+    ensures stop {
+        ((observed < parent) ⊎ (pages ≤ gpu + cpu) ⊎ ((device ≡ true) × (0 < cpu))) →
+        result ≡ None
+    }
+{
+    if observed < parent || gpu >= pages || cpu >= pages - gpu {
+        return None;
+    }
+    if !device {
+        return Some((gpu, cpu + 1));
+    }
+    if cpu != 0 {
+        return None;
+    }
+    Some((gpu + 1, cpu))
+}
+
+/// Lower wins. Charge each missed page twice as much as a host transfer.
+#[total]
+pub fn cost(queue: u32, pages: u32, gpu: u32, cpu: u32) -> Option<u64>
+    ensures invalid { pages < gpu + cpu → result ≡ None }
+    ensures exact {
+        gpu + cpu ≤ pages → result ≡ Some (4 * queue + 2 * (pages - gpu - cpu) + cpu)
+    }
+    ensures credit {
+        (n : ℕ) → result ≡ Some n →
+        (n + 2 * gpu + cpu ≡ 4 * queue + 2 * pages) × (4 * queue ≤ n) ×
+        (n ≤ 4 * queue + 2 * pages)
+    }
+{
+    if gpu > pages || cpu > pages - gpu {
+        return None;
+    }
+    let remaining = (pages - gpu - cpu) as u64;
+    Some(4 * (queue as u64) + 2 * remaining + (cpu as u64))
+}
+
+/// Visit in sticky order. Never displace a tie or a ready row with a gapped one.
+#[total]
+pub fn prefer(ready: bool, price: u64, held: bool, best: u64) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((ready ≡ true) × ((held ≡ false) ⊎ (price < best)))
+    }
+{
+    ready && (!held || price < best)
+}

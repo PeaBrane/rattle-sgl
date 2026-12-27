@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod page;
+
+use page::Page;
+use std::collections::HashMap;
+use std::io::{stdin, stdout, BufRead, Write};
+
+struct Flight {
+    restore: bool,
+    from: usize,
+    to: usize,
+    key: u64,
+    source_generation: u64,
+    dest_generation: u64,
+}
+
+struct Controller {
+    gpu: Vec<Page>,
+    cpu: Vec<Page>,
+    serial: u64,
+    pending: HashMap<u64, Flight>,
+}
+
+impl Controller {
+    fn new(gpu: usize, cpu: usize) -> Self {
+        Self {
+            gpu: vec![page::vacant(); gpu],
+            cpu: vec![page::vacant(); cpu],
+            serial: 0,
+            pending: HashMap::new(),
+        }
+    }
+
+    fn launch(&mut self, restore: bool, from: usize, to: usize, key: u64) -> u64 {
+        let (src, dst) = if restore {
+            (&mut self.cpu[from], &mut self.gpu[to])
+        } else {
+            (&mut self.gpu[from], &mut self.cpu[to])
+        };
+        let ticket = page::issue(src, dst, key, &mut self.serial);
+        if ticket == 0 {
+            return 0;
+        }
+        let flight = Flight {
+            restore, from, to, key,
+            source_generation: src.generation,
+            dest_generation: dst.generation,
+        };
+        assert!(self.pending.insert(ticket, flight).is_none());
+        ticket
+    }
+
+    fn complete(&mut self, ticket: u64, success: bool) -> bool {
+        let Some(f) = self.pending.get(&ticket) else { return false; };
+        let (src, dst) = if f.restore {
+            (&mut self.cpu[f.from], &mut self.gpu[f.to])
+        } else {
+            (&mut self.gpu[f.from], &mut self.cpu[f.to])
+        };
+        if !page::finish(src, dst, f.key, ticket, f.source_generation, f.dest_generation, success) {
+            return false;
+        }
+        self.pending.remove(&ticket);
+        true
+    }
+}
+
+// The checked-build runner invokes the binary on an empty pipe.
+fn replay() {
+    let mut c = Controller::new(2, 2);
+    assert!(page::seed(&mut c.gpu[0], 7));
+    assert!(page::seed(&mut c.gpu[1], 8));
+    let a = c.launch(false, 0, 1, 7);
+    let b = c.launch(false, 1, 0, 8);
+    assert!(a > 0 && b > a);
+    assert!(!page::evict(&mut c.gpu[0], 7));
+    assert!(!page::read(&mut c.cpu[1], 7, true));
+    assert!(page::read(&mut c.gpu[0], 7, true));
+    assert!(c.complete(b, true));
+    assert!(!c.complete(b, false));
+    assert!(c.complete(a, false));
+    assert_eq!(c.cpu[1].key, 0);
+    let retry = c.launch(false, 0, 1, 7);
+    assert!(retry > b);
+    assert!(!c.complete(a, true));
+    assert!(!page::finish(&mut c.gpu[0], &mut c.cpu[1], 7, retry, 1, 1, true));
+    assert!(c.complete(retry, true));
+    assert!(!page::evict(&mut c.gpu[0], 7));
+    assert!(page::read(&mut c.gpu[0], 7, false));
+    assert!(page::evict(&mut c.gpu[0], 7));
+    let load = c.launch(true, 1, 0, 7);
+    assert!(!page::seed(&mut c.gpu[0], 9));
+    assert!(!page::read(&mut c.gpu[0], 7, true));
+    assert!(!page::evict(&mut c.cpu[1], 7));
+    assert!(c.complete(load, true));
+    assert!(page::read(&mut c.gpu[0], 7, true));
+    assert_eq!(c.gpu[0].generation, 2);
+    assert!(c.pending.is_empty());
+    println!("HiCache replay passed");
+}
+
+// The adapter validates capacities and indices on this private single-owner pipe.
+fn main() {
+    let mut input = stdin().lock().lines();
+    let Some(first) = input.next() else { return replay(); };
+    let header = first.unwrap();
+    let mut args = header.split_whitespace();
+    assert_eq!(args.next(), Some("init"));
+    let gpu = args.next().unwrap().parse().unwrap();
+    let cpu = args.next().unwrap().parse().unwrap();
+    let mut c = Controller::new(gpu, cpu);
+    let mut out = stdout().lock();
+    writeln!(out, "1").unwrap();
+    out.flush().unwrap();
+    for line in input {
+        let line = line.unwrap();
+        let mut words = line.split_whitespace();
+        let op = words.next().unwrap();
+        let mut num = || words.next().unwrap().parse::<u64>().unwrap();
+        let result = match op {
+            "seed" => page::seed(&mut c.gpu[num() as usize], num()) as u64,
+            "pin" | "release" =>
+                page::read(&mut c.gpu[num() as usize], num(), op == "pin") as u64,
+            "offload" | "restore" =>
+                c.launch(op == "restore", num() as usize, num() as usize, num()),
+            "complete" => c.complete(num(), num() == 1) as u64,
+            "state" | "evict" => {
+                let tier = if num() == 1 { &mut c.cpu } else { &mut c.gpu };
+                let p = &mut tier[num() as usize];
+                if op == "state" {
+                    writeln!(out, "{} {} {} {}", p.key, p.generation, p.readers, p.ticket).unwrap();
+                    out.flush().unwrap();
+                    continue;
+                }
+                page::evict(p, num()) as u64
+            }
+            _ => panic!("unknown command"),
+        };
+        writeln!(out, "{}", result).unwrap();
+        out.flush().unwrap();
+    }
+}

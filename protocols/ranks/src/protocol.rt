@@ -1,0 +1,149 @@
+#![dialect(Rattle)]
+
+// (epoch, sequence, descriptor tag, collective count)
+pub type Plan = (u64, u64, u64, u64);
+// (jointly completed prefix, rank 0 phase, rank 1 phase, cancelled, decision)
+// Phases: 0 unprepared, 1 ready, 2 launched, 3 synchronized, 4 released.
+// Decision: 0 open, 1 commit, 2 abort.
+pub type Cursor = (u64, u64, u64, bool, u64);
+
+#[total]
+fn installable(old: Plan, p: Plan, s: Cursor, rank: u64) -> bool
+    ensures exact { result ≡ specs.installable old p s rank }
+    ensures fenced {
+        result ≡ true → (rank ≡ 0) × (s.1 ≡ 4) × (s.2 ≡ 4) × (0 < s.4) ×
+        (old.0 ≡ p.0) × (p.1 ≡ old.1 + 1) × (0 < p.2) × (0 < p.3)
+    }
+{
+    rank == 0 && s.1 == 4 && s.2 == 4 && s.4 != 0 &&
+    old.0 == p.0 && p.0 != 0 && p.1 != 0 && p.1 - 1 == old.1 && p.2 != 0 && p.3 != 0
+}
+
+#[total]
+fn same(old: Plan, p: Plan) -> bool
+    ensures exact { result ≡ specs.same old p }
+    ensures identity { result ≡ true → (old ≡ p) × (0 < p.1) }
+{
+    old.0 == p.0 && old.1 == p.1 && old.2 == p.2 && old.3 == p.3 && p.1 != 0
+}
+
+#[total]
+fn flip(s: Cursor) -> Cursor
+    ensures exact { result ≡ specs.flip s }
+{
+    (s.0, s.2, s.1, s.3, s.4)
+}
+
+// Use a single transition for both roles, with the sender's phase first.
+#[total]
+fn ack(s: Cursor, op: u64, index: u64, n: u64) -> Cursor
+    ensures exact { result ≡ specs.ack s op index n }
+    ensures sticky { (result.3 ≡ s.3) × (result.4 ≡ s.4) }
+    ensures prefix { (s.0 ≤ result.0) × (result.0 ≤ s.0 + 1) }
+    ensures advance {
+        result.0 ≢ s.0 → (op ≡ 3) × (s.1 ≡ 2) × (s.2 ≡ 3) × (index ≡ s.0) ×
+        (result.0 ≤ n) × (result.1 ≡ 1) × (result.2 ≡ 1)
+    }
+    ensures permit {
+        op ≡ 2 → result ≢ s → (s.4 ≡ 0) × (index ≡ s.0) × (index < n) × (s.1 ≡ 1) ×
+        ((s.2 ≡ 1) ⊎ (s.2 ≡ 2)) × (s.3 ≡ true → s.2 ≡ 2)
+    }
+    ensures drain {
+        op ≡ 2 → s.4 ≡ 0 → index ≡ s.0 → index < n → s.1 ≡ 1 → s.2 ≡ 2 →
+        result.1 ≡ 2
+    }
+    ensures release { op ≡ 6 → result ≢ s → (0 < s.4) × (result.1 ≡ 4) }
+{
+    if op == 6 && s.4 != 0 && s.1 < 4 {
+        return (s.0, 4, s.2, s.3, s.4);
+    }
+    if s.4 != 0 {
+        return s;
+    }
+    if op == 1 && !s.3 && s.1 == 0 {
+        return (s.0, 1, s.2, s.3, s.4);
+    }
+    if index != s.0 || index >= n {
+        return s;
+    }
+    if op == 2 && s.1 == 1 && (s.2 == 2 || (s.2 == 1 && !s.3)) {
+        return (s.0, 2, s.2, s.3, s.4);
+    }
+    if op == 3 && s.1 == 2 {
+        if s.2 == 2 {
+            return (s.0, 3, s.2, s.3, s.4);
+        }
+        if s.2 == 3 {
+            return (s.0 + 1, 1, 1, s.3, s.4);
+        }
+    }
+    s
+}
+
+#[total]
+fn close(s: Cursor, op: u64, rank: u64, n: u64) -> Cursor
+    ensures exact { result ≡ specs.close s op rank n }
+    ensures terminal { 0 < s.4 → result ≡ s }
+    ensures leader { result ≢ s → rank ≡ 0 }
+    ensures idle { result.4 ≢ s.4 → (s.1 < 2) × (s.2 < 2) × (op ≡ 5) }
+    ensures commit { s.4 ≡ 0 → result.4 ≡ 1 → (s.0 ≡ n) × (s.3 ≡ false) }
+    ensures abort { s.4 ≡ 0 → result.4 ≡ 2 → s.3 ≡ true }
+    ensures deferred { s.3 ≡ true → result.3 ≡ true }
+{
+    if rank != 0 || s.4 != 0 {
+        return s;
+    }
+    if op == 4 && !s.3 {
+        return (s.0, s.1, s.2, true, 0);
+    }
+    if op != 5 || s.1 >= 2 || s.2 >= 2 {
+        return s;
+    }
+    if s.3 {
+        return (s.0, s.1, s.2, true, 2);
+    }
+    if s.0 == n && s.1 == 1 && s.2 == 1 {
+        return (s.0, 1, 1, false, 1);
+    }
+    s
+}
+
+#[total]
+pub fn step(old: Plan, s: Cursor, p: Plan, op: u64, rank: u64, index: u64) -> (Plan, Cursor)
+    ensures propose {
+        op ≡ 0 → result ≡ cond (specs.installable old p s rank)
+            (p, (0, 0, 0, false, 0)) (old, s)
+    }
+    ensures stale { 0 < op → specs.same old p ≡ false → result ≡ (old, s) }
+    ensures retained { 0 < op → result.0 ≡ old }
+    ensures leader {
+        ((op ≡ 4) ⊎ (op ≡ 5)) → specs.same old p ≡ true →
+        result.1 ≡ specs.close s op rank p.3
+    }
+    ensures member {
+        0 < op → op ≢ 4 → op ≢ 5 → specs.same old p ≡ true →
+        result.1 ≡ cond (eqb rank 0) (specs.ack s op index p.3)
+            (cond (eqb rank 1) (specs.flip (specs.ack (specs.flip s) op index p.3)) s)
+    }
+    ensures foreign { 1 < rank → result ≡ (old, s) }
+{
+    if op == 0 {
+        if installable(old, p, s, rank) {
+            return (p, (0, 0, 0, false, 0));
+        }
+        return (old, s);
+    }
+    if !same(old, p) {
+        return (old, s);
+    }
+    if op == 4 || op == 5 {
+        return (old, close(s, op, rank, p.3));
+    }
+    if rank == 0 {
+        return (old, ack(s, op, index, p.3));
+    }
+    if rank == 1 {
+        return (old, flip(ack(flip(s), op, index, p.3)));
+    }
+    (old, s)
+}

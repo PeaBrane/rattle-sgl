@@ -1,0 +1,82 @@
+from Prim.Native.Nat use suc, zero
+from std.Path use ap
+from RattleGenerated.Prelude use
+    cond, eqb, false, true, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, inl, inr, ◌⊎◌, ◌≡◌, ◌≢◌
+from Rattle.sgl.specs use Cursor, ack, close, flip
+
+-- Each accepted command on a fixed plan consumes a strictly positive
+-- fraction of a finite budget. Closing a pair resets two phases to 1.
+abbrev pub score : Cursor → ℕ
+score s = 4 * s.0 + s.1 + s.2 + cond s.3 1 0 + cond (eqb s.4 0) 0 1
+
+abbrev pub bounded : Cursor → ℕ → Type 0
+bounded s n = (s.0 ≤ n) × (s.1 ≤ 4) × (s.2 ≤ 4)
+
+pub initial : (n : ℕ) → bounded (0, 0, 0, false, 0) n × (score (0, 0, 0, false, 0) ≡ 0)
+initial n = grind
+
+pub ceiling : (s : Cursor) (n : ℕ) → bounded s n → score s ≤ 4 * n + 10
+ceiling s n h = grind
+
+pub symmetry : (s : Cursor) (n : ℕ) → bounded s n → bounded (flip s) n × (score (flip s) ≡ score s)
+symmetry s n h = grind
+
+abbrev pub ordinal : Cursor → ℕ
+ordinal s = 4 * s.0 + s.1 + s.2
+
+pub member-order : (s : Cursor) (op index n : ℕ) → bounded s n →
+    bounded (ack s op index n) n × (ack s op index n ≢ s → ordinal s < ordinal (ack s op index n))
+member-order s op index n h =
+    let cases : (op ≡ 1) ⊎ (op ≡ 2) ⊎ (op ≡ 3) ⊎ ((op ≢ 1) × (op ≢ 2) × (op ≢ 3)) = omega in
+    elim cases [ inl a ↦ grind | inr rest ↦ elim rest [
+        inl b ↦ grind | inr last ↦ elim last [ inl c ↦ grind | inr other ↦ grind ] ] ]
+
+pub member-score : (s t : Cursor) → s.3 ≡ t.3 → s.4 ≡ t.4 → ordinal s < ordinal t → score s < score t
+member-score s t a b c = grind
+
+pub sticky : (s : Cursor) (op index n : ℕ) → (s.3 ≡ (ack s op index n).3) × (s.4 ≡ (ack s op index n).4)
+sticky s op index n = grind
+
+pub member-increases : (s : Cursor) (op index n : ℕ) → bounded s n →
+    bounded (ack s op index n) n × (ack s op index n ≢ s → score s < score (ack s op index n))
+member-increases s op index n h =
+    let progress = member-order s op index n h in
+    let keep = sticky s op index n in
+    (progress.0, λ different. member-score s (ack s op index n) keep.0 keep.1 (progress.1 different))
+
+pub leader-increases : (s : Cursor) (op rank n : ℕ) → bounded s n →
+    bounded (close s op rank n) n × (close s op rank n ≢ s → score s < score (close s op rank n))
+leader-increases s op rank n h = grind
+
+-- Rejected retries stutter. The trace counts just commands that change the
+-- cursor between a proposal and the fence allowing the next proposal.
+pub data Trace (n : ℕ) : Cursor → ℕ → Type 0 where
+    start : Trace n (0, 0, 0, false, 0) zero
+    first : (s : Cursor) (k op i : ℕ) → Trace n s k →
+        ack s op i n ≢ s → Trace n (ack s op i n) (suc k)
+    second : (s : Cursor) (k op i : ℕ) → Trace n s k →
+        flip (ack (flip s) op i n) ≢ s → Trace n (flip (ack (flip s) op i n)) (suc k)
+    lead : (s : Cursor) (k op rank : ℕ) → Trace n s k →
+        close s op rank n ≢ s → Trace n (close s op rank n) (suc k)
+
+pub trace-score : (n : ℕ) (s : Cursor) (k : ℕ) → Trace n s k → bounded s n × (k ≤ score s)
+trace-score n _ _ start = ((initial n).0, omega)
+trace-score n _ _ (first s k op i steps changed) =
+    let h = trace-score n s k steps in
+    let p = member-increases s op i n h.0 in
+    (p.0, omega (h.1, p.1 changed))
+trace-score n _ _ (second s k op i steps changed) =
+    let h = trace-score n s k steps in
+    let a = symmetry s n h.0 in
+    let p = member-increases (flip s) op i n a.0 in
+    let b = symmetry (ack (flip s) op i n) n p.0 in
+    let different : ack (flip s) op i n ≢ flip s = λ same. changed (ap flip same) in
+    (b.0, omega (h.1, a.1, p.1 different, b.1))
+trace-score n _ _ (lead s k op rank steps changed) =
+    let h = trace-score n s k steps in
+    let p = leader-increases s op rank n h.0 in
+    (p.0, omega (h.1, p.1 changed))
+
+pub trace-bound : (n : ℕ) (s : Cursor) (k : ℕ) → Trace n s k → k ≤ 4 * n + 10
+trace-bound n s k steps =
+    let h = trace-score n s k steps in omega (h.1, ceiling s n h.0)

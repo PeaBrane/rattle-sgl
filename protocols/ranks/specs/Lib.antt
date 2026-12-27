@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌+◌
+
+abbrev pub Plan : Type 0
+Plan = ℕ × ℕ × ℕ × ℕ
+abbrev pub Cursor : Type 0
+Cursor = ℕ × ℕ × ℕ × Bool × ℕ
+
+abbrev pub installable : Plan → Plan → Cursor → ℕ → Bool
+installable old p s rank =
+    eqb rank 0 && eqb s.1 4 && eqb s.2 4 && ltb 0 s.4 &&
+    eqb old.0 p.0 && ltb 0 p.0 && eqb p.1 (old.1 + 1) && ltb 0 p.2 && ltb 0 p.3
+
+abbrev pub same : Plan → Plan → Bool
+same old p =
+    eqb old.0 p.0 && eqb old.1 p.1 && eqb old.2 p.2 && eqb old.3 p.3 && ltb 0 p.1
+
+-- Oriented as (index, sender, peer, cancelled, decision).
+abbrev pub flip : Cursor → Cursor
+flip s = (s.0, s.2, s.1, s.3, s.4)
+
+abbrev pub ack : Cursor → ℕ → ℕ → ℕ → Cursor
+ack s op index n =
+    cond (eqb op 1 && eqb s.4 0 && not s.3 && eqb s.1 0)
+        (s.0, 1, s.2, s.3, s.4)
+    (cond (eqb op 2 && eqb s.4 0 && eqb index s.0 && ltb index n &&
+           eqb s.1 1 && ((eqb s.2 1 && not s.3) || eqb s.2 2))
+        (s.0, 2, s.2, s.3, s.4)
+    (cond (eqb op 3 && eqb s.4 0 && eqb index s.0 && ltb index n && eqb s.1 2 && eqb s.2 2)
+        (s.0, 3, s.2, s.3, s.4)
+    (cond (eqb op 3 && eqb s.4 0 && eqb index s.0 && ltb index n && eqb s.1 2 && eqb s.2 3)
+        (s.0 + 1, 1, 1, s.3, s.4)
+    (cond (eqb op 6 && ltb 0 s.4 && ltb s.1 4)
+        (s.0, 4, s.2, s.3, s.4) s))))
+
+abbrev pub close : Cursor → ℕ → ℕ → ℕ → Cursor
+close s op rank n =
+    cond (eqb rank 0 && eqb s.4 0 && eqb op 4 && not s.3)
+        (s.0, s.1, s.2, true, 0)
+    (cond (eqb rank 0 && eqb s.4 0 && eqb op 5 && ltb s.1 2 && ltb s.2 2 && s.3)
+        (s.0, s.1, s.2, true, 2)
+    (cond (eqb rank 0 && eqb s.4 0 && eqb op 5 && eqb s.1 1 && eqb s.2 1 &&
+           eqb s.0 n && not s.3)
+        (s.0, 1, 1, false, 1) s))

@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod policy;
+
+use std::collections::HashMap;
+use std::io::{stdin, stdout, BufRead, Write};
+
+struct Row {
+    epoch: u64,
+    seq: u64,
+    ready: bool,
+    queue: u32,
+    // Rooted page key -> (last put sequence, GPU resident).
+    pages: HashMap<u64, (u64, bool)>,
+}
+
+impl Row {
+    fn new() -> Self {
+        Self { epoch: 0, seq: 0, ready: false, queue: 0, pages: HashMap::new() }
+    }
+
+    // The adapter supplies disjoint lists. Apply a row update atomically between queries.
+    fn update(&mut self, snapshot: bool, args: &[u64]) -> &'static str {
+        let gpu = args[3] as usize;
+        let end = gpu + args[4] as usize;
+        let (put, remove) = args[5..].split_at(end);
+        let mut size = self.pages.len();
+        if !snapshot {
+            for key in remove {
+                if self.pages.contains_key(key) { size -= 1; }
+            }
+            for key in put {
+                if !self.pages.contains_key(key) { size += 1; }
+            }
+        }
+        let (epoch, seq, ready, queue, action) = policy::advance(
+            self.epoch, self.seq, self.ready, self.queue,
+            args[0], args[1], args[2] as u32, snapshot, size <= 65536,
+        );
+        self.epoch = epoch;
+        self.seq = seq;
+        self.ready = ready;
+        self.queue = queue;
+        if action == 0 { return "ignored"; }
+        if action != 1 { self.pages.clear(); }
+        if action == 3 { return "gap"; }
+        for key in remove { self.pages.remove(key); }
+        for (i, key) in put.iter().enumerate() {
+            self.pages.insert(*key, (seq, i < gpu));
+        }
+        "applied"
+    }
+
+    fn estimate(&self, keys: &[u64]) -> (u32, u32, u64) {
+        if !self.ready { return (0, 0, 0); }
+        let pages = keys.len() as u32;
+        let (mut gpu, mut cpu, mut parent) = (0, 0, 0);
+        for key in keys {
+            let Some(&(observed, device)) = self.pages.get(key) else { break; };
+            let Some((g, c)) = policy::extend(parent, observed, gpu, cpu, device, pages)
+                else { break; };
+            gpu = g;
+            cpu = c;
+            parent = observed;
+        }
+        (gpu, cpu, policy::cost(self.queue, pages, gpu, cpu).unwrap())
+    }
+}
+
+fn choose(rows: &[Row], start: usize, exclude: &[u64], keys: &[u64]) {
+    let mut winner = None;
+    let mut held = false;
+    let mut best = 0;
+    for offset in 0..rows.len() {
+        let i = (start + offset) % rows.len();
+        if exclude.contains(&(i as u64)) { continue; }
+        let row = &rows[i];
+        let (gpu, cpu, price) = row.estimate(keys);
+        if winner.is_none() || policy::prefer(row.ready, price, held, best) {
+            winner = Some((i, gpu, cpu));
+            held = row.ready;
+            best = price;
+        }
+    }
+    let (i, gpu, cpu) = winner.unwrap();
+    let row = &rows[i];
+    writeln!(stdout(), "{} {} {} {} {} {} {}", i, row.epoch, row.seq, gpu, cpu,
+             row.queue, row.ready as u8).unwrap();
+}
+
+// Private pipe with one validated writer per frontend. EOF also allows a no-input build check.
+fn main() {
+    let mut reader = stdin().lock();
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap() == 0 { return; }
+    let n: usize = line.trim().parse().unwrap();
+    assert!(n > 0 && n <= 256);
+    let mut rows = Vec::new();
+    for _ in 0..n { rows.push(Row::new()); }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 { break; }
+        let mut words = line.split_whitespace();
+        let op = words.next().unwrap();
+        let args: Vec<u64> = words.map(|s| s.parse::<u64>().unwrap()).collect();
+        let worker = args[0] as usize;
+        match op {
+            "S" | "E" => {
+                let status = rows[worker].update(op == "S", &args[1..]);
+                writeln!(stdout(), "{}", status).unwrap();
+            }
+            "Q" => {
+                let (exclude, keys) = args[2..].split_at(args[1] as usize);
+                choose(&rows, worker, exclude, keys);
+            }
+            _ => panic!("invalid index command"),
+        }
+        stdout().flush().unwrap();
+    }
+}
