@@ -52,11 +52,21 @@ checkpoints and generated suffixes have no independent feed here.
 
 The worker retains up to 64 recent submitted prompts and at most one pool
 of full candidate pages, capped at 65,536 pages. Submitting a prompt only
-adds a candidate. A 100 ms event-loop poll calls `Driver.lookup` with a
-trailing token so the last complete page can match. Only acknowledged,
+adds a candidate. A 100 ms event-loop poll requests a `Driver.lookup` with
+a trailing token so the last complete page can match. Only acknowledged,
 rooted pages are advertised. This can undercount coverage when candidates
 age out. A logits request must still leave its last token for computation.
 The scheduler rechecks parent and token identity before each actual reuse.
+
+In batch mode the event loop owns the driver. The
+[single-request workers](http.md#optional-workers) defer probes while the
+slot is busy, including the interval after logical cancellation and before
+physical retirement. Each probe captures the bounded list of candidates
+and runs on the same executor thread as the scheduler. A completed flush
+advances the feed generation even when its HTTP client disconnects.
+Publication discards a probe result superseded by such a reset. Test these
+Python runtime behaviors with `.venv/bin/python -m tests.kv_observation`.
+Continuous work can delay refresh until a poll finds the worker idle.
 
 The optional Python adapter binds a loopback XPUB socket with the
 [three-frame engine format](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/lib/router/kv-router/tests/standalone_indexer_http.rs#L551-L595).

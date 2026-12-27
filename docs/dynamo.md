@@ -86,12 +86,36 @@ sidecar commands and use `--router-mode kv` on the frontend. The server
 publishes bounded observations of cached prompt pages. Events may be stale,
 duplicated or missing. The scheduler always does its own prefix lookup.
 
+## Alternative workers
+
+To substitute a [single-request worker](http.md#optional-workers), add
+`--batch-size 1 --execution "$mode" --controller "$CONTROLLERS/$mode"`
+to the server command. Retain `--token-api` and the KV event options.
+Dynamo sees one aggregated endpoint in each case. In `pd` mode, Rattle
+coordinates prefill on GPU 0 and decode on GPU 1 behind that endpoint.
+Dynamo does not select the two roles independently. The `hicache` path
+keeps host copies private to the worker. The `spec` path sends only
+committed target tokens. These modes reject simultaneous direct worker
+requests with HTTP 429 and retain ownership through cancellation drain.
+
+Use the private Modal runner with the checked scheduler, controllers
+and adjacent verdict files. Each command provisions temporary GPU
+compute. The default batch test still checks concurrent requests.
+
+```sh
+for mode in pd hicache spec
+do
+  modal run tools/dynamo_gpu.py --binary "$BINARY" --execution "$mode" \
+    --controller "$CONTROLLERS/$mode" --out "results/dynamo-$mode" || exit 1
+done
+```
+
 ## Request and metric contracts
 
 Use a single greedy text choice with a positive token limit. The sidecar falls
 back to 16 generated tokens when no limit reaches it. It rejects nonzero
 temperature, sampling penalties, logprobs, custom stops, guided decoding,
-multimodal payloads and disaggregated handoffs. The server owns model EOS
+multimodal payloads and Dynamo-managed disaggregated handoffs. The server owns model EOS
 handling. Keep the default EOS settings for Qwen. The mock generates to its
 limit. A canary performs one real token request and contributes to worker counters.
 
@@ -106,7 +130,10 @@ page ownership lasts through forward completion even after logical cancellation.
 The frontend serves `/v1/models` and `/health` on port 8000. The sidecar serves
 its own health and Prometheus metrics on port 8081. It samples the server's
 `/metrics` JSON every 200 ms and publishes [Dynamo snapshots](https://github.com/ai-dynamo/dynamo/blob/96860ccd59476b3531cde661bd4e381aab0fd16f/components/src/dynamo/common/backend/publisher.py#L39-L60).
-Router load counts pinned pages. Occupancy includes evictable cache pages and
+In batch mode router load counts pinned pages. The single-slot adapters
+report the last idle snapshot, where the pinned count is zero. This gauge
+cannot indicate whether a serial worker is currently busy. The server
+still enforces admission. Occupancy includes evictable cache pages and
 equals (total − free) / total. In the CPU test these are mock pages. The
 driver's cumulative reused-token count has no denominator, so the sidecar
 omits hit rate. A failed sample leaves the previous gauge values in place.

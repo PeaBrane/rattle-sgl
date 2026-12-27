@@ -53,7 +53,7 @@ class Publisher:
             present, host = service.last_sample
             queue = int(service.forward_in_progress)
         else:
-            present, host = set(self.prefixes.resident(service.driver)), set()
+            present, host = set(await service.inspect_cache(self.prefixes.probe())), set()
             queue = len(service.active)
         if (present, host, queue) != (self.present, self.host, self.queue):
             self.seq += 1

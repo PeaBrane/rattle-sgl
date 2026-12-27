@@ -75,6 +75,7 @@ class Serial(Serving):
         self.request_ids[request_id] = rid
         self.submitted_requests += 1
         self.forward_in_progress = True
+        self.observe(tokens)
         self.stop.clear()
         self.current = asyncio.create_task(self._run(rid, tokens, limit))
         return completion
@@ -100,6 +101,12 @@ class Serial(Serving):
             "mode": self.mode, "stats": self.extra, "snapshot": "last_idle",
         }}
 
+    async def inspect_cache(self, probe):
+        # A cancelled request can leave the HTTP map before its DMA drains.
+        # Only the single executor thread may use the scheduler's pipe.
+        if self.forward_in_progress:
+            return None
+        return await asyncio.get_running_loop().run_in_executor(self.executor, probe, self.driver)
 
     def _generate(self, loop, rid, tokens, limit):
         terminal = None
@@ -140,6 +147,8 @@ class Serial(Serving):
             ok, (self.pool, self.extra) = await asyncio.get_running_loop().run_in_executor(
                 self.executor, clear,
             )
+            if ok:
+                self.observe(None)
             return ok
         except Exception:
             self.fail()

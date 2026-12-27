@@ -71,8 +71,8 @@ async def stop(process):
         raise AssertionError(f"process {process.pid} failed to stop")
 
 
-async def wait_ready(client, url, processes, check=None):
-    async with asyncio.timeout(90):
+async def wait_ready(client, url, processes, check=None, *, timeout=90):
+    async with asyncio.timeout(timeout):
         while True:
             for name, process in processes.items():
                 if process.returncode is not None:
@@ -161,7 +161,33 @@ async def snapshots(client, sidecar, kv):
             await asyncio.sleep(0.2)
 
 
-async def check(client, frontend, worker, sidecar, model, kv):
+def same_completion(actual, expected):
+    assert actual["choices"] == expected["choices"], actual
+    # A cold restore may legitimately report a different cached-token count.
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        assert actual["usage"][key] == expected["usage"][key], actual
+
+
+async def check_restore(client, frontend, worker, payload, expected):
+    warm = await idle(client, worker)
+    stats = warm["execution"]["stats"]
+    assert stats["spills"] > 0 and warm["driver"]["cached"] > 0, warm
+    assert await send(client, worker + "/internal/drop_gpu") == {"dropped": True}
+    dropped = await idle(client, worker)
+    cpu_cached = dropped["execution"]["stats"]["cpu_cached"]
+    assert dropped["driver"]["cached"] == 0 and cpu_cached == stats["cpu_cached"] > 0, dropped
+
+    restored = await send(client, frontend + COMPLETIONS, **payload)
+    same_completion(restored, expected)
+    after = await idle(client, worker)
+    counters = after["execution"]["stats"]
+    copies = counters["restores"] - dropped["execution"]["stats"]["restores"]
+    assert copies > 0 and counters["copy_failures"] == 0, after
+    return after["execution"], {"gpu_cached_after_drop": dropped["driver"]["cached"],
+                                "cpu_cached_after_drop": cpu_cached, "restored_pages": copies}
+
+
+async def check(client, frontend, worker, sidecar, model, kv, mode):
     base = {"model": model, "temperature": 0, "max_tokens": 8}
     payload = dict(base, prompt=PROMPT)
     direct = await send(client, worker + COMPLETIONS, **payload)
@@ -175,6 +201,13 @@ async def check(client, frontend, worker, sidecar, model, kv):
     after = await idle(client, worker)
     reused = after["driver"]["hits"] - before["driver"]["hits"]
     assert reused > 0, (before, after)
+    report = {}
+    if mode == "spec":
+        previous = before["execution"]["stats"]
+        counters = after["execution"]["stats"]
+        work = {key: counters[key] - previous[key] for key in ("rounds", "proposed")}
+        assert all(delta > 0 for delta in work.values()), (before, after)
+        report["completion_speculation"] = work
     messages = [
         {"role": "user", "content": "One"}, {"role": "assistant", "content": "Two"},
         {"role": "user", "content": "Three"},
@@ -201,17 +234,33 @@ async def check(client, frontend, worker, sidecar, model, kv):
                 break
         else:
             raise AssertionError("no data before disconnect")
-        peer = await send(client, frontend + COMPLETIONS, **{**payload, "max_tokens": 1})
-        assert actual.startswith(peer["choices"][0]["text"])
+        peer_payload = {**payload, "max_tokens": 1}
+        if mode == "batch":
+            peer = await send(client, frontend + COMPLETIONS, **peer_payload)
+            assert actual.startswith(peer["choices"][0]["text"])
+        else:
+            async with client.post(worker + COMPLETIONS, json=peer_payload) as response:
+                assert response.status == 429, (response.status, await response.text())
+                report["busy_status"] = response.status
         stream.close()
     drained = await idle(client, worker)
     assert drained["cancelled_requests"] == cancelled + 1, drained
-    assert drained["max_batch_rows"] >= 2, drained
+    if mode == "batch":
+        assert drained["max_batch_rows"] >= 2, drained
+        report["max_batch_rows"] = drained["max_batch_rows"]
     recovered = await send(client, frontend + COMPLETIONS, **payload)
     assert recovered["choices"][0]["text"] == actual, recovered
+    if mode != "batch":
+        same_completion(recovered, plain)
+        if mode == "hicache":
+            execution, report["hicache_restore"] = await check_restore(client, frontend, worker, payload, plain)
+        else:
+            execution = (await idle(client, worker))["execution"]
+        assert execution["mode"] == mode, execution
+        report["execution"] = execution
     gauges = await snapshots(client, sidecar, kv)
     return {"completion": actual, "chat": text, "reused_tokens": reused,
-            "cancelled": 1, "max_batch_rows": drained["max_batch_rows"], **gauges}
+            "cancelled": 1, **report, **gauges}
 
 
 async def smoke(args, directory):
@@ -219,7 +268,12 @@ async def smoke(args, directory):
     worker, frontend, sidecar = (f"http://127.0.0.1:{p}" for p in (worker_port, frontend_port, system_port))
     path = args.model or fixture(directory / "ascii")
     model = "qwen3" if args.model else "mock"
-    kv = ["--kv-events", f"tcp://127.0.0.1:{event_port}"] if args.kv_events else []
+    mode = args.execution
+    kv_enabled = args.kv_events or mode != "batch"
+    kv = ["--kv-events", f"tcp://127.0.0.1:{event_port}"] if kv_enabled else []
+    execution = [] if mode == "batch" else [
+        "--execution", mode, "--controller", args.controller, "--batch-size", "1",
+    ]
     processes = {}
     env = dict(os.environ, DYN_FILE_KV=str(directory / "discovery"), HF_HUB_OFFLINE="1",
                TOKENIZERS_PARALLELISM="false")
@@ -238,8 +292,8 @@ async def smoke(args, directory):
         async with asyncio.timeout(570 if args.model else 180), aiohttp.ClientSession() as client:
             await launch("serving.http_server", "--binary", args.binary, "--model", args.model or "mock",
                          "--served-model-name", model, "--token-api", "--port", worker_port,
-                         "--mock-delay-ms", "0" if args.model else "15", *kv)
-            await wait_ready(client, worker + "/internal/info", processes)
+                         "--mock-delay-ms", "0" if args.model else "15", *kv, *execution)
+            await wait_ready(client, worker + "/internal/info", processes, timeout=300 if args.model else 90)
             if args.model:
                 # Finish FlashInfer compilation before starting the active health probe.
                 await send(client, worker + COMPLETIONS, model=model, prompt="Warm up", max_tokens=2)
@@ -253,7 +307,7 @@ async def smoke(args, directory):
             await wait_ready(client, frontend + "/health", processes)
             await wait_ready(client, frontend + "/v1/models", processes,
                              lambda body: model in [item["id"] for item in body["data"]])
-            result = await check(client, frontend, worker, sidecar, model, args.kv_events)
+            result = await check(client, frontend, worker, sidecar, model, kv_enabled, mode)
             assert all(proc.returncode is None for proc in processes.values())
     except BaseException:
         for name in processes:
@@ -261,7 +315,7 @@ async def smoke(args, directory):
         raise
     finally:
         await asyncio.gather(*(stop(process) for process in processes.values()))
-    return dict(result, model=model, kv_events=args.kv_events, dynamo=version("ai-dynamo"))
+    return dict(result, model=model, kv_events=kv_enabled, dynamo=version("ai-dynamo"))
 
 
 if __name__ == "__main__":
@@ -269,5 +323,12 @@ if __name__ == "__main__":
     parser.add_argument("--binary", required=True)
     parser.add_argument("--model", type=Path, help="local Qwen3-0.6B directory on a CUDA host")
     parser.add_argument("--kv-events", action="store_true")
+    parser.add_argument("--execution", choices=("batch", "pd", "hicache", "spec"), default="batch")
+    parser.add_argument("--controller", help="checked executable required for pd, hicache and spec")
+    args = parser.parse_args()
+    if args.execution != "batch" and (args.model is None or not args.controller):
+        parser.error("pd, hicache and spec require --model and --controller")
+    if args.execution == "batch" and args.controller:
+        parser.error("--controller requires pd, hicache or spec")
     with TemporaryDirectory() as temp:
-        print(json.dumps(asyncio.run(smoke(parser.parse_args(), Path(temp)))), flush=True)
+        print(json.dumps(asyncio.run(smoke(args, Path(temp)))), flush=True)

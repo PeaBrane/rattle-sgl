@@ -98,8 +98,14 @@ class Serving:
         return {"driver": self.driver.stats(), "forward_batches": self.forward_batches,
                 "max_batch_rows": self.max_batch_rows}
 
+    async def inspect_cache(self, probe):
+        return probe(self.driver)
+
     async def flush(self) -> bool:
-        return not self.active and not self.forward_in_progress and self.driver.flush()
+        if self.active or self.forward_in_progress or not self.driver.flush():
+            return False
+        self.observe(None)
+        return True
 
     def submit(self, request_id: str, tokens: list[int], limit: int) -> Completion | None:
         rid = next(self.next_rid)
@@ -387,7 +393,6 @@ async def flush_cache(request: web.Request) -> web.Response:
     except Exception:
         service.fail()
         return error(503, "serving worker failed")
-    service.observe(None)
     return web.json_response({"flushed": True})
 
 
@@ -506,8 +511,6 @@ def main() -> None:
     if args.execution != "batch":
         if not args.controller or args.batch_size != 1 or args.model == "mock":
             parser.error("single-slot execution requires --controller, --batch-size 1 and Qwen")
-        if args.kv_events:
-            parser.error("the event publisher requires the batched scheduler")
         if args.execution == "hicache":
             args.chunk_size = args.page_size
     elif args.controller:

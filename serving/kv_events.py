@@ -45,10 +45,16 @@ class Prefixes:
         while self.pages > self.limit or len(self.probes) > 64:
             self.pages -= len(self.probes.popitem(last=False)[1])
 
-    def resident(self, driver) -> dict[int, tuple[int | None, tuple[int, ...]]]:
-        # No await between lookups. The trailing token keeps the last page eligible.
+    def probe(self):
+        # Another request can change the candidate set while a model thread
+        # probes the scheduler. Each prefix and its keys are immutable here.
+        candidates = tuple(self.probes.items())
+        return lambda driver: self._resident(driver, candidates)
+
+    def _resident(self, driver, candidates) -> dict[int, tuple[int | None, tuple[int, ...]]]:
+        # The trailing token keeps the last page eligible.
         result = {}
-        for prefix, keys in self.probes.items():
+        for prefix, keys in candidates:
             hit = driver.lookup([*prefix, 0])
             parent = None
             for i, key in enumerate(keys[:hit // self.width]):
@@ -101,11 +107,14 @@ async def publish(service, prefixes, subscription, send):
             if not subscribed:
                 continue
             now = time.monotonic()
-            full = now >= snapshot_at or resets != prefixes.resets
+            generation = prefixes.resets
+            full = now >= snapshot_at or resets != generation
             sample = service.submitted_requests, service.forward_batches, service.failed
             if not full and sample == last_sample and not service.active:
                 continue
-            current = {} if service.failed else prefixes.resident(service.driver)
+            current = {} if service.failed else await service.inspect_cache(prefixes.probe())
+            if current is None or generation != prefixes.resets:
+                continue
             last_sample = sample
             events = changes(previous, current, full)
             if not events:
@@ -113,7 +122,7 @@ async def publish(service, prefixes, subscription, send):
             send(sequence, events)
             sequence += 1
             previous = current
-            resets = prefixes.resets
+            resets = generation
             if full:
                 snapshot_at = now + SNAPSHOT_SECONDS
             failed = False

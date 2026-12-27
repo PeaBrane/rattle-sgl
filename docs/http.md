@@ -37,7 +37,8 @@ and execution statistics describe the last idle state. Enable `--chat`
 for [Chat Completions](chat.md) or `--token-api` for the private
 [token stream](dynamo.md). In HiCache mode the latter also exposes
 `POST /internal/drop_gpu`, which leaves the host tier intact.
-Use the batch worker for [Dynamo KV events](kv-events.md).
+All modes can publish [Dynamo KV events](kv-events.md) for GPU residency.
+Use [local routing](routing.md#live-host-pages) for CPU residency hints.
 
 ## Completions
 
