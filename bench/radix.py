@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
-import math
 import os
 import platform
 import random
@@ -14,6 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from bench.compare import effect, write_json
 from serving.driver import Driver
 
 
@@ -153,22 +153,6 @@ def phase_order(rng, alternative, count):
     return order
 
 
-def median_effect(ratios):
-    values = sorted(ratios)
-    ci95 = None
-    tail = 0
-    for rank in range(len(values) // 2):
-        tail += math.comb(len(values), rank)
-        if 40 * tail > 2**len(values):
-            break
-        ci95 = [values[rank], values[-rank - 1]]
-    return {"median_ratio": statistics.median(values), "median_ratio_ci95": ci95}
-
-
-def write_json(file, data):
-    file.write_text(json.dumps(data, indent=2) + "\n")
-
-
 def summarize(pairs):
     if not pairs:
         return {}
@@ -176,7 +160,7 @@ def summarize(pairs):
         name: {
             "base_median_ns_per_lookup": statistics.median(pair["base"][name] for pair in pairs),
             "other_median_ns_per_lookup": statistics.median(pair["other"][name] for pair in pairs),
-            **median_effect([pair["other"][name] / pair["base"][name] for pair in pairs]),
+            **effect([pair["other"][name] / pair["base"][name] for pair in pairs]),
         }
         for name in pairs[0]["base"]
     }

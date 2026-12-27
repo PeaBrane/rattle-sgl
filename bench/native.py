@@ -51,6 +51,16 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def encode_completion_request(prompt, output_tokens):
+    payload = {**PAYLOAD, "max_tokens": output_tokens, "prompt": prompt}
+    body = json.dumps(payload, separators=(",", ":")).encode("ascii")
+    return body, hashlib.sha256(body).hexdigest()
+
+
+def model_json_hashes(model):
+    return {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(model.glob("*.json"))}
+
+
 def trial_plan(mode):
     aa, ab, requests = PLANS[mode]
     schedule = []
@@ -94,9 +104,8 @@ def workload(tokenizer, mode, pair, count, output_tokens=1):
         require(len(suffix) == 1, f"{pair}: expected one token for {digit!r}")
         prompt = prefix + suffix
         require(encode(prefix_text + digit) == prompt, f"{pair}: unstable suffix {digit!r}")
-        payload = {**PAYLOAD, "max_tokens": output_tokens, "prompt": prompt}
-        body = json.dumps(payload, separators=(",", ":")).encode("ascii")
-        queries.append(Query(digit, suffix[0], body, hashlib.sha256(body).hexdigest()))
+        body, sha = encode_completion_request(prompt, output_tokens)
+        queries.append(Query(digit, suffix[0], body, sha))
     require(len({query.token for query in queries}) == len(queries), f"{pair}: duplicate suffix IDs")
     rng.shuffle(queries)
     sequence = [queries[index % len(queries)] for index in range(WARMUP_REQUESTS + count)]
@@ -160,9 +169,7 @@ def extraction(tokenizer, mode, pair, count, output_tokens):
         key = tuple(prompt[shared:shared + 16])
         require(key not in used, "ticket shares an unexpected page")
         used.add(key)
-        body = json.dumps({**PAYLOAD, "max_tokens": output_tokens, "prompt": prompt},
-                          separators=(",", ":")).encode("ascii")
-        sha = hashlib.sha256(body).hexdigest()
+        body, sha = encode_completion_request(prompt, output_tokens)
         sequence.append(Query(suffix, None, body, sha, len(prompt), shared, answer))
         records.append({"suffix": suffix, "answer": answer, "sha256": sha, "tokens": len(prompt)})
     return {"pair": pair, "prefix_text": context, "prefix_token_ids": prefix,
@@ -249,6 +256,14 @@ def completion(connection, query, trace, epoch_ns):
     return trace["response"]
 
 
+def flush_cache(connection, result):
+    connection.request("POST", "/flush_cache?timeout=3")
+    with connection.getresponse() as response:
+        result["flush_status"] = response.status
+        response.read()
+        require(response.status == 200, "A/A cache flush failed")
+
+
 def trial(clients, plan, name, sequence, epoch_ns, output_tokens):
     connection = clients["candidate" if name == "candidate" else "base"]
     # Two intervening arms can exceed the other server's idle timeout.
@@ -261,11 +276,7 @@ def trial(clients, plan, name, sequence, epoch_ns, output_tokens):
     seen = {}
     try:
         if sequence[0].answer is not None and plan["phase"] == "aa" and result["arm_position"] == 1:
-            connection.request("POST", "/flush_cache?timeout=3")
-            with connection.getresponse() as response:
-                result["flush_status"] = response.status
-                response.read()
-                require(response.status == 200, "A/A cache flush failed")
+            flush_cache(connection, result)
         before = take_metrics(monitor)
         result["metrics_before"] = before
         for index, query in enumerate(sequence):
@@ -396,10 +407,7 @@ def run(tokenizer, model, out, mode, ports=PORTS, *, output_tokens=1, tickets=Fa
         "cache_control": "Unique inbox per pair, flush between A/A arms." if tickets else "Each pair has its own prefix. Both arms prime and warm its same requests; "
                          "there is no reset. Rattle metrics are sampled after every POST on both arms.",
         "model_dir": str(model),
-        "model_json_sha256": {
-            file.name: hashlib.sha256(file.read_bytes()).hexdigest()
-            for file in sorted(model.glob("*.json"))
-        },
+        "model_json_sha256": model_json_hashes(model),
         "client": {"platform": platform.platform(), "python": sys.version},
     })
     pairs = []

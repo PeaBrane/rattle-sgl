@@ -3,9 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
-import hashlib
 from http.client import HTTPConnection
-import json
 from pathlib import Path
 import random
 import statistics
@@ -15,7 +13,8 @@ import time
 from bench.compare import append_jsonl, order_for, p95, write_json
 from bench.native import (
     EXPECTED_ERRORS, HOST, PAYLOAD, PLANS, PORTS, Query, WARMUP_REQUESTS,
-    check_completion, completion, require, summarize, take_metrics,
+    check_completion, completion, encode_completion_request, flush_cache,
+    model_json_hashes, require, summarize, take_metrics,
 )
 
 
@@ -107,8 +106,7 @@ def workload(tokenizer, mailbox, plan):
         answer_ids = encode(message)[:budget]
         answer = tokenizer.decode(answer_ids, clean_up_tokenization_spaces=False)
         require(len(answer_ids) == budget and message.startswith(answer), "invalid clean-message answer key")
-        body = json.dumps({**PAYLOAD, "max_tokens": budget, "prompt": prompt}, separators=(",", ":")).encode()
-        sha = hashlib.sha256(body).hexdigest()
+        body, sha = encode_completion_request(prompt, budget)
         queries.append(Query(suffix, None, body, sha, len(prompt), shared, answer))
         requests.append(dict(suffix=suffix, answer=answer, answer_ids=answer_ids, sha256=sha,
                              suffix_ids=prompt[len(prefix):], tokens=len(prompt)))
@@ -175,11 +173,7 @@ def trial(plan, arm, queries, epoch, ports):
                            for _ in range(plan["clients"])]
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=plan["clients"]))
             if plan["phase"] == "aa" and result["arm_position"] == 1:
-                connections[0].request("POST", "/flush_cache?timeout=3")
-                with connections[0].getresponse() as response:
-                    result["flush_status"] = response.status
-                    response.read()
-                    require(response.status == 200, "A/A cache flush failed")
+                flush_cache(connections[0], result)
             before = result["metrics_before"] = stats()
             for stage, group in (("prime", queries[:1]), ("warmup", queries[1:1 + WARMUP_REQUESTS]),
                                  ("timed", queries[1 + WARMUP_REQUESTS:])):
@@ -201,7 +195,7 @@ def run(tokenizer, model, out, ports=PORTS, *, smoke=False):
     plans = schedule(smoke)
     write_json(out / "manifest.json", dict(
         mode="pilot", smoke=smoke, workload=SEED, schedule=plans, model_dir=str(model),
-        model_json_sha256={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(model.glob("*.json"))},
+        model_json_sha256=model_json_hashes(model),
         endpoints={name: f"http://{HOST}:{port}" for name, port in ports.items()},
         payload={k: v for k, v in PAYLOAD.items() if k != "max_tokens"},
         prime_requests_per_arm=1, warmup_requests_per_arm=WARMUP_REQUESTS, timed_requests_per_arm=TIMED,
