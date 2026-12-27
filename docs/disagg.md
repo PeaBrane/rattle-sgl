@@ -101,8 +101,8 @@ worker `d9ffa4ca32a1`, the one-round comparison passed with independent
 schedules. Each arm served nine requests, including one cancellation,
 and acknowledged 16 forward and eight reverse transfers. In the five-round
 attempt, the two **Python controls** disagreed on token 11 of request 17
-before the native arm started. That test remains inconclusive. The cause
-of the divergence is unknown. Both outcomes are recorded in `moon9GpuH`.
+before the native arm started. Both outcomes are recorded in `moon9GpuH`.
+The original runs did not capture their exact batch layouts.
 
 The [batch replay](../tests/pd_replay.py) tests a narrower question.
 During live native serving it records each complete reply before exposing
@@ -122,6 +122,24 @@ references matched all 338 replies byte for byte. The transfers covered
 followed by successful recovery. The host finished with no active requests,
 queued work, pins, commitments or in-flight tickets. The four-lane
 capture also runs with checksum workers in [CI](build.md#continuous-integration).
+
+### Sensitivity to batch layout
+
+A [single-L4 diagnostic](../tests/batch_sensitivity.py) teacher-forced
+request 17 through the same Qwen worker with transfers disabled. It kept
+the prompt, preceding output and prefix builders fixed. Schedule A came
+from the five-round native tape. B reconstructs a possible ordering from
+earlier transfer tickets. The first ten greedy tokens agreed. Logits and
+KV first differed after 54 input positions. At output 11, A chose token
+25 and B chose 57960. Each schedule repeated exactly in A/B/B/A order.
+BF16 Transformers eager attention on the full prefix preferred 25 by
+0.125 logit over 57960.
+
+Batch layout alone can reproduce the split. This leaves the original
+cause open because B was inferred. Use `--diagnose-pd` with
+[device parity](../tests/device_parity.py) to capture two independent
+reference schedules and replay each against a fresh worker. Preserve
+failed comparisons separately from fixed-schedule replay.
 
 ### Two-L4 validation with the Python reference worker
 

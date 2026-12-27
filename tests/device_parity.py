@@ -144,6 +144,8 @@ def server(args, report, name):
             assert len(set(ports)) == count and all(0 < p < 65536 for p in ports), ports
             if args.replay_pd:
                 stack.enter_context(pd_replay.record(ports, report))
+            elif args.diagnose_pd:
+                stack.enter_context(pd_replay.record(ports, arm))
             gate = stack.enter_context(watch_lanes(ports, arm, args.model == "mock", args.mode == "pd"))
             host = stack.enter_context(child(args.binary, flag, "0", *map(str, ports), "--kv-events"))
             reactor.TIMEOUT = 500
@@ -357,6 +359,48 @@ def save(args, report):
     tmp.replace(args.report)
 
 
+def diagnose_pd(args, report, encode, tickets):
+    """Two independent Python schedules, then one fresh serialized replay per schedule."""
+    checks, arms = report["checks"], report["arms"]
+    for name in ("control", "python"):
+        report["stage"] = f"capture {name} split"
+        save(args, report)
+        with server(args, report, name) as (port, arm, gate):
+            exercise(args, encode, tickets, port, arm, gate)
+            arm["final"] = idle(port, arm, args.mode)
+        pd_replay.summarize(arm)
+    checks["mechanism"] = checks["drain"] = checks["cancellation_recovery"] = True
+    difference = report["first_difference"] = pd_replay.first_difference(arms["control"], arms["python"])
+    for name, other in (("control", "python"), ("python", "control")):
+        report["stage"] = f"replay {name} split"
+        arm = arms[name]
+        outcome = arm["reference_replay"] = {}
+        margin = None
+        if args.pd_margins and difference:
+            target = difference[name]
+            margin = outcome["margin"] = dict(
+                index=target["index"], row=target["row"], ticket=target["ticket"],
+                observed=target["token"], other=difference[other]["token"],
+            )
+        save(args, report)
+        try:
+            pd_replay.replay(args.model, arm, margin=margin)
+        except pd_replay.ReplayMismatch as exc:
+            outcome["first_mismatch"] = exc.detail
+        except Exception as exc:
+            # A failed reference must not discard the other schedule or obscure live divergence.
+            outcome["error"] = repr(exc)
+        else:
+            checks[f"{name}_replay"] = True
+            outcome["matched_batches"] = len(arm["batches"])
+        save(args, report)
+    report["stage"] = "independent Python controls"
+    exact(args, arms["control"])
+    exact(args, arms["python"], arms["control"])
+    checks["control_repeat"] = True
+    report["stage"] = "verify both reference replays"
+
+
 def run(args, report):
     if args.model == "mock":
         tokenizer = MockTokenizer()
@@ -377,6 +421,9 @@ def run(args, report):
     report["soak_workload"], queries = native.extraction(tokenizer, "pilot", "soak", args.rounds, 8)
     tickets = queries[native.WARMUP_REQUESTS:]
     assert len(tickets) == args.rounds
+    if args.diagnose_pd:
+        diagnose_pd(args, report, encode, tickets)
+        return
     if args.replay_pd:
         report["stage"] = "capture native split"
         with server(args, report, "native") as (port, candidate, gate):
@@ -451,30 +498,50 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--worker", type=Path)
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=MODES, required=True)
-    parser.add_argument("--replay-pd", action="store_true",
-                        help="compare split worker replies on one captured schedule")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--replay-pd", action="store_true",
+                       help="compare split worker replies on one captured schedule")
+    split.add_argument("--diagnose-pd", action="store_true",
+                       help="capture two independent Python controls and replay each on fresh pools")
+    parser.add_argument("--pd-margins", action="store_true",
+                        help="measure logits at the first divergent token during diagnostic Qwen replays")
     parser.add_argument("--rounds", type=int, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
-    if args.replay_pd and args.mode != "pd":
-        parser.error("--replay-pd requires --mode pd")
+    if (args.replay_pd or args.diagnose_pd) and args.mode != "pd":
+        parser.error("split replay and diagnostics require --mode pd")
+    if args.pd_margins and (not args.diagnose_pd or args.model == "mock"):
+        parser.error("--pd-margins requires --diagnose-pd and a real model")
+    if not args.worker and not args.diagnose_pd:
+        parser.error("--worker required outside --diagnose-pd")
     if not __debug__ or args.rounds < 1:
         parser.error("assertions and at least one round required")
-    args.binary, args.worker = args.binary.resolve(), args.worker.resolve()
+    args.binary = args.binary.resolve()
+    if args.worker:
+        args.worker = args.worker.resolve()
     args.report.parent.mkdir(parents=True, exist_ok=True)
     orders = order_for("device-v1", ("python", "native"), args.rounds * 2) if args.mode == "compute" else []
     checks = dict.fromkeys(("control_repeat", "mechanism", "cancellation_recovery", "parity", "drain"), False)
+    if args.diagnose_pd:
+        del checks["parity"]
+        checks.update(control_replay=False, python_replay=False)
     if orders:
         checks["balanced_benchmark"] = False
     report = dict(run_id=uuid4().hex, mode=args.mode, rounds=args.rounds, model=args.model,
                   scope="checksum" if args.model == "mock" else "Qwen3-0.6B device migration",
                   replay_pd=args.replay_pd, orders=orders, checks=checks, arms={}, exit_code=None)
+    files = [args.binary, Path(__file__)]
+    if args.diagnose_pd:
+        report.update(diagnose_pd=True, pd_margins=args.pd_margins,
+                      scope="checksum" if args.model == "mock" else "Qwen3-0.6B Python split repeatability")
+        files.append(Path(pd_replay.__file__))
+    else:
+        files.append(args.worker)
     try:
-        report["sha256"] = {str(file): hashlib.sha256(file.read_bytes()).hexdigest()
-                            for file in (args.binary, args.worker, Path(__file__))}
+        report["sha256"] = {str(file): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
         run(args, report)
         assert all(checks.values()), checks
         report.update(exit_code=0, stage="complete")
