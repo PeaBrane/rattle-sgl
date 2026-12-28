@@ -99,7 +99,10 @@ check_rejection() {
         END { if (changed != 1) exit 1 }
     ' "$scratch/$label.orig" > "$file" || die "$label needs exactly one matching source line"
     run_bazel "$label" "${9:-//pilot/serving:sgl}"
-    (( bazel_exit == 1 )) || die "$label returned $bazel_exit, expected a failed proof"
+    if (( bazel_exit != 1 )); then
+        tail -n 40 "$out/$label.log" >&2
+        die "$label returned $bazel_exit, expected a failed proof"
+    fi
 
     # A different error (including malformed source) is not evidence for this control.
     awk -v fn="$function_name" -v goal="$goal" -v caller="${7-}" -v extra="${8-}" '
@@ -112,7 +115,10 @@ check_rejection() {
         expected && $1 == "goal" && $2 == goal "," { found = 1 }
         propagated && $1 == "goal" && $2 == extra "," { also = 1 }
         END { exit !(theorem && found && (caller == "" ? errors == 1 : errors == 2 && also)) }
-    ' "$out/$label.log" || die "$label expected $function_name $goal, see $out/$label.log"
+    ' "$out/$label.log" || {
+        tail -n 80 "$out/$label.log" >&2
+        die "$label expected $function_name $goal, see $out/$label.log"
+    }
     cp -- "$scratch/$label.orig" "$file"
     printf 'Rejected %s at %s %s\n' "$label" "$function_name" "$goal"
 }

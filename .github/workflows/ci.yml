@@ -3,14 +3,18 @@ name: Serving CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['README.md', 'docs/**', 'notes/**']
   pull_request:
+    paths-ignore: ['README.md', 'docs/**', 'notes/**']
+  schedule:
+    - cron: '23 9 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: serving-${{ github.workflow }}-${{ github.ref }}
+  group: serving-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -19,6 +23,42 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  demo:
+    name: Offline chat and release checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - run: node --test demo/*.test.mjs
+      - run: |
+          uv venv --python 3.12 --no-python-downloads .venv
+          uv pip install --python .venv/bin/python starlette==1.11.2 huggingface-hub==2.8.0
+          .venv/bin/python -B -m unittest demo.test_lifecycle demo.test_publish
+
+  mutations:
+    name: Reject broken scheduler proofs
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools zstd libclang-dev
+          tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-controls" --mutations
+      - if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/rattle-sgl-controls"
+
   device:
     name: Native device and adapters
     runs-on: ubuntu-24.04
@@ -54,7 +94,7 @@ jobs:
   checked:
     name: Rattle verdict and CPU end-to-end
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -67,8 +107,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools zstd libclang-dev protobuf-compiler
-      - name: Check the verdict, run adversarial histories and serve with mock devices
-        run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked"
+      - name: Check host and protocol verdicts, adversarial histories and mock devices
+        timeout-minutes: 45
+        run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
       - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -82,10 +123,35 @@ jobs:
           "${frontend[@]}" --qwen3-tools
           checked="$RUNNER_TEMP/rattle-sgl-checked"
           engine=("$checked/checked/sgl" "$checked/protocols/route")
-          .venv/bin/python -B -m tests.local_index "${engine[@]}" --frontend native/frontend/target/debug/rattle-dynamo
-          .venv/bin/python -B -m tests.peer_cache "$checked/checked/sgl" "$checked/mock-executor" \
+          timeout -k 10s 180s .venv/bin/python -B -m tests.local_index "${engine[@]}" --frontend native/frontend/target/debug/rattle-dynamo
+          timeout -k 10s 180s .venv/bin/python -B -m tests.peer_cache "$checked/checked/sgl" "$checked/mock-executor" \
             "$checked/protocols/route" --frontend native/frontend/target/debug/rattle-dynamo
           .venv/bin/python -B -m native.frontend.tests.indexed_tools "${engine[@]}" native/frontend/target/debug/rattle-dynamo
+      - name: Sweep new split-peer schedules and replay independent PD controls
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 8
+        run: |
+          checked="$RUNNER_TEMP/rattle-sgl-checked"
+          .venv/bin/python -B -u -m tests.peer_faults "$checked/checked/sgl" "$checked/mock-executor" \
+            --start "$((GITHUB_RUN_NUMBER * 96))" --seeds 96
+          .venv/bin/python -B -m tests.device_parity --binary "$checked/checked/sgl" --model mock --mode pd \
+            --diagnose-pd --rounds 5 --report "$checked/pd-diagnostic.json"
+      - name: Verify registration, KV events and disconnects with stock Dynamo
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 35
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          RUSTFLAGS: --cfg tokio_unstable
+          CARGO_BUILD_JOBS: "3"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          HF_HUB_OFFLINE: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends cmake clang pkg-config libssl-dev libudev-dev
+          cargo test --locked --manifest-path native/worker/Cargo.toml
+          cargo build --locked --manifest-path native/worker/Cargo.toml
+          uv pip install --python .venv/bin/python ai-dynamo==1.8.0 ai-dynamo-runtime==1.8.0
+          timeout -k 10s 240s .venv/bin/python -B -m tests.dynamo_native \
+            --binary "$RUNNER_TEMP/rattle-sgl-checked/checked/sgl" --worker native/worker/target/debug/rattle-worker
       - name: Remove the temporary build and reports
         if: always()
         run: rm -rf -- "${RUNNER_TEMP:?}/rattle-sgl-checked"

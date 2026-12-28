@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Build and exercise the checked scheduler and routing index on an x86-64 Linux runner.
+# Exercise the checked scheduler and protocol binaries on x86-64 Linux.
 set -euo pipefail
 umask 077
 unset CDPATH PYTHONOPTIMIZE
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-[[ $# == 1 && $1 != -* ]] || die "usage: $0 NEW_OUTPUT_DIRECTORY"
+usage="usage: $0 NEW_OUTPUT_DIRECTORY [--frontend-follows|--mutations]"
+[[ $# -ge 1 && $# -le 2 && $1 != -* ]] || die "$usage"
+suite_option=${2:-}
+case $suite_option in ''|--frontend-follows|--mutations) ;; *) die "$usage" ;; esac
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "x86-64 Linux required"
 grep -qw avx2 /proc/cpuinfo || die "AVX2 required by the pinned Rattle compiler"
-for program in curl git musl-gcc rustup uv zstd; do
+for program in curl git musl-gcc rustup zstd; do
     command -v "$program" >/dev/null || die "missing runner dependency: $program"
 done
 
@@ -51,7 +54,13 @@ rust_version=1.90.0
 rustup toolchain install "$rust_version" --profile minimal --no-self-update --target x86_64-unknown-linux-musl
 export RUSTUP_TOOLCHAIN="$rust_version"
 
-# build.sh verifies the installed compiler and Bazel digests before use.
+# Both build paths verify the installed compiler and Bazel digests.
+if [[ $suite_option == --mutations ]]; then
+    tools/mutations.sh "$upstream" "$out/controls"
+    (cd "$out/controls" && sha256sum --check outputs.sha256)
+    exit 0
+fi
+
 if ! tools/build.sh "$upstream" "$out/checked"; then
     if [[ -f $out/checked/build.log ]]; then
         tail -n 80 "$out/checked/build.log" >&2
@@ -61,7 +70,8 @@ fi
 (cd "$out/checked" && sha256sum --check outputs.sha256)
 binary=$out/checked/sgl
 
-if ! RATTLE_ROUTE_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" route; then
+if ! RATTLE_ROUTE_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" \
+    route pd hicache spec ranks delta dsa; then
     for log in "$out/protocols/"*.log; do
         if [[ -f $log ]]; then tail -n 80 "$log" >&2; fi
     done
@@ -90,7 +100,8 @@ run_case() {
 
 run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources tests.scale
 run_case route-index -m protocols.route.test_index "$route"
-run_case local-index -m tests.local_index "$binary" "$route"
+run_case spec-batch -m tests.spec_batch "$binary" "$out/protocols/spec"
+run_case delta-guard -m tests.delta_guard_smoke "$out/protocols/delta"
 run_case crtc -m tests.crtc "$route"
 run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
 for suite in peer_interleave reactor reactor_worker pd_reactor tier_reactor tier_pressure tp_reactor modes_ledger; do
@@ -103,8 +114,13 @@ done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
 run_case pd-lazy -m tests.pd_lazy --binary "$binary"
-run_case peer-cache -m tests.peer_cache "$binary" "$worker" "$route"
+# The --frontend variants include all base cases as well as HTTP clients.
+if [[ $suite_option != --frontend-follows ]]; then
+    run_case local-index -m tests.local_index "$binary" "$route"
+    run_case peer-cache -m tests.peer_cache "$binary" "$worker" "$route"
+fi
 run_case split-peer -m tests.split_peer "$binary" "$worker"
+run_case peer-faults -m tests.peer_faults "$binary" "$worker"
 for mode in peer pd; do
     run_case "reuse-$mode" -m tests.reuse_parity --binary "$binary" --worker "$worker" \
         --model mock --mode "$mode" --report "$out/reuse-$mode.json"
@@ -117,5 +133,3 @@ done
 run_case pd-replay -m tests.device_parity --binary "$binary" --worker "$worker" \
     --model mock --mode pd --replay-pd --rounds 5 --report "$out/pd-replay.json"
 run_case trace-faults -m tests.trace_faults "$out/pd-replay.json"
-run_case pd-diagnostic -m tests.device_parity --binary "$binary" --model mock --mode pd \
-    --diagnose-pd --rounds 5 --report "$out/pd-diagnostic.json"

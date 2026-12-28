@@ -2,15 +2,21 @@
 
 ## Continuous integration
 
-[Serving CI](../.github/workflows/ci.yml) runs on pushes to `main`, pull
-requests and manual dispatch. It uses standard Ubuntu x86-64 runners with
-read-only repository access. No job needs a cloud token, model weights,
-an accelerator or a deployment. Temporary build products and reports
-stay on the disposable runner. Test output is in the Actions log.
+[Serving CI](../.github/workflows/ci.yml) runs on pushes to `main` and pull
+requests, skipping changes confined to the root README, `docs/` and `notes/`.
+It uses standard Ubuntu x86-64 runners with read-only repository access.
+No job calls Modal, downloads model weights, needs a GPU or deploys a Space.
+Build products and reports stay on the disposable runner. Test output is
+in the Actions log.
 
 * The device job runs the CUDA driver double, transfer and protocol tests.
   It also links the GPU and NIXL variants. Linking checks the build only.
-* The end-to-end job verifies the executable against the Rattle verdict.
+* [Offline chat tests](../demo/README.md) check Markdown, the simulated
+  visitor handshake, disconnects, recovery and the release allowlist.
+  They cannot establish live visitor quota attribution.
+* The end-to-end job verifies the host and all seven standalone protocol
+  binaries against their Rattle verdicts. It checks speculative batch
+  settlement and joint KV/recurrent checkpoint recovery on CPU.
   It exercises the scheduler and loopback HTTP server, holds real CPU
   worker replies across Stop, compares four executor modes against their
   checksum references, rejects five replay corruptions, checks peer and
@@ -20,11 +26,36 @@ stay on the disposable runner. Test output is in the Actions log.
   eager reverse copies. The [hardware checks](device.md#reproduce-the-checks)
   remain separate.
 
+The [split probe](../tests/split_peer.py) checks exact token spans and caps
+the number of worker batches per lane on its fixed serial trace. Fragmenting
+a transfer can exceed the budget even if the output is identical. These
+counts measure logical work. They say nothing about GPU launch times.
+
+[Peer fault tests](../tests/peer_faults.py) run seeds 0–11. Each seed holds
+a peer import and a decode restore or cross-worker copy. The test stops
+one request, releases replies in a controlled order and checks the survivor
+against cold recomputation. It drops GPU hits and retries both histories
+with stale donor hints, then checks retirement and drain.
+
+Nightly at 09:23 UTC and on manual dispatch, the same workflow adds
+96 seeds starting at 96 times the workflow run number, an independent
+prefill/decode diagnostic replay, and the [stock Dynamo test](dynamo.md#build-and-verify-on-linux)
+with a mock device. A parallel job runs all [scheduler mutations](#replay-negative-controls)
+and rechecks the restored binary. The routing cleanup mutation runs on
+every build.
+
 On a fresh Ubuntu 24.04 x86-64 runner with AVX2, Git, curl, rustup, uv,
 Python 3.12, musl-tools and zstd, reproduce the scheduler and mock tests
 with `tools/ci_checked.sh /path/to/new-output`. The script verifies
 the toolchain pins below. For frontend dependencies and commands, see
-[the frontend tests](native.md#run-the-cpu-test).
+[the frontend tests](native.md#run-the-cpu-test). Replace `N` with the seed
+printed by a failing run to replay one schedule.
+
+```bash
+out=/path/to/new-output
+.venv/bin/python -B -m tests.peer_faults "$out/checked/sgl" "$out/mock-executor" --start N --seeds 1
+tools/ci_checked.sh /path/to/new-controls --mutations
+```
 
 ## Local build
 
