@@ -154,6 +154,9 @@ syntax error, wrong goal or unexpected success fails the run.
 
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
+| Ignore the detached spill row identity | `tier_gate-writeback` | `returns-clause-fenced` |
+| Restore through the last token on decode | `tier_gate-onboard` | `returns-clause-accepted` |
+| Allow short local append after a P chunk | `schedule-plan` | `returns-clause-append` |
 | Skip the handoff after prefill-side work | `schedule-handover` | `returns-clause-queued` |
 | Forward a final restore without a prediction | `schedule-handover` | `returns-clause-no_placeholder` |
 | Publish an imported page after Stop | `peer_gate-settle` | `returns-clause-publication` |

@@ -93,7 +93,53 @@ the hint and verify cache use and output separately.
 
 ### Peer HiCache through separate prefill and decode processes
 
-The [combined probe](../tests/split_peer.py) ran with the checked Linux
+#### Independent prefill and decode CPU tiers
+
+One [paired run](../tests/split_peer.py) on two NVIDIA L4s used BF16
+Qwen3-0.6B at `c1899de289a04d12100db370d81485cdf75e47ca`, checked
+Linux host `41f199d01bbe` and native worker `d427d7cdac28` (SHA-256
+prefixes). P and D had different GPU UUID masks. Both devices showed
+activity. The container reported a shared PID, so the device samples
+alone cannot attribute work to individual processes.
+
+All ten comparisons matched token for token. Seven compared the split
+worker with the ordinary peer worker, and one repeated a warm prefix
+after GPU eviction on the split worker. Those eight covered 68 output
+IDs. The other two compared a cold prompt with its CPU repeat and a
+fresh peer's eight-token reply with the cold reference after importing
+one page completed on D. The probe supplied peer hints directly.
+
+| Prompt | Reused GPU positions | Restored from D host | New prompt positions on P | D→P | P→D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 21 tokens, short append on D | 0 | 16 | 0 | 0 | 0 |
+| 65 tokens, mixed hit | 16 | 16 | 33 | 16 | 33 |
+
+The short append computed five prompt positions on D. Across the full
+trace, both workers counted 590 P→D and 48 D→P positions, or 67,665,920
+and 5,505,024 bytes respectively. These counters exclude host exports.
+D spilled four pages and restored two. Stop during a held P→D receipt
+kept one pin and ten committed pages until the reply. Pins, commitments,
+pending copies and stale replies all ended at zero.
+
+The [CPU tests](../tests/peer_cache.py) additionally exercise distinct
+split donor and receiver pairs, concurrent P and D spills, a cancelled
+D restore and pressure. Holding the first spill reply let two successive
+ten-page extensions reach the eight-lease bound in separate rounds.
+Four optional spills were skipped. During the second round drain waited on 18 pinned
+pages, including ten ancestors. The [new negative controls](../docs/build.md#replay-negative-controls)
+rejected a mismatched spill identity, a terminal D restore and an
+illegal short append. These checks cover specific decisions and traces.
+They establish no general throughput, overlap or deadlock guarantee.
+
+Evidence under `control/tiers14` includes `proofB`, `controlsA`,
+`proofRouteA`, `linuxA/tiers.json`, `gpuA/unified.json` and `evidence.log`.
+The controls preceded a private lane handshake version bump. All checked
+module inputs were identical. The campaign log is at
+`2026/December/26/rattle-sgl-20261226-worklog.md` in the private vault.
+
+#### Earlier prefill-only CPU tier
+
+The [original probe](https://github.com/PeaBrane/rattle-sgl/blob/a2e257399a4821af20b1b8a8e2cab77d709d4b1f/tests/split_peer.py) ran with the checked Linux
 host `52ba99776f6c`, Rust executor `d91707875f48` and BF16 Qwen3-0.6B
 at `c1899de289a04d12100db370d81485cdf75e47ca` on a two-L4 allocation.
 The donor, prefill and decode executors ran in three processes. The

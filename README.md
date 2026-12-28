@@ -92,8 +92,11 @@ for changes from the retired Python server.
 
 The [checked dispatch function](src/schedule.rt) selects the next action for
 each row in the shared request loop. With [`--serve-split-peer`](docs/disagg.md#cross-process-peer-hicache),
-one scheduler coordinates separate prefill and decode processes. Prefill
-can restore a peer's prefix, compute the suffix and hand the KV to decode.
+one scheduler coordinates separate prefill and decode processes. Each
+has a host cache. Decode can restore its own pages and handle short appends.
+For longer prompts, prefill can reuse local or peer pages, compute the
+suffix and hand the new KV to decode. Optional writebacks can finish after
+the response while the scheduler retains their page pins.
 The native worker embeds a Python/PyTorch
 model for weights, tensors, CUDA graphs and forward execution. Python device
 adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),

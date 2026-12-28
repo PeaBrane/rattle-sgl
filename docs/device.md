@@ -30,7 +30,7 @@ paired processes after drain or failure.
 | [spec](spec-native.md) | `--serve-spec` | forward and scrub | One GPU |
 | [pd](disagg.md) | `--serve-pd` (lazy), `--serve-pd-eager` (eager) | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
 | [peer](hicache.md#peer-kv-pulls) | `--serve-peer` with `--route-epoch` and `--peer-domain` | forward, spill, restore, pull, export | One GPU and pinned host memory per replica |
-| [prefill + decode](disagg.md#cross-process-peer-hicache) | `--serve-split-peer` with `--route-epoch` and `--peer-domain` | seven prefill ports, then decode forward | Separate single-GPU processes on one host, with HiCache on prefill |
+| [prefill + decode](disagg.md#cross-process-peer-hicache) | `--serve-split-peer` with `--route-epoch` and `--peer-domain` | seven prefill ports, then decode forward, spill and restore | Separate single-GPU processes on one host, each with HiCache |
 
 Peer mode also requires `--peer-listen IP:PORT` on the executor.
 Configure donors with `--peer HOSTPORT=IP:PORT`.

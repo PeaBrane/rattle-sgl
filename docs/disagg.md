@@ -103,15 +103,17 @@ or a throughput advantage.
 
 Use `--serve-split-peer` for a replica with separate prefill (P) and decode
 (D) executors on one machine. The [frontend](local-index.md#peer-routing)
-routes to one token host. P owns the CPU tier and can fetch from, or
-donate to, ordinary peer replicas and other split replicas. D owns the
-published GPU prefix. One Rattle scheduler grants the same logical page
-numbers in both GPU pools.
+routes to one token host. P and D each own a 512-page CPU arena. For
+BF16 Qwen3-0.6B that costs 896 MiB of pinned host memory per arena plus
+staging. D owns the published GPU prefix. One Rattle scheduler grants
+the same logical page numbers in both GPU pools. Upgrade the host and
+both workers together. The private handshake uses `SPKV0002` between
+workers and a new lane magic starting at `0x53500201` on the host.
 
 Start these processes in order in separate terminals. Use `MODEL=mock`
 for a CPU run. For Qwen3-0.6B use a [GPU worker](device.md#qwen3-06b-on-linux)
-and one immutable model directory. Substitute the two ports printed
-by decode as `D` and `TRANSFER`. Only P connects to `TRANSFER`. The other
+and one immutable model directory. Decode prints four ports in order,
+`D`, `TRANSFER`, `D_SPILL` and `D_RESTORE`. Only P connects to `TRANSFER`. The other
 seven variables come from P's banner in order. The example accepts a
 [donor](hicache.md#peer-kv-pulls) at token port 9011 with data port 9211.
 Omit `--peer` to run without a donor.
@@ -121,24 +123,44 @@ CUDA_VISIBLE_DEVICES=1 "$DEVICE" --mode decode --model "$MODEL"
 CUDA_VISIBLE_DEVICES=0 "$DEVICE" --mode prefill --model "$MODEL" \
     --decode-port "$TRANSFER" --peer-listen 127.0.0.1:9212 --peer 9011=127.0.0.1:9211
 "$BINARY" --serve-split-peer 9012 "$P" "$PD" "$DP" "$SPILL" "$RESTORE" \
-    "$IMPORT" "$EXPORT" "$D" --route-epoch 1 --peer-domain 7
+    "$IMPORT" "$EXPORT" "$D" "$D_SPILL" "$D_RESTORE" --route-epoch 1 --peer-domain 7
 ```
 
-1. The host checks the local prefix and treats the router's donor range
-   as a hint. A failed peer fetch falls back to local work. As in lazy
-   split serving, a short append may stay on D. A long extension first
-   pulls any missing D-only history back to P.
-2. P restores whole 16-token pages with an exact prefix match. P computes
-   the remaining prompt in page-sized chunks and spills newly completed
-   pages. A restore always leaves at least one token to compute logits.
-3. Each restored or computed span gets a fresh P→D ticket. The scheduler
-   waits for its matching receipt before committing the span. Stop can
-   close the stream immediately. In-flight work keeps its pins until the
-   matching quiescent receipt. D-only completions stay local until needed.
+1. The router scores one contiguous local GPU plus CPU prefix, then one
+   contiguous range from one donor. A gap stops the walk. The worker
+   checks each full 16-token page against the exact token prefix. A new
+   local hit wins over a donor hint. A failed fetch clears the hint.
+   At least one prompt token remains for logits.
+2. D restores its own CPU hits directly to GPU. At admission or after a
+   D restore, an uncontended append of up to 16 tokens may run entirely
+   on D. For a longer extension P pulls only the missing D-only pages.
+   P can restore its own CPU images or import pages through its peer link.
+3. Each P restore or compute span gets a fresh P→D ticket. The scheduler
+   waits for D's matching receipt before committing the span. Stop prevents
+   new output commits. Already queued frames can still reach the client
+   before the cancellation event. In-flight work retains its pins until
+   the matching quiescent receipt.
+4. After publication the side completing a full page can spill it. Each
+   side holds at most eight detached leases, including queued copies.
+   A lease pins the published path through that page to keep its ancestors
+   out of the eviction budget. It reserves no future pages. A full queue
+   skips optional work. Drain and `/drop_gpu` account for both queues.
+   The old spill and restore counters cover P. D counters use `decode_`.
+   `spill_skips` counts capacity skips, excluding duplicate or private pages.
+
+The donor and final D can differ. A split donor can export either CPU
+arena through P. It releases the host read pin once the bytes have been
+staged privately, with no reservation for a possible return. A detached
+GPU-only donor page is ineligible for export. The receiving P/D pair is
+fixed at admission and funds its own table through the handoff. Late
+rebinding to a third decode worker would require another admission and
+prefix check. The current scheduler does not perform that migration.
 
 The [Rust link](../native/device/src/split/transfer.rs) carries exact KV
 ranges through pinned host staging and ordered loopback TCP. Both copy
-directions share the link. Each frame is bounded to 64 MiB of payload.
+directions and D host exports share the link. Each frame is bounded to
+64 MiB of payload. A peer may time out behind another transfer. A donor
+export counts local staging and cannot establish successful remote use.
 The two workers check layout and encoding, share a fresh incarnation and
 echo the sequence, direction and exact ranges after the D-side fence.
 The host waits for both sides. Losing the P/D link invalidates the pair.
@@ -146,7 +168,7 @@ Restart with fresh pools. The launcher must ensure identical weights,
 configuration, KV semantics and a trusted network. The incarnation cannot
 authenticate a worker or distinguish two same-shaped checkpoints.
 
-The [checked handover](../src/schedule.rt) and [single-row trace](../src/handoff.rt)
+The [checked planner](../src/schedule.rt) and [single-row trace](../src/handoff.rt)
 cover the final P-side ticket, copy selection, late completion and
 retirement on a funded span. They assume an accepted tier receipt,
 no intervening table edits and truthful physical completion. The live
@@ -154,10 +176,17 @@ host still binds the row, span, prefix and residency to those decisions.
 The wire, adapters, CUDA execution and progress of other requests remain
 outside that proof.
 
-Run the [three-executor probe](../tests/split_peer.py) with the CPU mock
+The [tier gates](../src/tier_gate.rt) connect a matching D restore to
+GPU residency and a completed writeback to the ledger refund. The host
+supplies the exact prefix, table and arena. Private links assume ordered,
+reliable frames. Progress requires fair polling and terminating copies.
+
+Run the [split probe](../tests/split_peer.py) with the CPU mock
 or append `--model "$MODEL"` for real inference on two GPUs. The donor
-shares P's GPU. The probe checks token IDs, which spans ran on each lane,
-Stop during a held P→D acknowledgment, stale fallback and CPU recovery.
+shares P's GPU. A fresh receiver replaces that donor for a final check
+of a D-only host export. The probe checks token IDs, which spans ran on
+each lane, Stop during a held P→D acknowledgment, stale fallback and
+CPU recovery.
 See the [Qwen3-0.6B results](../notes/protocols.md#peer-hicache-through-separate-prefill-and-decode-processes).
 
 ```sh
