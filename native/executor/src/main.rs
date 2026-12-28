@@ -67,8 +67,7 @@ impl Worker {
     fn mode(&self) -> Mode {
         match self {
             Self::Local(mode) => *mode,
-            Self::Decode => Mode::Compute,
-            Self::Peer(..) => Mode::Tier,
+            Self::Decode | Self::Peer(..) => Mode::Tier,
         }
     }
 
@@ -146,7 +145,7 @@ fn split_roles_require_distinct_options_and_single_device_backends() {
         Worker::parse("decode", Peers::default(), None)
             .unwrap()
             .mode(),
-        Mode::Compute
+        Mode::Tier
     );
     assert_eq!(
         Worker::parse("prefill", peer(), Some(100)).unwrap().mode(),

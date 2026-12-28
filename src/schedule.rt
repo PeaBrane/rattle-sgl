@@ -5,6 +5,49 @@
 //! A hint only authorizes a fetch attempt, never a restore.
 use crate::{handoff, residency, tier_gate};
 
+/// D can restore consecutive pages without mirroring their ancestors to P.
+/// If P later needs the prefix, next() walks the holes. Only D onboarding
+/// can reopen the short local append after admission.
+#[total]
+pub fn plan(
+    split: bool, lazy: bool, tier: bool, ticket: u64, stopped: bool, pending: u8,
+    prompt: usize, ready: usize, stored: usize, width: usize, chunk: usize,
+    missing: bool, pressure: bool, issued: usize, previous: u8,
+    local: bool, peer: bool, decode: bool,
+) -> u8
+    ensures onboard {
+        (result ≡ 13) ↔ ((split ≡ true) × (lazy ≡ true) × (tier ≡ true) ×
+            (decode ≡ true) × (ticket ≡ 0) × (stopped ≡ false) × (pending ≡ 0) ×
+            (0 < width) × (0 < chunk) × (ready % width ≡ 0) ×
+            (ready + width < prompt) × (ready + width < stored))
+    }
+    ensures exclusion {
+        result ≢ 9 → (stopped ≡ false) × (ticket ≡ 0) × (ready < stored) ×
+        (0 < width) × (0 < chunk)
+    }
+    ensures handoff_first {
+        split ≡ true → lazy ≡ true → pending ≡ 3 → ticket ≡ 0 → stopped ≡ false →
+        ready < stored → 0 < width → 0 < chunk → result ≡ 3
+    }
+    ensures append {
+        result ≡ 2 → ready < prompt → (pressure ≡ false) ×
+        ((issued ≡ 0) ⊎ (previous ≡ 13)) × (0 < ready) × (ready % width ≡ 0) ×
+        (prompt - ready ≤ 16) × (prompt - ready ≤ width) × (prompt - ready ≤ chunk)
+    }
+    ensures prefill {
+        split ≡ true → ((result ≡ 5) ⊎ (result ≡ 7) ⊎ (result ≡ 8)) → missing ≡ false
+    }
+{
+    if decode && split && lazy && tier && !stopped && ticket == 0 && pending == 0 &&
+        width > 0 && chunk > 0 && ready % width == 0 &&
+        ready < prompt && width < prompt - ready && ready < stored && width < stored - ready {
+        return 13;
+    }
+    let veto = pressure || (issued != 0 && previous != 13);
+    next(split, lazy, tier, ticket, stopped, pending, prompt, ready, stored, width, chunk,
+         missing, veto, local, peer)
+}
+
 #[total]
 pub fn next(
     split: bool, lazy: bool, tier: bool, ticket: u64, stopped: bool, pending: u8,

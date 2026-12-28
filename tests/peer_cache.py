@@ -26,14 +26,15 @@ LIMIT = 8
 
 
 class Node:
-    def __init__(self, stack, host, worker, epoch, lane, local, remote, *, split=False):
+    def __init__(self, stack, host, worker, epoch, lane, local, remote, *, split=False, watch=()):
         self.epoch = epoch
+        self.split = split
         self.port, data = (sock.getsockname()[1] for sock in local)
         other, peer = remote
         flags = []
         if split:
             decoder = stack.enter_context(child(worker, "--mode", "decode", "--model", "mock"))
-            decode, transfer = device_ports(decoder, 2)
+            decode, transfer, spill, restore = device_ports(decoder, 4)
             flags = ["--decode-port", str(transfer)]
         local[1].close()
         self.device = stack.enter_context(child(
@@ -43,8 +44,9 @@ class Node:
         ))
         ports = device_ports(self.device, 7 if split else 5)
         if split:
-            ports.append(decode)
+            ports.extend((decode, spill, restore))
         self.gate = stack.enter_context(watch_reply(ports, lane))
+        self.watched = [stack.enter_context(watch_reply(ports, i)) for i in watch]
         local[0].close()
         self.process = stack.enter_context(child(
             host, "--serve-split-peer" if split else "--serve-peer", str(self.port),
@@ -54,6 +56,8 @@ class Node:
         assert reactor.listen_port(self.process.stdout) == self.port
 
     def idle(self, **expected):
+        if self.split:
+            expected["decode_dma"] = 0
         return wait_metrics(self.port, **reactor.IDLE, dma=0, peer_pending=0, **expected)
 
     def drain(self):
@@ -230,15 +234,168 @@ def cancel_import(a, b, label, *, disconnect):
 
 
 @contextmanager
-def peer_nodes(host, worker, *, split=False, split_donor=False):
+def peer_nodes(host, worker, *, split=False, split_donor=False, watch=()):
     with ExitStack() as stack:
         sockets = [stack.enter_context(socket.socket()) for _ in range(4)]
         for sock in sockets:
             sock.bind((HOST, 0))
         ports = [sock.getsockname()[1] for sock in sockets]
         a = Node(stack, host, worker, 11, 0, sockets[:2], ports[2:], split=split_donor)
-        b = Node(stack, host, worker, 22, 5 if split else 3, sockets[2:], ports[:2], split=split)
+        b = Node(stack, host, worker, 22, 5 if split else 3, sockets[2:], ports[:2],
+                 split=split, watch=watch)
         yield stack, a, b
+
+
+def split_tiers(host, worker):
+    with peer_nodes(host, worker, split=True, watch=(3, 8, 9)) as (_, a, b):
+        p_spill, d_spill, d_restore = b.watched
+        # D completes the first page with a generated token. Only P completes
+        # a full page for the unrelated prompt, even though D receives a copy.
+        prompt = tokens((17,))[:-1]
+        output = expected_tokens(prompt, LIMIT)
+        prefix = prompt + output[:1]
+        fork = prefix + [888]
+        answer = expected_tokens(fork, LIMIT)
+        other = tokens((18,)) + [777]
+        reference = expected_tokens(other, LIMIT)
+        with p_spill.pause():
+            with d_spill.pause():
+                with reactor.generate(b.port, 1, prompt, LIMIT) as stream:
+                    d_spill.wait()
+                    check_events(stream, 1, output)
+                detached = wait_metrics(b.port, active=0, waiting=0, inflight=1, pinned=1,
+                                        committed=1, dma=0, decode_dma=1, terminals=1,
+                                        spills=0, decode_spills=0, decode_cpu_cached=0)
+                assert request_json(b.port, "POST", "/drop_gpu", status=409) == {}
+                reactor.check_prefix_cache(b.port, prefix)
+
+                # A second reader can retire without releasing the writer's lease.
+                assert sample(b.port, 2, fork, LIMIT) == answer
+                wait_metrics(b.port, active=0, inflight=1, pinned=1, committed=1,
+                             decode_dma=1, hits=WIDTH, local_prefills=1, terminals=2)
+                with reactor.generate(b.port, 3, other, LIMIT) as stream:
+                    p_spill.wait()
+                    check_events(stream, 3, reference)
+                both = wait_metrics(b.port, active=0, inflight=2, pinned=2, committed=2,
+                                    dma=1, decode_dma=1, cpu_cached=0, decode_cpu_cached=0,
+                                    spills=0, decode_spills=0, terminals=3)
+                assert not b.snapshot()[2]
+            wait_metrics(b.port, active=0, inflight=1, pinned=1, committed=1,
+                         dma=1, decode_dma=0, spills=0, decode_spills=1)
+            assert request_json(b.port, "POST", "/drop_gpu", status=409) == {}
+        saved = b.idle(spills=1, decode_spills=1, cpu_cached=1, decode_cpu_cached=1)
+        _, gpu, host_pages = b.snapshot()
+        assert len(host_pages) == 2 and host_pages == gpu and (key(()), key((18,))) in host_pages
+        assert request_json(b.port, "POST", "/drop_gpu") == {"dropped": True}
+
+        with d_restore.pause(), reactor.generate(b.port, 4, fork, LIMIT) as stream:
+            d_restore.wait()
+            reactor.cancel(b.port, 4, stream)
+            stopped = wait_metrics(b.port, active=1, inflight=1, pinned=1, committed=2,
+                                   dma=0, decode_dma=1, decode_restores=0,
+                                   terminals=4, cancelled=1)
+            assert request_json(b.port, "POST", "/drop_gpu", status=409) == {}
+            reactor.check_prefix_cache(b.port, [])
+        b.idle(terminals=4, cancelled=1, decode_restores=0, decode_cpu_cached=1)
+        reactor.check_prefix_cache(b.port, [])
+        with reactor.generate(b.port, 4, fork, LIMIT, status=409):
+            pass
+
+        # Overwrite the cancelled restore's slot. After P restores a page,
+        # even its one-token suffix must stay on P and cross to D.
+        assert sample(b.port, 5, other, LIMIT) == reference
+        mirrored = len(prompt) + 2 * len(other)
+        b.idle(restores=1, decode_restores=0, pd_tokens=mirrored, local_prefills=1)
+        assert request_json(b.port, "POST", "/drop_gpu") == {"dropped": True}
+        # Even a valid donor hint must yield to a local D restore.
+        assert sample(a.port, 1, fork, LIMIT) == answer
+        a.idle(spills=1)
+        with b.hinted(6, fork, a) as stream:
+            check_events(stream, 6, answer)
+        recovered = b.idle(terminals=6, cancelled=1, stale=0, restores=1, decode_restores=1,
+                           spills=1, decode_spills=1, hits=WIDTH, local_prefills=2,
+                           pd_tokens=mirrored, dp_pages=0, peer_imports=0, peer_misses=0)
+        a.idle(peer_exports=0)
+        reactor.check_prefix_cache(b.port, prefix)
+
+        # A pending peer import vetoes the same short local append. The
+        # restored page exists only on D, so P must pull it before use.
+        busy = seed(a, 19)
+        with b.gate.pause(imported=True), b.hinted(7, busy, a) as stream:
+            b.gate.wait()
+            assert sample(b.port, 8, fork, LIMIT) == answer
+            busy_stats = wait_metrics(b.port, peer_pending=1, hits=2 * WIDTH, dp_pages=1,
+                                      pd_tokens=mirrored + 1, local_prefills=2)
+            reactor.cancel(b.port, 7, stream)
+        b.idle(terminals=8, cancelled=2, stale=0, peer_imports=0)
+        a.drain()
+        b.drain()
+    return dict(detached=detached, both=both, saved=saved, stopped=stopped, recovered=recovered,
+                pressure=busy_stats)
+
+
+def spill_pressure(host, worker):
+    """Each request completes ten more P pages behind an eight-spill limit."""
+    with peer_nodes(host, worker, split=True, watch=(3,)) as (_, a, b):
+        spill, = b.watched
+
+        def extend(rid, pages):
+            prefix = tokens(range(1, pages + 1))
+            prompt = prefix + [777]
+            with reactor.generate(b.port, rid, prompt, LIMIT) as stream:
+                spill.wait()
+                check_events(stream, rid, expected_tokens(prompt, LIMIT))
+            reactor.check_prefix_cache(b.port, prefix)
+            assert request_json(b.port, "POST", "/drop_gpu", status=409) == {}
+
+        with spill.pause():
+            extend(1, 10)
+            held = wait_metrics(b.port, active=0, waiting=0, terminals=1, inflight=8,
+                                pinned=8, committed=8, dma=8, decode_dma=0,
+                                spills=0, cpu_cached=0, spill_skips=2)
+        saved = b.idle(terminals=1, spills=8, cpu_cached=8, spill_skips=2, stale=0)
+
+        # All ten GPU ancestors, including the two skipped CPU images, must
+        # stay pinned alongside the eight new pages until their receipts.
+        with spill.pause():
+            extend(2, 20)
+            b.drain()
+            with reactor.generate(b.port, 3, [1], 1, status=503):
+                pass
+            draining = wait_metrics(b.port, active=0, waiting=0, terminals=2, hits=10 * WIDTH,
+                                    inflight=8, pinned=18, committed=18, dma=8, decode_dma=0,
+                                    spills=8, cpu_cached=8, spill_skips=4, stale=0)
+            assert b.process.poll() is None
+        assert b.process.wait(timeout=TIMEOUT) == 0
+        a.drain()
+    return dict(held=held, saved=saved, draining=draining)
+
+
+def different_decode(host, worker):
+    """D1 contributes a generated page to the P2/D2 pair, without a return pin."""
+    with peer_nodes(host, worker, split=True, split_donor=True) as (_, a, b):
+        prompt = tokens((20, 21))[:-1]
+        generated = expected_tokens(prompt, LIMIT)
+        assert sample(a.port, 1, prompt, LIMIT) == generated
+        a.idle(spills=1, decode_spills=1)
+        assert request_json(a.port, "POST", "/drop_gpu") == {"dropped": True}
+        _, gpu, images = a.snapshot()
+        assert not gpu and len(images) == 2
+        # The receiver already owns A. Ask for B, which exists solely on D1's host.
+        seed = prompt[:WIDTH] + [777]
+        assert sample(b.port, 1, seed, LIMIT) == expected_tokens(seed, LIMIT)
+        b.idle(spills=1)
+        suffix = [800 + i for i in range(WIDTH + 1)]
+        continuation = prompt + generated[:1] + suffix
+        with b.hinted(2, continuation, a, start=1, end=2) as stream:
+            check_events(stream, 2, expected_tokens(continuation, LIMIT))
+        donor = a.idle(peer_exports=1, decode_restores=0, stale=0)
+        receiver = b.idle(hits=WIDTH, restores=1, peer_imports=1, peer_misses=0,
+                          pd_tokens=len(seed) + WIDTH + len(suffix), stale=0)
+        assert not a.snapshot()[1]
+        a.drain()
+        b.drain()
+    return dict(donor=donor, receiver=receiver)
 
 
 def run(host, worker, route, *, split=False):
@@ -351,6 +508,9 @@ if __name__ == "__main__":
     prefer_local(route)
     report = run(host, worker, route)
     report["split"] = run(host, worker, route, split=True)
+    report["split_tiers"] = split_tiers(host, worker)
+    report["spill_pressure"] = spill_pressure(host, worker)
+    report["different_decode"] = different_decode(host, worker)
     if args.frontend:
         report["frontend"] = native(host, worker, route, args.frontend.resolve())
         report["split_frontend"] = native(host, worker, route, args.frontend.resolve(), split=True)

@@ -1,5 +1,7 @@
 //! Two single-GPU executors and one trusted scheduler. Only the prefill
 //! process accepts transfer grants. Decode uses the same physical slot IDs.
+//! Each worker has its own host tier. The scheduler excludes conflicting
+//! accesses across forward, transfer and tier lanes until their receipts.
 //! The launcher must select identical weights and KV layouts on both.
 mod transfer;
 
@@ -27,15 +29,15 @@ const PREFILL: [Lane; 5] = [
 ];
 const DECODE_INDEX: usize = PREFILL.len() + 2;
 
-/// Print the host-facing decode port followed by the private transfer port.
+/// Print decode forward, private transfer, decode spill and decode restore.
 pub fn serve_decode(
     port: u16,
     factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String>,
 ) -> Result<(), String> {
     server::guarded(|| {
-        let mut listeners = server::bind_ports(port, 2)?;
+        let mut listeners = server::bind_ports(port, Mode::Tier.lanes().len() + 1)?;
         server::announce(&listeners)?;
-        let transfer = server::accept(listeners.pop().unwrap(), &[], Some(LOAD))?;
+        let transfer = server::accept(listeners.remove(1), &[], Some(LOAD))?;
         start(listeners, transfer, None, factory)
     })
     .map_err(|err| err.to_string())
@@ -77,9 +79,9 @@ fn start(
     transfer.set_nonblocking(true)?;
     let mut links = vec![transfer];
     for (i, listener) in listeners.into_iter().enumerate() {
-        let index = if decode { DECODE_INDEX } else { i };
+        let index = if decode { DECODE_INDEX + i } else { i };
         let config = Config {
-            magic: 0x53500101 + index as u32,
+            magic: 0x53500201 + index as u32,
             mode: Mode::Tier,
         };
         let timeout = if i == 0 { LOAD } else { STARTUP };
@@ -96,7 +98,7 @@ fn start(
             if i == 0 {
                 return session.receive(link, backend, stopped);
             }
-            Lane::Forward(0).run(BufReader::new(link), link, STANDARD, backend, stopped)
+            Mode::Tier.lanes()[i - 1].run(BufReader::new(link), link, STANDARD, backend, stopped)
         });
     };
     let peer = Peer::open(config, &links[1 + PREFILL.len()..], backend, STARTUP)?;
@@ -106,7 +108,9 @@ fn start(
             return channel.watch(stopped);
         }
         let Some(lane) = PREFILL.get(i - 1) else {
-            return peer.run(i - 1 - PREFILL.len(), link, backend, stopped);
+            return peer.run(i - 1 - PREFILL.len(), link, backend, stopped, |slot| {
+                channel.export(slot)
+            });
         };
         lane.run_with_copy(
             BufReader::new(link),

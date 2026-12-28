@@ -3,7 +3,7 @@
 //! Host lanes 5, 6 and 7 run compute, spill and restore respectively. A
 //! CPU hit names a full page at the current, page-aligned prefix position.
 
-use crate::page;
+use crate::{ledger, page, residency};
 
 #[total]
 pub fn select(ticket: u64, pending: u8, remaining: usize, width: usize, hit: bool) -> u8
@@ -145,4 +145,78 @@ pub fn settle(
         prove! { cleared ≡ true };
     }
     (true, keep)
+}
+
+/// Onboard a complete, nonterminal prefix page on D. Only a matching
+/// receipt can make the private D image readable. Result 2 indicates a
+/// broken caller invariant and the host must stop without publishing.
+#[total]
+pub fn onboard(
+    gpu: &mut page::Page, cpu: &mut page::Page, key: u64, src: u64, dst: u64,
+    slot: &mut residency::Slot, refs: usize, lane: u8, received_lane: u8,
+    ticket: u64, received: u64, stopped: bool, issued: usize, stored: usize,
+) -> u8
+    ensures stale {
+        result ≡ 0 → (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old) × (slot.new ≡ slot.old)
+    }
+    ensures accepted {
+        result ≡ 1 → (lane ≡ 13) × (received_lane ≡ 13) × (issued < stored) ×
+        (0 < ticket) × (ticket ≡ received) × (gpu.old.ticket ≡ ticket) ×
+        (cpu.old.ticket ≡ ticket) × (gpu.old.generation ≡ dst) × (cpu.old.generation ≡ src) ×
+        (gpu.new.ticket ≡ 0) × (cpu.new.ticket ≡ 0) × (cpu.new.key ≡ key)
+    }
+    ensures cancelled { stopped ≡ true → slot.new ≡ slot.old }
+    ensures installed {
+        result ≡ 1 → stopped ≡ false → (refs ≡ 1) × (slot.new.decode ≡ true) ×
+        (slot.new.prefill ≡ false) × (slot.new.flight ≡ 0) ×
+        (slot.new.generation ≡ slot.old.generation)
+    }
+{
+    if lane != 13 || received_lane != 13 || issued >= stored { return 0; }
+    let (ok, keep) = settle(gpu, cpu, key, src, dst, true, 7, 7, ticket, received, stopped, false);
+    if !ok { return 0; }
+    if keep && !residency::fill(slot, refs, 2) { return 2; }
+    1
+}
+
+/// A detached spill owns the published ancestor chain, with no unspent
+/// reservation. Settle the two DMA generations before returning any pins.
+/// 0 stale, 1 duplicate image, 2 install image, 3 fatal ledger mismatch.
+#[total]
+pub fn writeback(
+    gpu: &mut page::Page, cpu: &mut page::Page, key: u64, src: u64, dst: u64,
+    lane: u8, received_lane: u8, ticket: &mut u64, id: u64, received: u64, cached: bool,
+    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
+    pinned: &mut usize, committed: &mut usize,
+) -> u8
+    ensures stale {
+        result ≡ 0 → (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old) ×
+        (ticket.new ≡ ticket.old) × (refs.new ≡ refs.old) ×
+        (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
+    }
+    ensures fenced {
+        result ≢ 0 → ((lane ≡ 6) ⊎ (lane ≡ 12)) × (lane ≡ received_lane) ×
+        (0 < ticket.old) × (ticket.old ≡ received) × (id ≡ received) ×
+        (gpu.old.generation ≡ src) × (cpu.old.generation ≡ dst) ×
+        (gpu.old.ticket ≡ received) × (cpu.old.ticket ≡ received) ×
+        (gpu.new.ticket ≡ 0) × (cpu.new.ticket ≡ 0)
+    }
+    ensures publish {
+        result ≡ 2 → (cached ≡ false) × (0 < key) × (cpu.new.key ≡ key)
+    }
+    ensures released {
+        ((result ≡ 1) ⊎ (result ≡ 2)) → (ticket.new ≡ 0) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old) ×
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        specs.released refs.old refs.new table.now (length table.now)
+    }
+{
+    if (lane != 6 && lane != 12) || lane != received_lane || id != received { return 0; }
+    let (ok, keep) = settle(gpu, cpu, key, src, dst, false, 6, 6, *ticket, received, false, cached);
+    if !ok { return 0; }
+    let mut closed = false;
+    let drained = ledger::close(refs, table, ranks, pinned, committed, table.len(),
+                                &mut closed, ticket, false, received);
+    if !drained.2 { return 3; }
+    if keep { 2 } else { 1 }
 }

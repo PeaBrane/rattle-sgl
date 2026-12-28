@@ -56,6 +56,7 @@ struct Request {
 struct Scheduler {
     pool: cache::Pool,
     tier: Option<tier::HiCache>,
+    decode: Option<tier::HiCache>,
     lazy: Option<Vec<residency::Slot>>,
     waiting: Vec<Request>,
     active: Vec<Request>,
@@ -130,7 +131,19 @@ impl Scheduler {
     }
 
     fn idle(&self) -> bool {
-        self.active.is_empty() && self.waiting.is_empty()
+        self.active.is_empty() && self.waiting.is_empty() && self.writebacks() == 0
+    }
+
+    fn writebacks(&self) -> usize {
+        self.tier.iter().chain(&self.decode).map(tier::HiCache::pending).sum()
+    }
+
+    fn background(&self, lane: u8) -> Option<&tier::HiCache> {
+        match lane {
+            tier::SPILL if self.decode.is_some() => self.tier.as_ref(),
+            tier::D_SPILL => self.decode.as_ref(),
+            _ => None,
+        }
     }
 
     fn admit_fifo(&mut self) {
@@ -145,7 +158,7 @@ impl Scheduler {
             r.table = table;
             self.active.push(r);
         }
-        assert!(self.waiting.is_empty() || !self.active.is_empty());
+        assert!(self.waiting.is_empty() || !self.active.is_empty() || self.writebacks() != 0);
     }
 
     fn issue(&mut self) {
@@ -158,6 +171,9 @@ impl Scheduler {
     // A pending copy owns its existing table. Only a forward or restore
     // may extend that table, within the same admission reservation.
     fn dispatch(&mut self, lane: u8, mut peers: Option<&mut peer::Links>) -> usize {
+        if let Some(side) = self.background(lane) {
+            return side.pending();
+        }
         let pressure = self.active.len() > 1 || !self.waiting.is_empty();
         let width = self.pool.width;
         let mut count = 0;
@@ -169,11 +185,12 @@ impl Scheduler {
                 }
             }
             let cpu = self.tier.as_ref().and_then(|t| t.hit(r, width));
-            let next = schedule::next(
+            let decode = self.decode.as_ref().and_then(|t| t.hit(r, width));
+            let next = schedule::plan(
                 self.lazy.is_some() || (1..=4).contains(&lane), self.lazy.is_some(), self.tier.is_some(),
                 r.ticket, r.cancelled, r.pending, r.prompt, r.ready, r.tokens.len(), width,
-                self.chunk, r.checked_pages < full, pressure || r.issued != 0,
-                cpu.is_some(), peers.is_some() && r.hint.is_some(),
+                self.chunk, r.checked_pages < full, pressure, r.issued, r.lane,
+                cpu.is_some(), peers.is_some() && r.hint.is_some(), decode.is_some(),
             );
             if next != lane { continue; }
             if lane == peer::IMPORT {
@@ -192,10 +209,13 @@ impl Scheduler {
                 );
                 assert_ne!(generation, 0);
                 r.pull = Some((r.checked_pages, generation));
-            } else if matches!(lane, tier::RESTORE | tier::SPILL) {
-                if !self.tier.as_mut().unwrap().transfer(
-                    r, &mut self.pool, &mut self.serial, lane, cpu,
-                ) { continue; }
+            } else if matches!(lane, tier::RESTORE | tier::SPILL | tier::D_RESTORE) {
+                let (side, hit) = if lane == tier::D_RESTORE {
+                    (self.decode.as_mut().unwrap(), decode)
+                } else {
+                    (self.tier.as_mut().unwrap(), cpu)
+                };
+                if !side.transfer(r, &mut self.pool, &mut self.serial, lane, hit) { continue; }
             } else {
                 if matches!(lane, 3 | 4) {
                     assert_eq!(r.pending, lane);
@@ -241,8 +261,21 @@ impl Scheduler {
             return (5, false, false);
         };
         let r = &mut self.active[i];
+        let start = r.ready;
         let (code, publish, terminal, recycle) =
             self.pool.step(r, ticket, token, eos, false, queued, limit);
+        // Only the side completing a full page needs to write it back.
+        // Never detach a private, partial or cancelled span.
+        if self.decode.is_some() && r.ready > start && r.ready % self.pool.width == 0 {
+            let side = match r.lane {
+                2 => self.decode.as_mut(),
+                3 => self.tier.as_mut(),
+                _ => None,
+            };
+            if let Some(t) = side {
+                t.offer(r, &mut self.pool, &mut self.serial, self.limit);
+            }
+        }
         if recycle {
             self.active.remove(i);
         }
@@ -292,6 +325,7 @@ fn main() {
         let scheduler = Scheduler {
             pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
             tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
+            decode: unified.then(|| tier::HiCache::new(256, 512, true)),
             lazy: lazy.then(|| vec![residency::empty(); 256]),
             limit: 8, chunk: 128, serial: 0,
         };
@@ -306,12 +340,13 @@ fn main() {
         }
         let ranks = tp2.then(|| rank_native::Group::new(incarnation.unwrap()));
         if unified {
-            let decode = devices.pop().unwrap();
+            let decode = devices.remove(7);
             devices.insert(1, decode);
         }
         let links = peer.then(|| {
-            let export = devices.pop().unwrap().into_link();
-            let import = devices.pop().unwrap().into_link();
+            let index = devices.iter().position(|d| d.lane == peer::IMPORT).unwrap();
+            let import = devices.remove(index).into_link();
+            let export = devices.remove(index).into_link();
             peer::Links::new(import, export, epoch, domain)
         });
         reactor::run(scheduler, port, devices, events, epoch, ranks, links);
@@ -325,7 +360,7 @@ fn main() {
     assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
-        tier: None, lazy: None,
+        tier: None, decode: None, lazy: None,
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();

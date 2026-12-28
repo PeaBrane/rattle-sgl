@@ -131,7 +131,7 @@ impl SpecCounts {
 }
 
 fn inflight(s: &Scheduler) -> usize {
-    s.active.iter().filter(|r| r.ticket != 0).count()
+    s.active.iter().filter(|r| r.ticket != 0).count() + s.writebacks()
 }
 
 impl Registry {
@@ -189,9 +189,10 @@ impl Registry {
         }
         self.route_seq += 1;
         let gpu = s.pool.hints();
-        let cpu = s.tier.as_ref().map_or_else(HashMap::new, |tier| {
-            if version == 3 { tier.exportable() } else { tier.hints(&gpu) }
-        });
+        let mut cpu = HashMap::new();
+        for side in s.tier.iter().chain(&s.decode) {
+            cpu.extend(if version == 3 { side.exportable() } else { side.hints(&gpu) });
+        }
         let mut body = format!("[{version},{},{},{},{},{},{}", s.pool.width, self.route_epoch,
                                self.route_seq, s.active.len() + s.waiting.len(), gpu.len(), cpu.len());
         if version == 3 {
@@ -266,6 +267,17 @@ impl Registry {
             return;
         }
         let (id, ticket, token, eos) = row;
+        if s.background(lane).is_some() {
+            let (side, expected) = if lane == tier::SPILL {
+                (s.tier.as_mut().unwrap(), tier::SPILL)
+            } else {
+                (s.decode.as_mut().unwrap(), tier::D_SPILL)
+            };
+            if !side.finish_spill(&mut s.pool, expected, lane, id, ticket) {
+                self.stale += 1;
+            }
+            return;
+        }
         let Some(i) = s.active.iter().position(|r| r.id == id) else {
             self.stale += 1;
             return;
@@ -286,7 +298,19 @@ impl Registry {
             }
             return;
         }
-        let settled = if lane >= tier::COMPUTE {
+        let settled = if lane == tier::D_RESTORE {
+            s.decode.as_mut().unwrap().onboard(r, &s.pool, s.lazy.as_mut().unwrap(), lane, ticket)
+        } else if lane == tier::COMPUTE && s.decode.is_some() {
+            // Writeback starts only after D accepts the page.
+            match schedule::handover(
+                r.lane, lane, &mut r.ticket, ticket, r.cancelled, &mut r.pending,
+                r.issued, r.tokens.len(),
+            ) {
+                3 => { r.prediction = (token, eos); Some(false) }
+                5 => Some(true),
+                _ => None,
+            }
+        } else if lane >= tier::COMPUTE {
             let tier = s.tier.as_mut().unwrap();
             match tier.acknowledge(r, s.pool.width, lane, ticket, (token, eos)) {
                 Some(true) if s.lazy.is_some() => {
@@ -323,7 +347,7 @@ impl Registry {
                 } else if lane == 2 && r.ready < r.prompt {
                     self.local_prefills += 1;
                 }
-                if !r.cancelled {
+                if !r.cancelled && lane != tier::D_RESTORE {
                     if let Some(slots) = &mut s.lazy {
                         for j in r.ready / s.pool.width..r.issued / s.pool.width {
                             let p = r.table[j];
@@ -383,7 +407,7 @@ impl Registry {
             Input::DropGpu => {
                 if s.tier.is_none() {
                     wire::response(404, "{}")
-                } else if !s.active.is_empty() || !s.waiting.is_empty() {
+                } else if !s.idle() {
                     wire::response(409, "{}")
                 } else {
                     let mut empty = cache::Pool::new(s.pool.refs.len(), s.pool.width);
@@ -394,10 +418,12 @@ impl Registry {
             }
             Input::Metrics => wire::response(200, &format!(
                 "{{\"active\":{},\"waiting\":{},\"pinned\":{},\"committed\":{},\"hits\":{},\
-                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}{}{}}}",
+                 \"inflight\":{},\"terminals\":{},\"cancelled\":{},\"stale\":{},\"max_batch\":{}{}{}{}{}{}}}",
                 s.active.len(), s.waiting.len(), s.pool.pinned, s.pool.committed, s.pool.hits,
                 inflight(s), self.terminals, self.cancelled, self.stale, self.max_batch,
-                s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics()), self.speculative.metrics(),
+                s.tier.as_ref().map_or_else(String::new, |tier| tier.metrics("")),
+                s.decode.as_ref().map_or_else(String::new, |tier| tier.metrics("decode_")),
+                self.speculative.metrics(),
                 self.peers.as_ref().map_or_else(String::new, |p| p.metrics()),
                 if s.lazy.is_some() || self.pd_tokens != 0 {
                     format!(",\"dp_pages\":{},\"local_prefills\":{},\"pd_tokens\":{}",

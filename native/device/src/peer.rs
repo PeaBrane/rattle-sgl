@@ -95,10 +95,11 @@ impl Peer {
         link: &TcpStream,
         backend: &dyn Backend,
         stopped: &AtomicBool,
+        decode_export: impl Fn(usize) -> DeviceResult<Option<Vec<u8>>>,
     ) -> DeviceResult<()> {
         match lane {
             0 => self.pull(link, backend, stopped),
-            1 => self.listen(link, backend, stopped),
+            1 => self.listen(link, backend, stopped, decode_export),
             _ => Err(Protocol("invalid peer lane")),
         }
     }
@@ -166,6 +167,7 @@ impl Peer {
         mut link: &TcpStream,
         backend: &dyn Backend,
         stopped: &AtomicBool,
+        decode_export: impl Fn(usize) -> DeviceResult<Option<Vec<u8>>>,
     ) -> DeviceResult<()> {
         link.set_nonblocking(true)?;
         while !stopped.load(Ordering::Acquire) {
@@ -219,14 +221,16 @@ impl Peer {
                 link.set_nonblocking(true)?;
                 continue;
             }
-            let page = if ticket != 0 && generation != 0 && slot < CPU_PAGES as u64 {
-                backend
-                    .peer_export(slot as usize)
-                    .ok()
-                    .filter(|p| p.len() == self.bytes)
-            } else {
+            // Only a local grant can select D's host tier. A broken split
+            // channel cannot certify quiescence, even for a failed export.
+            let page = if ticket == 0 || generation == 0 || slot >= (2 * CPU_PAGES) as u64 {
                 None
-            };
+            } else if slot < CPU_PAGES as u64 {
+                backend.peer_export(slot as usize).ok()
+            } else {
+                decode_export(slot as usize - CPU_PAGES)?
+            }
+            .filter(|p| p.len() == self.bytes);
             link.write_all(&encode(&[ticket, generation, u64::from(page.is_some())]))?;
             link.set_nonblocking(true)?;
             if let Some(page) = page {

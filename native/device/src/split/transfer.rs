@@ -1,5 +1,7 @@
 //! One ordered, private loopback connection. A frame is the incarnation,
-//! sequence, direction, range count, payload size and (slot, count) pairs.
+//! sequence, operation, range count, payload size and (slot, count) pairs.
+//! Operations 0 and 1 copy GPU slots. A host export names one D CPU page
+//! and replies with a hit word, the page on hit, then the descriptor.
 //! The source sends the bytes. Decode echoes the entire descriptor only
 //! after fencing its access. Any failed frame poisons the whole batch.
 use super::LOAD;
@@ -13,7 +15,7 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -22,6 +24,7 @@ use std::{
 
 const IO: Duration = Duration::from_secs(120);
 const MAX_BYTES: usize = 64 << 20;
+const HOST_EXPORT: u32 = 2;
 type Span = (usize, usize);
 
 pub(super) struct Session {
@@ -39,7 +42,7 @@ impl Session {
             return Err(Protocol("unsupported split KV format"));
         }
         let fields = [
-            u64::from_le_bytes(*b"SPKV0001"),
+            u64::from_le_bytes(*b"SPKV0002"),
             format,
             bytes as u64,
             STANDARD.pages as u64,
@@ -93,10 +96,10 @@ impl Session {
         Ok(slots * self.slot_bytes)
     }
 
-    fn descriptor(&self, seq: u64, source: u32, spans: &[Span], size: usize) -> Vec<u8> {
+    fn descriptor(&self, seq: u64, op: u32, spans: &[Span], size: usize) -> Vec<u8> {
         let mut frame = self.ready.to_vec();
         frame.extend(seq.to_le_bytes());
-        frame.extend(source.to_le_bytes());
+        frame.extend(op.to_le_bytes());
         frame.extend((spans.len() as u32).to_le_bytes());
         frame.extend((size as u64).to_le_bytes());
         for &(slot, count) in spans {
@@ -137,9 +140,9 @@ impl Session {
         if exact::<20>(r)? != self.ready || id(r)? != seq {
             return Err(Protocol("stale split transfer"));
         }
-        let source = word(r)?;
+        let op = word(r)?;
         let n = word(r)? as usize;
-        if source > 1 || !(1..=self.max_ranges).contains(&n) {
+        if op > HOST_EXPORT || !(1..=self.max_ranges).contains(&n) {
             return Err(Protocol("invalid split transfer"));
         }
         let declared = id(r)?;
@@ -147,17 +150,33 @@ impl Session {
         for _ in 0..n {
             spans.push((word(r)? as usize, word(r)? as usize));
         }
-        let size = self.size(&spans)?;
+        let size = if op == HOST_EXPORT {
+            if n != 1 || spans[0].0 >= CPU_PAGES || spans[0].1 != 1 {
+                return Err(Protocol("invalid split host page"));
+            }
+            self.slot_bytes * STANDARD.width
+        } else {
+            self.size(&spans)?
+        };
         if declared != size as u64 {
             return Err(Protocol("invalid split payload length"));
         }
-        if source == 0 {
+        if op == HOST_EXPORT {
+            let page = backend
+                .peer_export(spans[0].0)
+                .ok()
+                .filter(|p| p.len() == size);
+            w.write_all(&u32::from(page.is_some()).to_le_bytes())?;
+            if let Some(page) = page {
+                w.write_all(&page)?;
+            }
+        } else if op == 0 {
             let bytes = payload(r, size)?;
             backend.write_kv(&spans, &bytes).map_err(Error::Backend)?;
         } else {
             w.write_all(&snapshot(backend, &spans, size)?)?;
         }
-        w.write_all(&self.descriptor(seq, source, &spans, size))?;
+        w.write_all(&self.descriptor(seq, op, &spans, size))?;
         Ok(())
     }
 }
@@ -203,11 +222,40 @@ impl<'a> Channel<'a> {
         }
     }
 
-    pub fn copy(&self, backend: &dyn Backend, source: usize, spans: &[Span]) -> DeviceResult<()> {
+    fn begin(&self) -> DeviceResult<(MutexGuard<'_, Option<u64>>, u64)> {
         let mut lock = self.next.lock().map_err(|_| Error::Panicked)?;
         // Restore the sequence only after the entire grant has completed.
         // A waiting sibling must never reuse a partially consumed stream.
-        let mut seq = lock.take().ok_or(Protocol("failed split channel"))?;
+        let seq = lock.take().ok_or(Protocol("failed split channel"))?;
+        Ok((lock, seq))
+    }
+
+    pub fn export(&self, slot: usize) -> DeviceResult<Option<Vec<u8>>> {
+        let (mut lock, seq) = self.begin()?;
+        if slot >= CPU_PAGES {
+            return Err(Protocol("invalid split export grant"));
+        }
+        let size = self.session.slot_bytes * STANDARD.width;
+        let frame = self
+            .session
+            .descriptor(seq, HOST_EXPORT, &[(slot, 1)], size);
+        let mut link = self.link;
+        link.write_all(&frame)?;
+        let page = match word(&mut link)? {
+            0 => None,
+            1 => Some(payload(&mut link, size)?),
+            _ => return Err(Protocol("invalid split export status")),
+        };
+        expect(&mut link, &frame)?;
+        *lock = Some(
+            seq.checked_add(1)
+                .ok_or(Protocol("split sequence exhausted"))?,
+        );
+        Ok(page)
+    }
+
+    pub fn copy(&self, backend: &dyn Backend, source: usize, spans: &[Span]) -> DeviceResult<()> {
+        let (mut lock, mut seq) = self.begin()?;
         if source > 1 || spans.is_empty() {
             return Err(Protocol("invalid split grant"));
         }

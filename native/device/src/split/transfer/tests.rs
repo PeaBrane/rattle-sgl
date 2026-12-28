@@ -1,6 +1,7 @@
 use super::*;
 use crate::Mock;
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
+use std::sync::{TryLockError, mpsc};
 
 fn session() -> Session {
     Session {
@@ -61,7 +62,11 @@ fn malformed_or_incomplete_commands_cannot_write_or_acknowledge() {
     reject(&stale);
     for mut request in [
         session.descriptor(2, 0, &spans, 8),
-        session.descriptor(1, 2, &spans, 8),
+        session.descriptor(1, 3, &spans, 8),
+        session.descriptor(1, HOST_EXPORT, &spans, 64),
+        session.descriptor(1, HOST_EXPORT, &[(CPU_PAGES, 1)], 64),
+        session.descriptor(1, HOST_EXPORT, &[(1, 2)], 64),
+        session.descriptor(1, HOST_EXPORT, &[(1, 1)], 4),
         session.descriptor(1, 0, &spans, 7),
         session.descriptor(1, 0, &[(96, 1), (96, 1)], 8),
         session.descriptor(1, 0, &[(15, 2)], 8),
@@ -79,6 +84,106 @@ fn malformed_or_incomplete_commands_cannot_write_or_acknowledge() {
         .unwrap();
     assert_eq!(decode.read_kv(&spans).unwrap(), data);
     assert_eq!(reply, valid[..valid.len() - 8]);
+}
+
+#[test]
+fn bad_host_export_receipt_poisoning_prevents_subsequent_gpu_transfers() {
+    let prefill = Mock::new(STANDARD);
+    let frame = session().descriptor(1, HOST_EXPORT, &[(4, 1)], 64);
+    for (status, ack) in [
+        (2u32, frame.clone()),
+        (0, session().descriptor(2, HOST_EXPORT, &[(4, 1)], 64)),
+        (1, session().descriptor(1, HOST_EXPORT, &[(3, 1)], 64)),
+        (1, session().descriptor(1, 1, &[(4, 1)], 64)),
+        (1, frame[..frame.len() - 1].to_vec()),
+    ] {
+        let (client, mut decode) = pair();
+        let channel = Channel::new(&client, session());
+        decode.write_all(&status.to_le_bytes()).unwrap();
+        if status == 1 {
+            decode.write_all(&[7; 64]).unwrap();
+        }
+        decode.write_all(&ack).unwrap();
+        decode.shutdown(Shutdown::Write).unwrap();
+        assert!(channel.export(4).is_err());
+        assert!(matches!(
+            channel.copy(&prefill, 0, &[(16, 1)]),
+            Err(Protocol("failed split channel"))
+        ));
+    }
+}
+
+#[test]
+fn queued_gpu_copies_wait_for_the_complete_host_export_receipt() {
+    for disconnect in [false, true] {
+        let prefill = Mock::new(STANDARD);
+        let decode = Mock::new(STANDARD);
+        let page = 37u32.to_le_bytes().repeat(STANDARD.width);
+        decode.peer_import(4, &page).unwrap();
+        prefill.write_kv(&[(16, 1)], &11u32.to_le_bytes()).unwrap();
+        decode.write_kv(&[(32, 1)], &23u32.to_le_bytes()).unwrap();
+        let (client, mut peer) = pair();
+        let channel = Channel::new(&client, session());
+        let (started, ready) = mpsc::channel();
+        let copy = |source, slot| {
+            let blocked = matches!(channel.next.try_lock(), Err(TryLockError::WouldBlock));
+            started.send(blocked).unwrap();
+            channel.copy(&prefill, source, &[(slot, 1)])
+        };
+        thread::scope(|scope| {
+            let export = scope.spawn(|| channel.export(4));
+            let mut response = Vec::new();
+            session()
+                .respond(&mut peer, &mut response, &decode, 1)
+                .unwrap();
+            // Deliver the entire snapshot but withhold the last descriptor byte.
+            let (last, partial) = response.split_last().unwrap();
+            peer.write_all(partial).unwrap();
+            let push = scope.spawn(|| copy(0, 16));
+            let pull = scope.spawn(|| copy(1, 32));
+            for _ in 0..2 {
+                assert!(ready.recv_timeout(Duration::from_secs(3)).unwrap());
+            }
+            assert!(!export.is_finished() && !push.is_finished() && !pull.is_finished());
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.peek(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            peer.set_nonblocking(false).unwrap();
+
+            if disconnect {
+                peer.shutdown(Shutdown::Write).unwrap();
+                assert!(matches!(
+                    export.join().unwrap(),
+                    Err(Protocol("truncated split frame"))
+                ));
+                for copy in [push, pull] {
+                    assert!(matches!(
+                        copy.join().unwrap(),
+                        Err(Protocol("failed split channel"))
+                    ));
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                assert_eq!(prefill.read_kv(&[(32, 1)]).unwrap(), [0; 4]);
+                return;
+            }
+
+            peer.write_all(&[*last]).unwrap();
+            assert_eq!(export.join().unwrap().unwrap(), Some(page));
+            // Either direction may acquire the channel first.
+            for seq in 2..=3 {
+                session()
+                    .respond(&mut &peer, &mut &peer, &decode, seq)
+                    .unwrap();
+            }
+            push.join().unwrap().unwrap();
+            pull.join().unwrap().unwrap();
+            assert_eq!(decode.read_kv(&[(16, 1)]).unwrap(), 11u32.to_le_bytes());
+            assert_eq!(prefill.read_kv(&[(32, 1)]).unwrap(), 23u32.to_le_bytes());
+        });
+    }
 }
 
 #[test]
@@ -104,6 +209,10 @@ fn wrong_or_truncated_reverse_receipt_poison_both_directions() {
         assert_eq!(prefill.read_kv(&spans).unwrap(), [0; 4]);
         assert!(matches!(
             channel.copy(&prefill, 0, &spans),
+            Err(Protocol("failed split channel"))
+        ));
+        assert!(matches!(
+            channel.export(4),
             Err(Protocol("failed split channel"))
         ));
     }

@@ -21,7 +21,7 @@ pub struct Pool {
     pub cached: usize,
     pub hits: usize,
     pub free: Vec<usize>,
-    ranks: Vec<usize>,
+    pub(crate) ranks: Vec<usize>,
     keys: Vec<Vec<u32>>,
     parent: Vec<usize>,
     next: Vec<Vec<usize>>,
@@ -68,6 +68,12 @@ impl Pool {
         assert!(accepted && recycle);
         self.recycle(&r.table);
         decide
+    }
+
+    /// Immediately after install, a private suffix that lost an edge
+    /// race still has an empty last key and cannot be leased for spill.
+    pub fn published(&self, p: usize) -> bool {
+        !self.keys[p].is_empty()
     }
 
     fn recycle(&mut self, table: &[usize]) {

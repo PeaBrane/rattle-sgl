@@ -433,6 +433,14 @@ fn bad_peer_requests_cannot_take_pins_and_disconnect_cannot_strand_one() {
         &batch(&[[ids(&[8, 2]), words(&[4, 1])].concat()]),
         &ack(8, 2, 0),
     );
+    // A single worker cannot reinterpret a D grant as its own slot 1.
+    let mut upper = raw_peer(addr, &request);
+    assert_eq!(
+        read(&mut links[4], 72),
+        [ids(&[16]), words(&tokens)].concat()
+    );
+    transact(&mut links[4], &ids(&[16, 2, 513]), &ids(&[16, 2, 0]));
+    closed(&mut upper);
     let remote = raw_peer(addr, &request);
     assert_eq!(
         read(&mut links[4], 72),

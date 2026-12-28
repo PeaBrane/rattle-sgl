@@ -90,7 +90,7 @@ pub struct Links {
     pull: Link,
     serve: Link,
     borrower: Option<u64>,
-    pinned: bool,
+    exporting: Option<bool>, // Some(true) selects the decode host arena.
     imports: usize,
     exports: usize,
     misses: usize,
@@ -100,29 +100,30 @@ impl Links {
     pub fn new(pull: TcpStream, serve: TcpStream, epoch: u64, domain: u64) -> Self {
         Self {
             domain, epoch, pull: Link::new(pull, epoch, domain), serve: Link::new(serve, epoch, domain),
-            borrower: None, pinned: false, imports: 0, exports: 0, misses: 0,
+            borrower: None, exporting: None, imports: 0, exports: 0, misses: 0,
         }
     }
 
     pub fn idle(&self) -> bool {
-        self.borrower.is_none() && !self.pinned
+        self.borrower.is_none() && self.exporting.is_none()
     }
 
     pub fn metrics(&self) -> String {
-        let pending = self.pinned as usize + self.borrower.is_some() as usize;
+        let pending = self.exporting.is_some() as usize + self.borrower.is_some() as usize;
         format!(",\"peer_imports\":{},\"peer_exports\":{},\"peer_misses\":{},\"peer_pending\":{}",
                 self.imports, self.exports, self.misses, pending)
     }
 
-    fn export(&mut self, t: &mut tier::HiCache, serial: &mut u64, draining: bool, stale: &mut usize) -> bool {
+    fn export(&mut self, s: &mut Scheduler, draining: bool, stale: &mut usize) -> bool {
         if !self.serve.flush() { return false; }
-        if self.pinned {
+        if let Some(decode) = self.exporting {
             let Some((ticket, generation, ok)) = self.serve.receipt() else { return false };
+            let t = if decode { s.decode.as_mut().unwrap() } else { s.tier.as_mut().unwrap() };
             if ok > 1 || !t.end_export(ticket, generation) {
                 *stale += 1;
                 return true;
             }
-            self.pinned = false;
+            self.exporting = None;
             self.exports += ok as usize;
             self.serve.since = None;
             return true;
@@ -135,13 +136,18 @@ impl Links {
         let prefix: Vec<u32> = self.serve.rx[8..].chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         self.serve.rx.clear();
-        let grant = if draining { None } else { t.begin_export(&prefix, serial) };
-        if let Some((ticket, slot, generation)) = grant {
-            self.serve.queue(&[ticket, generation, slot as u64], &[]);
-            self.pinned = true;
-        } else {
-            self.serve.queue(&[0; 3], &[]);
+        if !draining {
+            let mut base = 0;
+            for side in s.tier.iter_mut().chain(&mut s.decode) {
+                if let Some((ticket, slot, generation)) = side.begin_export(&prefix, &mut s.serial) {
+                    self.serve.queue(&[ticket, generation, (base + slot) as u64], &[]);
+                    self.exporting = Some(base != 0);
+                    break;
+                }
+                base += side.capacity();
+            }
         }
+        if self.exporting.is_none() { self.serve.queue(&[0; 3], &[]); }
         self.serve.flush();
         true
     }
@@ -175,7 +181,7 @@ impl Links {
     }
 
     pub fn tick(&mut self, s: &mut Scheduler, draining: bool, stale: &mut usize) -> bool {
-        let mut busy = self.export(s.tier.as_mut().unwrap(), &mut s.serial, draining, stale);
+        let mut busy = self.export(s, draining, stale);
         let ready = self.pull.flush();
         if let Some(id) = self.borrower {
             if ready { busy |= self.receive(s, id, stale); }

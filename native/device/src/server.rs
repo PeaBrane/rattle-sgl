@@ -194,7 +194,9 @@ fn start(
         let peer = peer
             .as_ref()
             .ok_or(Error::Protocol("unexpected device lane"))?;
-        peer.run(index - mode.lanes().len(), link, &*backend, stopped)
+        peer.run(index - mode.lanes().len(), link, &*backend, stopped, |_| {
+            Ok(None)
+        })
     })
 }
 

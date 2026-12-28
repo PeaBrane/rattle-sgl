@@ -11,9 +11,10 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 // P owns tier compute, both copy commands, local DMA and peer exchange.
-// D accepts its own forward link after the seven P links have paired.
-pub const SPLIT_PEER: [u8; 8] = [
-    tier::COMPUTE, 3, 4, tier::SPILL, tier::RESTORE, crate::peer::IMPORT, 9, 2,
+// D accepts forward and its own DMA links after the seven P links.
+pub const SPLIT_PEER: [u8; 10] = [
+    tier::COMPUTE, 3, 4, tier::SPILL, tier::RESTORE, crate::peer::IMPORT, 9,
+    2, tier::D_SPILL, tier::D_RESTORE,
 ];
 
 pub struct Device {
@@ -35,7 +36,7 @@ impl Device {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         socket.set_nodelay(true).unwrap();
         let magic = if s.lazy.is_some() && s.tier.is_some() {
-            0x53500101u32 + SPLIT_PEER.iter().position(|&id| id == lane).unwrap() as u32
+            0x53500201u32 + SPLIT_PEER.iter().position(|&id| id == lane).unwrap() as u32
         } else if speculative {
             assert_eq!(lane, 0);
             spec_native::MAGIC
@@ -93,12 +94,20 @@ impl Device {
     }
 
     pub fn busy(&self, s: &Scheduler) -> bool {
+        if let Some(side) = s.background(self.lane) {
+            return side.busy();
+        }
         s.active.iter().any(|r| r.lane == self.lane && r.ticket != 0)
     }
 
     pub fn submit(&mut self, s: &mut Scheduler, count: usize) {
         self.begin();
         self.batch.extend_from_slice(&(count as u32).to_le_bytes());
+        if s.background(self.lane).is_some() {
+            let side = if self.lane == tier::SPILL { &mut s.tier } else { &mut s.decode };
+            side.as_mut().unwrap().submit(&mut self.batch);
+            return;
+        }
         if let Some(spec) = &mut self.spec {
             assert_eq!(count, s.active.len());
             spec.issue(s, &mut self.batch);
@@ -146,8 +155,9 @@ impl Device {
             let table = &r.table[..r.pull.map_or(r.table.len(), |(index, _)| index + 1)];
             b.extend_from_slice(&r.id.to_le_bytes());
             b.extend_from_slice(&r.ticket.to_le_bytes());
-            if self.lane == tier::SPILL || self.lane == tier::RESTORE {
-                let (gpu, cpu) = s.tier.as_ref().unwrap().endpoints(r.ticket);
+            if matches!(self.lane, tier::SPILL | tier::RESTORE | tier::D_RESTORE) {
+                let side = if self.lane == tier::D_RESTORE { &s.decode } else { &s.tier };
+                let (gpu, cpu) = side.as_ref().unwrap().endpoints(r.ticket);
                 b.extend_from_slice(&(gpu as u32).to_le_bytes());
                 b.extend_from_slice(&(cpu as u32).to_le_bytes());
                 continue;
@@ -179,7 +189,7 @@ impl Device {
         let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
         // Reject a bad fixed-width frame before it can consume a ticket.
         // Neither the original timeout nor the outstanding pins change.
-        let copy = matches!(self.lane, 3 | 4 | tier::SPILL | tier::RESTORE);
+        let copy = matches!(self.lane, 3 | 4 | tier::SPILL | tier::RESTORE | tier::D_SPILL | tier::D_RESTORE);
         if !crate::stream_gate::valid_reply(copy, token, eos) {
             return Some(spec_native::Event::Stale);
         }

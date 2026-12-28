@@ -6,6 +6,18 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+check_rejection spill_identity tier_gate \
+    '    if (lane != 6 && lane != 12) || lane != received_lane || id != received { return 0; }' \
+    '    if (lane != 6 && lane != 12) || lane != received_lane { return 0; }' \
+    tier_gate-writeback returns-clause-fenced
+check_rejection onboard_logits tier_gate \
+    '    if lane != 13 || received_lane != 13 || issued >= stored { return 0; }' \
+    '    if lane != 13 || received_lane != 13 { return 0; }' \
+    tier_gate-onboard returns-clause-accepted
+check_rejection append_after_prefill schedule \
+    '    let veto = pressure || (issued != 0 && previous != 13);' \
+    '    let veto = pressure;' \
+    schedule-plan returns-clause-append
 check_rejection skip_decode_copy schedule \
     '    *pending = 3;' \
     '    *pending = 0;' \
