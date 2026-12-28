@@ -6,7 +6,6 @@ mod joint;
 mod lifecycle;
 mod page;
 mod prefix;
-mod stream_gate;
 
 use joint::{Checkpoint, Image, Location, Replay};
 

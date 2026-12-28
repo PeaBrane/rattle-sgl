@@ -143,14 +143,12 @@ pub fn settle(r: &mut Replay, received: u64, cancelled: bool, success: bool) -> 
             0 < r.old.debt → 0 < r.old.budget → r.new.debt < r.old.debt
     }
 {
-    // Replay never reaches the final prompt token and cannot emit output.
-    let (code, _, _, _) = crate::stream_gate::settle(
-        r.ticket, received, cancelled || !success, 0, false, false, false,
-    );
-    if code == 5 {
+    // Replay has no output stream. Only the shared ticket fence applies.
+    let (accepted, _, _, _) = crate::lifecycle::resolve(r.ticket, received, cancelled || !success, 0, false);
+    if !accepted {
         return false;
     }
-    if code == 0 {
+    if !cancelled && success {
         let n = crate::lifecycle::chunk(r.debt, r.budget);
         r.debt -= n;
     }
