@@ -1,6 +1,7 @@
 """Peer HiCache and cross-process lazy P/D on one live Rattle scheduler."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -301,6 +302,12 @@ def run(args):
         for node in (target, receiver):
             assert reactor.request_json(node.port, "POST", "/drain", status=202) == {"draining": True}
     report["worker_slots"] = evidence(target.report)
+    # The exact spans above catch recomputation. Also catch fragmenting
+    # the same work into extra launches or transfers on this serial trace.
+    dispatches = Counter(batch["lane"] for batch in target.report["receipts"])
+    limits = {"prefill": 21, "decode": 84, "pd": 42, "dp": 3}
+    assert dispatches <= Counter(limits), (dispatches, limits)
+    report["dispatches"] = dict(dispatches)
     report["decode_copies"] = target.report["decode_copies"]
     report["skipped_prefill_tokens"] = len(seed) - report["worker_slots"]["import"]["prefill"]
     report["generated"] = {r["case"]: r["tokens"] for r in target.report["requests"]}
