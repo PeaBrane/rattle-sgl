@@ -30,11 +30,11 @@ class Choice(NamedTuple):
 
 
 class Index:
-    def __init__(self, stack, binary, instance, ports, interval=0):
+    def __init__(self, stack, binary, instance, ports, interval=0, *, mode="--crtc"):
         self.instance = instance
         self.serial = 0
         self.proc = stack.enter_context(subprocess.Popen(
-            [binary, "--crtc", str(instance), str(interval), *map(str, ports)],
+            [binary, mode, str(instance), str(interval), *map(str, ports)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ))
         stack.callback(self.close)
@@ -59,15 +59,19 @@ class Index:
             serve()
         assert self.receive() == "ok"
 
-    def choose(self, prompt):
+    def lookup(self, prompt):
         print(*prompt, file=self.proc.stdin, flush=True)
         line = self.receive()
         if line == "unavailable":
             return None
-        result = Choice(*map(int, line.split()))
+        fields = tuple(map(int, line.split()))
         self.serial += 1
-        assert result.rid == (self.instance << 32) + self.serial, result
-        return result
+        assert fields[1] == (self.instance << 32) + self.serial, fields
+        return fields
+
+    def choose(self, prompt):
+        fields = self.lookup(prompt)
+        return Choice(*fields) if fields is not None else None
 
 
 @contextmanager

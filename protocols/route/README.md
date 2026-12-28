@@ -5,6 +5,8 @@ Static slot numbers identify workers in one model, tokenizer and page-size
 namespace. Both live modes use the concurrent compressed radix tree (CRTC).
 `route --crtc` reads v2 snapshots. `route --peer` reads v3 snapshots and can
 return an optional donor and page range with the destination and diagnostics.
+Either version accepts up to 256 GPU and 1,024 CPU edges per worker in a
+bounded 54 KiB HTTP response buffer.
 The Rust frontend forwards that hint with the complete prompt. The
 worker checks token contents and parent links against its own cache
 and pins pages before using them. See the

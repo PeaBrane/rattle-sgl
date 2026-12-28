@@ -52,8 +52,10 @@ collide and give no authority to read a page. Use trusted loopback.
 
 The frontend starts `route --crtc INSTANCE 250 PORT...`. One poller per
 loopback host fetches complete snapshots outside the index lock, with a
-750 ms network budget and a 33 KiB frame bound. Up to 32 static slots are
-allowed.
+750 ms network budget and a 54 KiB frame bound. Up to 32 static slots are
+allowed. A split worker can advertise at most 256 GPU and 1,024 CPU
+edges across its two host arenas. Upgrade the index before workers since
+older readers reject snapshots with more than 512 CPU edges.
 A malformed reply, older version or failed poll excludes a slot without
 forgetting the watermark. Duplicates cannot renew eligibility. A slot
 also expires after three seconds. Any later valid newer snapshot repairs

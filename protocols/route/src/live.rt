@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WIDTH: usize = 16;
+const MAX_GPU_KEYS: usize = 256;
+const MAX_CPU_KEYS: usize = 1024;
+// Each edge is two 20-digit u64s plus delimiters. Leave room for headers and counters.
+const FRAME_BYTES: usize = 2 * 21 * (MAX_GPU_KEYS + MAX_CPU_KEYS) + 1536;
 
 fn parse(bytes: &[u8], version: u64) -> Option<Vec<u64>> {
     let (head, body) = std::str::from_utf8(bytes).ok()?.split_once("\r\n\r\n")?;
@@ -32,7 +36,7 @@ fn parse(bytes: &[u8], version: u64) -> Option<Vec<u64>> {
     }).collect::<Option<_>>()?;
     let [wire, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else { return None; };
     if *wire != version || *width != WIDTH as u64 || *epoch == 0 || *seq == 0 || *queue > 128 ||
-        *gpu > 256 || *cpu > 512 {
+        *gpu > MAX_GPU_KEYS as u64 || *cpu > MAX_CPU_KEYS as u64 {
         return None;
     }
     // v3 prepends the transfer domain to the same parent/key encoding.
@@ -53,8 +57,7 @@ fn fetch(port: u16, version: u64) -> Option<Vec<u64>> {
         b"GET /routing/v3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     };
     socket.write_all(request).ok()?;
-    // At most 768 decimal u64 pairs plus fixed header and counters.
-    let mut bytes = [0u8; 33 * 1024];
+    let mut bytes = [0u8; FRAME_BYTES];
     let mut n = 0;
     while n < bytes.len() {
         socket.set_read_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;

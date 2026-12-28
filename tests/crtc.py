@@ -27,8 +27,10 @@ def key(path):
     return value
 
 
-def frame(seq, gpu=(), cpu=(), *, epoch=8, queue=0):
-    fields = [2, WIDTH, epoch, seq, queue, len(gpu), len(cpu)]
+def frame(seq, gpu=(), cpu=(), *, epoch=8, queue=0, domain=None):
+    fields = [2 if domain is None else 3, WIDTH, epoch, seq, queue, len(gpu), len(cpu)]
+    if domain is not None:
+        fields.append(domain)
     for parent, child in (*gpu, *cpu):
         fields.extend((parent, child))
     return fields
@@ -53,15 +55,17 @@ def poll(server, version=2):
 
 
 class CRTC(Index):
-    def __init__(self, stack, binary, instance, workers=1, interval=0):
+    def __init__(self, stack, binary, instance, workers=1, interval=0, *, version=2):
+        self.version = version
         self.servers = [listener(stack) for _ in range(workers)]
         ports = [s.getsockname()[1] for s in self.servers]
-        super().__init__(stack, binary, instance, ports, interval)
+        mode = "--peer" if version == 3 else "--crtc"
+        super().__init__(stack, binary, instance, ports, interval, mode=mode)
 
     def refresh(self, *frames):
         def serve():
             for server, fields in zip(self.servers, frames, strict=True):
-                with poll(server) as link:
+                with poll(server, version=self.version) as link:
                     link.sendall(fields if isinstance(fields, bytes) else response(fields))
 
         self.sync(serve)
@@ -71,9 +75,8 @@ class CRTC(Index):
         return tuple(map(int, self.receive().split()))
 
     def read(self, prompt):
-        # Index.choose checks that successful reads consume exactly one request ID.
-        hit = self.choose(prompt)
-        return (hit.slot, hit.epoch, hit.seq, hit.gpu, hit.cpu, hit.queue) if hit else None
+        fields = self.lookup(prompt)
+        return (fields[0], *fields[2:]) if fields is not None else None
 
 
 def forks(binary):
@@ -179,15 +182,50 @@ def replay(binary):
                 bad[2] = epoch
             check(bad, None)
             check(valid, None)  # A duplicate cannot restore eligibility after a failed poll.
-        # At full occupancy the longest query still reserves a token for
-        # logits and probes at most 63 pages.
-        path = tuple(range(1, 65))
-        chain = [(key(path[:i]), key(path[:i + 1])) for i in range(64)]
-        leaves = [(ROOT, key((i,))) for i in range(100, 804)]
-        gpu = chain[:32] + leaves[:224]
-        cpu = chain[32:] + leaves[224:]
-        index.refresh(frame(1, gpu[::-1], cpu[::-1], epoch=U64))
-        assert index.read(tokens(path)) == (0, U64, 1, 32, 31, 0)
+
+
+def full_snapshot(binary, version):
+    # Match a 64-page path, with one token reserved for logits. Unrelated
+    # 20-digit keys fill both tiers and exercise the expanded HTTP frame bound.
+    path = tuple(range(1, 65))
+    prompt = tokens(path)
+    chain = [(key(path[:i]), key(path[:i + 1])) for i in range(len(path))]
+    leaves = [(ROOT, U64 - i) for i in range(1216)]
+    gpu = chain[:32] + leaves[:224]
+    cpu = chain[32:] + leaves[224:]
+    extra = (ROOT, U64 - len(leaves))
+    domain = U64 if version == 3 else None
+    missing = (b"", b"") if domain is not None else ()
+    no_donor = (0, 0, 0, 0) if domain is not None else ()
+
+    with ExitStack() as stack:
+        index = CRTC(stack, binary, 46, workers=1 + len(missing), version=version)
+
+        def local(seq, device, host):
+            return frame(seq, device, host, epoch=U64, domain=domain)
+
+        maximum = response(local(1, gpu[::-1], cpu[::-1]))
+        assert len(maximum) > 33 * 1024
+        index.refresh(maximum, *missing)
+        assert index.read(prompt) == (0, U64, 1, 32, 31, 0, *no_donor)
+
+        index.refresh(local(2, gpu, [*cpu, extra]), *missing)
+        assert index.read(prompt) is None
+        index.refresh(local(3, [*gpu, extra], cpu), *missing)
+        assert index.read(prompt) is None
+        index.refresh(local(4, gpu, cpu), *missing)
+        assert index.read(prompt) == (0, U64, 4, 32, 31, 0, *no_donor)
+
+        if version == 3:
+            # The destination stops at page 34. The first donor fills two
+            # pages before its own gap. A second donor cannot extend that range.
+            local_cpu = [*cpu[:2], extra, *cpu[3:]]
+            index.refresh(
+                local(5, gpu, local_cpu),
+                frame(1, cpu=chain[34:36] + chain[37:38], epoch=9, queue=2, domain=domain),
+                frame(1, cpu=chain[36:37], epoch=10, queue=2, domain=domain),
+            )
+            assert index.read(prompt) == (0, U64, 5, 32, 2, 0, 1, 9, 34, 36)
 
 
 def retire(binary):
@@ -262,6 +300,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     forks(args.route)
     replay(args.route)
+    full_snapshot(args.route, 2)
+    full_snapshot(args.route, 3)
     retire(args.route)
     publication(args.route)
-    print("CRTC route checks passed (896 choices vs map and token paths, replay, invalid polls, concurrent reads)")
+    print("CRTC route checks passed (896 oracle choices, replay, full snapshots, peer gaps, concurrent reads)")
