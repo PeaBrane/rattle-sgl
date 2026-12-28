@@ -79,7 +79,8 @@ def device_ids(model):
     # ordinal zero of its own single-device mask.
     devices = [str(torch.cuda.get_device_properties(i).uuid) for i in range(2)]
     p, d = ("GPU-" + str(UUID(value.removeprefix("GPU-"))) for value in devices)
-    assert p != d, "prefill and decode require distinct GPUs"
+    if p == d:
+        raise RuntimeError("prefill and decode require distinct GPUs")
     return {"peer": p, "prefill": p, "decode": d}
 
 
@@ -244,8 +245,8 @@ def evidence(arm):
 
 
 def run(args):
-    seed, other = prompts(args.model)
     report = dict(checks={}, pids={}, model=Path(args.model).name, devices=device_ids(args.model))
+    seed, other = prompts(args.model)
     with ExitStack() as stack:
         donor = serve(stack, args, report)
         first = donor.request("seed", seed, 12)

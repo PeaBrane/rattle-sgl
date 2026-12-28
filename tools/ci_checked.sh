@@ -98,7 +98,7 @@ run_case() {
     timeout --kill-after=10s 180s "$python" -B -u "$@" </dev/null 2>&1 | tee "$out/$name.log"
 }
 
-run_case unit -m unittest tests.test_compute_worker tests.native_bench tests.engine_resources tests.scale
+run_case unit -m unittest tests.test_compute_worker tests.test_split_peer tests.native_bench tests.engine_resources tests.scale
 run_case route-index -m protocols.route.test_index "$route"
 run_case spec-batch -m tests.spec_batch "$binary" "$out/protocols/spec"
 run_case delta-guard -m tests.delta_guard_smoke "$out/protocols/delta"
