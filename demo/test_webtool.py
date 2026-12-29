@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+from threading import Barrier
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from demo.space import chat, document, lookup, webtool
+from demo.space import chat, document, lookup, toolplan, webtool
 
 
 QUERY = "public example"
@@ -68,6 +69,26 @@ class Envelope(TestCase):
         self.assertTrue(prompt.endswith("<tool_call>\n<function=web_search>\n<parameter=query>\n"))
         self.assertNotIn("Previous", prompt)
         self.assertIn(body["messages"][-1]["content"], prompt)
+
+    def test_auto_plan_rejects_invalid_or_sensitive_operations(self):
+        chat.validate(dict(request(), tool="auto"), tools=webtool.MODES)
+        with self.assertRaises(ValueError):
+            chat.validate(dict(request(), tool="auto", document="private"), tools=webtool.MODES)
+        for raw in ('{}', 'null', '[] trailing', '[[]]', '[[1,2]]', '[["calculate",true]]',
+                    '[["weather","Berlin",3]]', '[["search_document","keys"]]',
+                    '[["web_search","look up"],["read_result","another"]]',
+                    '[["weather","Tokyo"],["weather"," TOKYO "]]',
+                    '[["web_search","https://private.example/"]]',
+                    '[["web_search","user@example.org"]]', '[["weather","Kyoto\\u0000City"]]',
+                    '[["taxi","Osaka 10 km USD"]]', '[["currency","-50 CAD to EUR"]]',
+                    '[["calculate","2**93000"]]', '[["web_search","\\ud800"]]',
+                    json.dumps([["calculate", str(i)] for i in range(5)])):
+            with self.subTest(plan=raw), self.assertRaises(webtool.InvalidTurn):
+                toolplan.parse(raw, "stop", "Find this")
+        with self.assertRaises(webtool.InvalidTurn):
+            toolplan.parse('[["web_search","public"]]', "stop", "My API key is private")
+        with self.assertRaises(webtool.InvalidTurn):
+            toolplan.parse('[]', "length", "Hello")
 
     def test_document_is_exclusive_and_bounded_by_bytes(self):
         body = dict(request(), tool="search_document", document="é" * (chat.MAX_DOCUMENT // 2))
@@ -132,6 +153,7 @@ class RealLane(TestCase):
         self.prompts = []
         self.retired = []
         self.plan = CALL
+        self.answer_for = lambda text: re.search(r"Public result = ([a-f0-9]+)", text)[1] + " [1]"
         self.grants = 0
         self.secret = secrets.token_hex(6)
         self.lookup = SimpleNamespace(search=Mock(side_effect=self.search),
@@ -159,7 +181,7 @@ class RealLane(TestCase):
             self.assertTrue(text.endswith(prefix))
             reply = self.plan.removeprefix(prefix)
         else:
-            reply = re.search(r"Public result = ([a-f0-9]+)", text)[1] + " [1]"
+            reply = self.answer_for(text)
         try:
             for token in map(ord, reply):
                 row = yield token
@@ -178,6 +200,82 @@ class RealLane(TestCase):
         tokens = webtool.prompt_ids(self.tokenizer, self.body["messages"], tool=self.body["tool"])
         webtool.run(self.lane, self.tokenizer, self.body, tokens, chat.MAX_PROMPT,
                     self.stop, self.frames.append, self.lookup)
+
+    def test_auto_no_calls_keeps_history_out_of_planning_and_in_the_answer(self):
+        self.body["tool"] = "auto"
+        self.plan = "[]"
+        self.answer_for = lambda text: "Hello"
+        self.drive()
+        self.assertNotIn("Previous private", self.prompts[0])
+        self.assertIn("Previous private", self.prompts[1])
+        self.assertEqual(self.frames[1]["phase"], "direct")
+        self.assertEqual(self.frames[-1]["text"], "Hello")
+        self.assertEqual(self.grants, 1)
+        self.lookup.search.assert_not_called()
+
+    def test_auto_invalid_tail_and_exact_truncation_never_start_a_lookup(self):
+        self.body["tool"] = "auto"
+        for tail in ('["shell","x"]', '["calculate","1/0"]', '["weather","bad@city"]', '["calculate","2"]'):
+            self.plan = '[["web_search","safe"],' + tail + ']'
+            if tail == '["calculate","2"]':
+                self.body["max_tokens"] = len(self.plan) - 1  # opening bracket is prefilled
+            with self.subTest(tail=tail), self.assertRaises(webtool.InvalidTurn):
+                self.drive()
+            self.lookup.search.assert_not_called()
+            self.assertIsNone(self.lane.proc)
+            self.prompts.clear()
+            self.retired.clear()
+
+    def test_auto_mixed_concurrent_results_are_ordered_and_consumed(self):
+        self.body["tool"] = "auto"
+        self.plan = ('[["web_search","example"],["weather","Tokyo"],'
+                     '["calculate","211*23"],["taxi","Tokyo 9 km USD"]]')
+        started = Barrier(3, timeout=2)
+
+        def search(query, stopped, *, read):
+            self.assertIsNone(self.lane.proc)
+            started.wait()
+            return "Wikipedia", [dict(title="Title", snippet="Public result = " + self.secret,
+                                      url="https://example.org/")]
+
+        def weather(calls, stopped):
+            started.wait()
+            return [None]
+
+        def rates(calls, stopped):
+            started.wait()
+            return [("Fare estimate", [{"title": "Source", "url": "https://example.com/"}])]
+
+        self.lookup.search.side_effect = search
+        with patch.object(toolplan.weather, "batch", weather), patch.object(toolplan.rates, "batch", rates):
+            self.drive()
+        self.assertEqual(self.grants, 1)
+        self.assertEqual(self.retired, [0, 0])
+        self.assertEqual(self.frames[-1]["text"], self.secret + " [1]")
+        self.assertFalse(any(self.frames[-1]["stats"].values()))
+        self.assertEqual(self.frames[1]["phase"], "batch")
+        rows = self.frames[2]["results"]
+        self.assertEqual([(r["tool"], r["query"]) for r in rows], [tuple(p) for p in json.loads(self.plan)])
+        self.assertIn("error", rows[1])
+        self.assertEqual(rows[2]["result"], "4853")
+        self.assertEqual(rows[3]["sources"][0]["title"], "Source")
+        prompt = self.prompts[-1]
+        self.assertNotIn("https://example.", prompt)
+        positions = [prompt.index(s) for s in (self.secret, "No result available", "4853", "Fare estimate")]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_auto_stop_discards_late_batch_and_does_not_restart(self):
+        self.body["tool"] = "auto"
+        self.plan = '[["calculate","1+1"],["weather","Tokyo"]]'
+        def late(calls, stopped):
+            self.assertTrue(self.stop.set())
+            return ["late result"]
+        with patch.object(toolplan.weather, "batch", late):
+            self.drive()
+        self.assertEqual(self.retired, [0])
+        self.assertEqual(self.frames[-1]["reason"], "cancelled")
+        self.assertNotIn("late result", str(self.frames))
+        self.assertFalse(self.stop.set())
 
     def test_hidden_call_result_consumed_once(self):
         self.drive()

@@ -51,6 +51,7 @@ def turn(query, cancel=False, early=False):
     first = start = done = None
     phases = []
     evidence = None
+    plan = None
     with post("/chat", query) as response:
         assert response.headers.get_content_type() == "application/x-ndjson"
         for line in response:
@@ -64,6 +65,12 @@ def turn(query, cancel=False, early=False):
                 phases.append(frame["phase"])
                 if frame["phase"] == "sources":
                     evidence = frame
+                elif frame["phase"] == "batch":
+                    plan = frame["calls"]
+                    print("selected", plan, flush=True)
+                elif frame["phase"] == "results":
+                    evidence = frame["results"]
+                    print("evidence", evidence, flush=True)
                 continue
             if kind == "start":
                 assert start is None and frame["stats"]["active"] == 1
@@ -86,7 +93,13 @@ def turn(query, cancel=False, early=False):
                 done = frame
             else:
                 raise AssertionError(kind)
-    if query.get("tool"):
+    if query.get("tool") == "auto":
+        assert phases == ["planning", "batch", "results"], phases
+        assert 1 <= len(plan) <= 4 and len(plan) == len(evidence)
+        assert [{"tool": row["tool"], "query": row["query"]} for row in evidence] == plan
+        assert "<tool_call>" not in done["text"]
+        done["results"] = evidence
+    elif query.get("tool"):
         assert phases == ["planning", "searching", "sources"], phases
         assert evidence and evidence["query"].strip() and "<tool_call>" not in done["text"]
         links = evidence["sources"]
@@ -110,6 +123,25 @@ def turn(query, cancel=False, early=False):
     print(json.dumps(dict(done, client_ttft_s=round(first, 3) if first else None, elapsed_s=round(monotonic()-sent, 3))),
           flush=True)
     return done
+
+
+def test_auto():
+    query = question("What time is it in Tokyo, what’s the weather there, and about how much is a "
+                     "10 km taxi ride in USD?", limit=128)
+    result = turn(dict(query, tool="auto"))
+    assert result["reason"] == "stop"
+    rows = {item["tool"]: item for item in result["results"]}
+    assert {"weather", "local_time", "taxi"} <= rows.keys()
+    assert all(r.get("result") and "Tokyo" in r["result"] for r in rows.values())
+    text = re.sub(r"[,*]", "", result["text"])
+    clock = re.search(r" (\d\d:\d\d) (AM|PM) ", rows["local_time"]["result"])
+    assert clock and re.search(rf"(?<!\d)0?{clock[1].lstrip('0')}\s*{clock[2]}\b", text, re.I)
+    current = re.search(r"CURRENT \([^)]+\) ([-.\d]+) °C, ([^.]+)\.", rows["weather"]["result"])
+    assert current and current[1] in text and current[2] in text.lower()
+    fare = rows["taxi"]["result"]
+    dollars = re.search(r"≈ ([.\d]+) USD", fare)
+    assert "4,400 JPY" in fare and dollars and dollars[1] in text
+    print("PASS hosted Auto", flush=True)
 
 
 def test_tool(tool):
@@ -207,7 +239,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf", action="store_true", help="Use the caller's free ZeroGPU quota")
     parser.add_argument("--lite", action="store_true")
-    tools = ("web_search", "read_result", "search_document", "calculate", "weather", "local_time")
+    tools = ("auto", "web_search", "read_result", "search_document", "calculate", "weather", "local_time")
     parser.add_argument("mode", choices=("limits", "chat", "all", "nemotron", *tools), default="all", nargs="?")
     args = parser.parse_args()
     if args.lite:
@@ -219,10 +251,12 @@ if __name__ == "__main__":
         from huggingface_hub import HfApi, get_token
 
         api = HfApi()
-        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (90 if hybrid else 135):
+        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (80 if hybrid else 135):
             raise SystemExit("Requires sufficient included free quota")
         headers["X-HF-Authorization"] = "Bearer " + get_token()
-    if args.mode in tools:
+    if args.mode == "auto":
+        test_auto()
+    elif args.mode in tools:
         test_tool(args.mode)
     else:
         if args.mode != "chat":

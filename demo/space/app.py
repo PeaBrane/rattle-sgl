@@ -112,7 +112,7 @@ def hybrid_forward(row):
         row = yield token
 
 
-@spaces.GPU(**({"size": "xlarge", "duration": 45} if HYBRID else {"duration": 15}))
+@spaces.GPU(**({"size": "xlarge", "duration": 40} if HYBRID else {"duration": 15}))
 def gpu_steps(address, filename, row):
     worker = webtool.cold_batches(hybrid_forward, row) if HYBRID else forward(filename, row)
     with socket.socket(socket.AF_UNIX) as peer, closing(worker) as model:
@@ -259,7 +259,7 @@ async def produce(body, tokens, stop, events):
 async def chat(request: Request):
     body = await read_body(request)
     try:
-        validate(body, tools=webtool.TOOLS if HYBRID else ())
+        validate(body, tools=webtool.MODES if HYBRID else ())
     except UnicodeError:
         raise HTTPException(400, "Use valid Unicode.") from None
     except ValueError as exc:

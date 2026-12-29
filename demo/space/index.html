@@ -114,6 +114,11 @@
     .sources ol { margin: 5px 0 12px; padding-left: 1.6em; }
     .sources a { display: inline-block; padding-block: 3px; color: var(--brand); text-underline-offset: 3px; }
     .sources small { margin-left: .5em; color: var(--sub); }
+    .tool-batch { margin-top: 7px; font-size: 13px; color: var(--sub); }
+    .tool-batch summary { width: fit-content; padding: 4px 0; cursor: pointer; font-weight: 550; }
+    .tool-batch summary:hover, .tool-batch[open] summary { color: var(--brand); }
+    .tool-batch .sources { border-top: 1px solid var(--line); padding-top: 8px; }
+    .tool-batch .unavailable { color: var(--error); }
     .tool-result { margin: 5px 0 12px; border-left: 2px solid var(--brand); border-radius: 0 8px 8px 0; background: var(--rail); color: var(--ink); padding: 8px 12px; max-height: 12em; overflow: auto; white-space: pre-wrap; }
     .pending { margin-top: 8px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
     .metrics { margin-top: 9px; font-size: 12px; color: var(--sub); font-variant-numeric: tabular-nums; }
@@ -186,6 +191,7 @@
     @media (pointer: coarse) {
       .controls button, .send, #tool, #tool-file::file-selector-button { min-height: 44px; min-width: 44px; }
       .sources a { padding-block: 8px; }
+      .tool-batch summary { padding-block: 11px; }
       .examples button { min-height: 35px; }
     }
   </style>
@@ -222,15 +228,17 @@
         </div>
         <form id="composer" class="composer" autocomplete="off">
           <div id="examples" class="examples" aria-label="Prompt suggestions">
-            <button type="button" data-prompt="I have one quiet morning in Kyoto. Where should I go?">Kyoto morning</button>
+            <button id="tokyo" type="button" data-prompt="What time is it in Tokyo, what’s the weather there, and about how much is a 10 km taxi ride in USD?" hidden>Tokyo trip</button>
+            <button id="kyoto" type="button" data-prompt="I have one quiet morning in Kyoto. Where should I go?">Kyoto morning</button>
             <button type="button" data-prompt="Write a haiku about a canal in Kyoto at dawn.">Write a haiku</button>
             <button type="button" data-prompt="Explain how sea otters keep warm in cold water in two short sentences.">Explain something</button>
           </div>
           <p id="notice" class="notice" hidden></p>
           <div class="search-control row" id="search-control" hidden>
-            <label for="tool">Tool</label>
+            <label for="tool">Tools</label>
             <select id="tool" aria-describedby="search-disclosure" autocomplete="off">
-              <option value="" selected>Off</option>
+              <option value="auto" selected>Auto</option>
+              <option value="">Off</option>
               <option value="web_search">Web search</option>
               <option value="read_result">Read top result</option>
               <option value="calculate">Calculator</option>
@@ -296,6 +304,7 @@
         <div class="tool-result" role="region" aria-label="Tool result" dir="auto" tabindex="0" hidden></div>
         <ol hidden></ol>
       </div>
+      <details class="tool-batch" hidden><summary></summary></details>
       <p class="pending">Waiting for the engine…</p>
       <div class="answer" hidden></div>
       <p class="metrics" hidden></p>
@@ -376,7 +385,7 @@
     const ui = Object.fromEntries([
       "new-chat", "engine-toggle", "layout", "transcript", "messages", "empty", "composer",
       "examples", "notice", "message", "send", "send-icon", "engine", "engine-status", "rate",
-      "search-control", "tool", "tool-file", "search-disclosure",
+      "search-control", "tool", "tool-file", "search-disclosure", "tokyo", "kyoto",
       "spark", "spark-line", "usage", "cache", "cache-scope", "meter", "meter-label", "ticks", "scheduler", "announcement",
     ].map(id => [id, node(id)]));
     const fields = Array.from(ui.engine.querySelectorAll("[data-field]"), label => ({
@@ -419,21 +428,30 @@
 
     const webDisclosure = "A query derived from your current message may be sent to Tavily and Wikipedia.";
     const cityDisclosure = "Enter a city, such as Kyoto, Japan. This Space sends the location to Open-Meteo.";
+    const autoLabels = {
+      web_search: "Web search", read_result: "Top result", calculate: "Calculator",
+      weather: "Weather", local_time: "Local time", currency: "Exchange rate", taxi: "Taxi estimate",
+    };
     const tools = {
+      auto: {hint: "Auto may send generated queries to Tavily or Wikipedia and city names to Open-Meteo. Exchange rates come from the ECB."},
       web_search: {hint: "Ask a factual question. " + webDisclosure, action: "Searching the web for", providers: ["Tavily", "Wikipedia"]},
       read_result: {hint: "Enter search terms to read the top result. " + webDisclosure, action: "Looking up the top result for", providers: ["Tavily", "Wikipedia"]},
       calculate: {hint: "Try arithmetic, unit conversions (12 mi to km) or date math (2024-02-28 + 1 day). Runs on this Space.", action: "Calculating", providers: ["Calculator"]},
       search_document: {hint: "Enter keywords. Choose a UTF-8 .txt, .md, .csv or .json file up to 128 KiB. Each search sends its text only to this Space.", action: "Searching the file for", providers: ["Document"]},
       weather: {hint: cityDisclosure, action: "Checking the weather in", providers: ["Open-Meteo"]},
       local_time: {hint: cityDisclosure, action: "Checking local time in", providers: ["Open-Meteo"]},
+      currency: {providers: ["Rates"]},
+      taxi: {providers: ["Rates"]},
     };
 
     function selectedTool() {
-      return !ui["search-control"].hidden && Object.hasOwn(tools, ui.tool.value) ? ui.tool.value : "";
+      return !ui["search-control"].hidden && tools[ui.tool.value]?.hint ? ui.tool.value : "";
     }
 
     function configureTool() {
       const tool = selectedTool();
+      ui.tokyo.hidden = tool !== "auto";
+      ui.kyoto.hidden = tool === "auto";
       ui["tool-file"].value = "";
       ui["tool-file"].hidden = tool !== "search_document";
       ui["search-disclosure"].textContent = tools[tool]?.hint ?? "";
@@ -592,7 +610,7 @@
 
     function newChat() {
       if (active) abandon(active);
-      ui.tool.value = "";
+      ui.tool.value = selectedTool() ? "auto" : "";
       session = hasUUID ? crypto.randomUUID() : null;
       history = [];
       ui.messages.replaceChildren(ui.empty);
@@ -727,35 +745,85 @@
       }
     }
 
+    function showEvidence(row, tool, {provider, query, sources, result}, label) {
+      if (!tool.providers.includes(provider) || typeof query !== "string" || !Array.isArray(sources)) {
+        throw new Error("Invalid tool evidence");
+      }
+      const list = row.querySelector("ol");
+      if (provider !== "Document" && provider !== "Calculator") sourceLinks(list, sources);
+      else list.hidden = true;
+      const output = row.querySelector(".tool-result");
+      output.textContent = typeof result === "string" ? result : "";
+      output.hidden = !output.textContent;
+      label ??= output.hidden ? (list.hidden ? "No links available" : "Sources") : "Tool result";
+      const status = `${label} · ${provider} · “${query}”`;
+      row.querySelector("p").textContent = status;
+      row.hidden = false;
+      return status;
+    }
+
+    function showBatch(request, results) {
+      if (!request.calls || !Array.isArray(results) || results.length !== request.calls.length) {
+        throw new Error("Incomplete tool results");
+      }
+      const details = request.reply.querySelector(".tool-batch");
+      const labels = [];
+      const rows = results.map((result, index) => {
+        const {tool, query} = request.calls[index];
+        if (result?.tool !== tool || result.query !== query) throw new Error("Mismatched tool result");
+        const row = request.reply.querySelector(".sources").cloneNode(true);
+        const label = autoLabels[tool];
+        if (typeof result.error === "string") {
+          labels.push(label + " unavailable");
+          row.querySelector("p").textContent = `${label} · “${query}” · ${result.error}`;
+          row.classList.add("unavailable");
+          row.hidden = false;
+        } else {
+          labels.push(label);
+          showEvidence(row, tools[tool], result, label);
+        }
+        return row;
+      });
+      const status = labels.join(" · ");
+      details.querySelector("summary").textContent = status;
+      details.append(...rows);
+      details.hidden = false;
+      return status;
+    }
+
     function handleSearch(request, frame) {
       const tool = tools[request.tool];
       if (!tool || request.searchEnded) throw new Error("Unexpected tool frame");
-      const {phase, provider, query, sources, result} = frame;
-      const summary = request.reply.querySelector(".sources");
+      const auto = request.tool === "auto";
+      const {phase, query, calls} = frame;
       let status;
-      if (phase === "planning") {
+      if (phase === "planning" && !request.planning) {
+        request.planning = true;
         setPhase("Planning", true);
-        status = "Preparing the selected tool…";
-      } else if (phase === "searching" && typeof query === "string") {
+        status = auto ? "Thinking…" : "Preparing the selected tool…";
+      } else if (auto && phase === "batch" && request.planning && !request.calls) {
+        if (!Array.isArray(calls) || !calls.length || calls.length > 4 ||
+            calls.some(call => typeof call?.tool !== "string" || !Object.hasOwn(autoLabels, call.tool) || typeof call.query !== "string")) {
+          throw new Error("Invalid tool batch");
+        }
+        request.calls = calls;
+        setPhase("Using tools", true);
+        const labels = calls.map(call => autoLabels[call.tool].toLowerCase());
+        status = `Checking ${new Intl.ListFormat("en").format(labels)}…`;
+      } else if (!auto && phase === "searching" && typeof query === "string") {
         setPhase("Using tool", true);
         status = `${tool.action} “${query}”…`;
       } else {
-        if (phase === "sources" && tool.providers.includes(provider) &&
-            typeof query === "string" && Array.isArray(sources)) {
-          const list = summary.querySelector("ol");
-          if (provider !== "Document" && provider !== "Calculator") sourceLinks(list, sources);
-          else list.hidden = true;
-          const output = summary.querySelector(".tool-result");
-          output.textContent = typeof result === "string" ? result : "";
-          output.hidden = !output.textContent;
-          const label = output.hidden ? (list.hidden ? "No links available" : "Sources") : "Tool result";
-          status = `${label} · ${provider} · “${query}”`;
+        if (auto && phase === "direct" && request.planning && !request.calls) {
+          status = "Waiting for Rattle’s reply.";
+        } else if (auto && phase === "results") {
+          status = showBatch(request, frame.results);
+        } else if (!auto && phase === "sources") {
+          status = showEvidence(request.reply.querySelector(".sources"), tool, frame);
         } else {
           throw new Error("Invalid tool frame");
         }
         request.searchEnded = true;
-        summary.querySelector("p").textContent = status;
-        summary.hidden = false;
         setPhase("Waiting", true);
       }
       request.pending.textContent = request.searchEnded ? "Waiting for the model…" : status;
@@ -950,7 +1018,7 @@
     });
 
     toggleEngine(!matchMedia("(max-width: 720px)").matches);
-    ui.tool.value = "";
+    ui.tool.value = ui["search-control"].hidden ? "" : "auto";
     configureTool();
   </script>
 </body>

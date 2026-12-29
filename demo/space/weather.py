@@ -40,6 +40,10 @@ _calls = deque()
 _until = 0
 
 
+class _RateLimited(ValueError):
+    pass
+
+
 def _name(value):
     if not isinstance(value, str) or not 2 <= len(value) <= 80 or not value[0].isalpha():
         raise ValueError(_ERROR)
@@ -68,6 +72,7 @@ def _get(endpoint, params, expired):
         with conn.getresponse() as response:
             if response.status == 429:
                 _until = monotonic() + _backoff(response.getheader("Retry-After", ""))
+                raise _RateLimited(_ERROR)
             if response.status != 200 or response.headers.get_content_type() != "application/json":
                 raise ValueError(_ERROR)
             raw = bytearray()
@@ -82,24 +87,24 @@ def _get(endpoint, params, expired):
     raise ValueError(_ERROR)
 
 
-def _report(params, time_only, expired):
+def _reports(params, with_weather, expired):
     place = _get("city", params, expired)["results"][0]
     location = f"{_name(place['name'])}, {_name(place['country'])}"
     key = place["timezone"]
     if len(key) > 64 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}", key):
         raise ValueError(_ERROR)
     zone = ZoneInfo(key)
-    if not time_only:
-        data = _get("weather", {
-            "latitude": _number(place["latitude"], 90), "longitude": _number(place["longitude"], 180),
-            "timezone": key, "forecast_days": 2, "temperature_unit": "celsius",
-            "current": "temperature_2m,weather_code",
-            "daily": "temperature_2m_min,temperature_2m_max,weather_code",
-        }, expired)
     now = datetime.now(zone)
-    if time_only:
-        marker = "AM" if now.hour < 12 else "PM"
-        return f"{location} · {now:%Y-%m-%d %I:%M} {marker} ({key}, UTC{now:%z})."
+    marker = "AM" if now.hour < 12 else "PM"
+    yield "local_time", f"{location} · {now:%Y-%m-%d %I:%M} {marker} ({key}, UTC{now:%z})."
+    if not with_weather or expired():
+        return
+    data = _get("weather", {
+        "latitude": _number(place["latitude"], 90), "longitude": _number(place["longitude"], 180),
+        "timezone": key, "forecast_days": 2, "temperature_unit": "celsius",
+        "current": "temperature_2m,weather_code",
+        "daily": "temperature_2m_min,temperature_2m_max,weather_code",
+    }, expired)
     parts = [f"{location} · {now:%Y-%m-%d %H:%M} ({key}, UTC{now:%z})."]
     current, daily = data["current"], data["daily"]
     stamp = datetime.fromisoformat(current["time"])
@@ -118,17 +123,14 @@ def _report(params, time_only, expired):
             raise ValueError(_ERROR)
         sky = _CODES[_number(daily["weather_code"][i], 99)]
         parts.append(f"{day} forecast, {sky}, low {low:g} °C, high {high:g} °C.")
-    return " ".join(parts)
+    yield "weather", " ".join(parts)
 
 
-def lookup(query: str, stopped, *, time_only: bool) -> str:
-    """Reserve at most two calls. A timed-out worker holds the gate until it exits."""
-    global _until
-    start = monotonic()
-    deadline = start + _BUDGET
+def validate(query: str) -> dict:
+    """Build geocoding parameters without network or quota use."""
     if not isinstance(query, str) or len(query) > 96 or not query.isprintable():
         raise ValueError(_ERROR)
-    city, comma, country = normalize("NFKC", query).partition(",")
+    city, comma, country = " ".join(normalize("NFKC", query).split()).partition(",")
     params = {"name": _name(city.strip()), "count": 1}
     if comma:
         country = _name(country.strip())
@@ -136,39 +138,77 @@ def lookup(query: str, stopped, *, time_only: bool) -> str:
             params["countryCode"] = country.upper()
         else:
             params["name"] += ", " + country
+    return params
+
+
+def batch(calls: list[tuple[str, str]], stopped) -> list[str | None]:
+    """Validate the entire plan, then share one deadline and one geocode per city."""
+    global _until
+    start = monotonic()
+    deadline = start + _BUDGET
+    if not isinstance(calls, list) or len(calls) > 4:
+        raise ValueError(_ERROR)
+    plan, cities, forecasts = [], {}, set()
+    for item in calls:
+        if not isinstance(item, tuple) or len(item) != 2 or item[0] not in ("weather", "local_time"):
+            raise ValueError(_ERROR)
+        tool, query = item
+        params = validate(query)
+        key = (params["name"].casefold(), params.get("countryCode"))
+        cities.setdefault(key, params)
+        if tool == "weather":
+            forecasts.add(key)
+        plan.append((tool, key))
 
     def expired():
         return monotonic() >= deadline or stopped()
 
-    result = []
+    missing = [None] * len(plan)
+    results = {}
 
     def run():
         try:
-            result.append(_report(params, time_only, expired))
-        except (OSError, HTTPException, ValueError, TypeError, LookupError, RecursionError, OverflowError):
-            pass
+            for key, params in cities.items():
+                if expired():
+                    break
+                try:
+                    for tool, report in _reports(params, key in forecasts, expired):
+                        if not expired() and len(report) <= 600:
+                            results[tool, key] = report
+                except _RateLimited:
+                    break
+                except (OSError, HTTPException, ValueError, TypeError, LookupError, RecursionError, OverflowError):
+                    continue
         finally:
             _gate.release()
 
-    if expired() or not _gate.acquire(blocking=False):
-        raise ValueError(_ERROR)
+    if not plan or expired() or not _gate.acquire(blocking=False):
+        return missing
     # A rolling 9,500 requests/day also stays below 300,000 in a 31-day month.
     while _calls and _calls[0] <= start - 86400:
         _calls.popleft()
-    cost = 1 if time_only else 2
+    cost = len(cities) + len(forecasts)
     if start < _until or len(_calls) + cost > 9500:
         _gate.release()
-        raise ValueError(_ERROR)
+        return missing
     _calls.extend([start] * cost)
-    _until = start + 2
+    _until = start + max(2, cost)
     try:
         worker = Thread(target=run, daemon=True)
         worker.start()
     except RuntimeError:
         _gate.release()
-        raise ValueError(_ERROR) from None
+        return missing
+    # A blocked worker keeps the gate until it exits. Snapshot completed items only.
     while worker.is_alive() and not expired():
         worker.join(timeout=0.05)
-    if expired() or not result or len(result[0]) > 600:
+    done = results.copy()
+    return missing if stopped() else [done.get(item) for item in plan]
+
+
+def lookup(query: str, stopped, *, time_only: bool) -> str:
+    tool = "local_time" if time_only else "weather"
+    result, = batch([(tool, query)], stopped)
+    if result is None:
         raise ValueError(_ERROR)
-    return result[0]
+    return result

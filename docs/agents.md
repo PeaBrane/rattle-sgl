@@ -7,8 +7,8 @@ The SDK owns the agent loop and executes one in-memory fixture. The test
 offers one non-strict function with `/no_think` and a 128-token limit.
 The harness must authorize calls and validate arguments before execution.
 [Public Nemotron chat](../demo/README.md#optional-tools-on-nemotron) has
-a separate one-call Python adapter. It exposes only the read-only tool chosen
-in the composer.
+a separate Python adapter. Auto runs up to four independent read-only calls
+in one round. Explicit selection limits the turn to one tool.
 
 ## Run the real-model smoke test
 

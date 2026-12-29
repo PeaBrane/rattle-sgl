@@ -11,7 +11,8 @@ SPACE = "PeaBrane/rattle-sgl"
 LITE = "PeaBrane/rattle-sgl-lite"
 SHA = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
 PUBLIC = ("README.md", "requirements.txt", "app.py", "chat.py", "index.html",
-          "lookup.py", "webtool.py", "document.py", "calculate.py", "weather.py")
+          "lookup.py", "webtool.py", "document.py", "calculate.py", "weather.py",
+          "toolplan.py", "rates.py")
 ROOT = Path(__file__).parent / "space"
 
 

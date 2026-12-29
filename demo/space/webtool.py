@@ -1,14 +1,15 @@
-"""One explicitly enabled tool per turn. Two cold requests share one GPU grant."""
+"""Auto planning and explicit tool calls. Two cold requests share one GPU grant."""
 from contextlib import closing
 import json
 import re
 import unicodedata
 
 if __package__:
-    from . import calculate, document, weather
+    from . import calculate, document, toolplan, weather
 else:
     import calculate
     import document
+    import toolplan
     import weather
 
 
@@ -33,8 +34,8 @@ CALL = re.compile(
 MARKER = re.compile(r"<\s*/?\s*(?:tool|function|parameter|think)", re.I)
 
 
-class InvalidTurn(Exception):
-    """A displayable error with no model or provider text."""
+InvalidTurn = toolplan.InvalidTurn
+MODES = frozenset(TOOLS) | {"auto"}
 
 
 def query_from(text, reason, tool):
@@ -49,13 +50,17 @@ def query_from(text, reason, tool):
 
 
 def call_prefix(tool):
+    if tool == "auto":
+        return "["
     return f"<tool_call>\n<function={tool}>\n<parameter=query>\n"
 
 
 def prompt_ids(tokenizer, messages, *, tool=None):
     kwargs = {}
-    if tool:
-        # Neither chat history nor document contents enter the outbound query planner.
+    # Neither chat history nor file contents enter either planner.
+    if tool == "auto":
+        messages = [{"role": "system", "content": toolplan.PROMPT}, messages[-1]]
+    elif tool:
         messages = [{"role": "system", "content": PLAN}, messages[-1]]
         kwargs["tools"] = [{"type": "function", "function": {
             "name": tool, "description": TOOLS[tool],
@@ -64,8 +69,7 @@ def prompt_ids(tokenizer, messages, *, tool=None):
         }}]
     rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                              enable_thinking=False, **kwargs)
-    # The picker acts as an explicit tool choice. The model supplies the value
-    # and closing tags, which still have to pass validation after EOS.
+    # The model must complete the selected format and reach EOS.
     if tool:
         rendered += call_prefix(tool)
     return tokenizer.encode(rendered, add_special_tokens=False)
@@ -140,9 +144,83 @@ def evidence(provider, query, sources, data):
         ])
     if provider == "Document":
         frame["result"] = "\n".join(f'[{d["id"]}] {d["title"]} · {d["excerpt"]}' for d in data)
-    elif provider in ("Calculator", "Open-Meteo"):
+    elif provider in ("Calculator", "Open-Meteo", "Rates"):
         frame["result"] = data[0]["excerpt"]
     return frame
+
+
+def auto_prompt(tokenizer, messages, calls, results, capacity):
+    # Nemotron's template serializes tool responses in order, omitting the IDs.
+    # Keep a stable association in both the rendered result and the visible evidence.
+    functions = [{"type": "function", "id": f"call{i}",
+                  "function": {"name": call.tool, "arguments": {"query": call.query}}}
+                 for i, call in enumerate(calls, 1)]
+    instructions = (ANSWER + " Give one short line per requested item. Include every result. "
+                    "Copy clock time with AM or PM, CURRENT temperature and conditions, calculated "
+                    "amounts and units exactly. For fares include both currencies and assumptions. "
+                    "Cite web excerpts like [1]. Say when data is unavailable. Never guess.")
+    for count, size in ((3, 1400), (2, 300), (1, 120)):
+        conversation = [{"role": "system", "content": instructions}, *messages,
+                        {"role": "assistant", "content": "", "tool_calls": functions}]
+        frames = []
+        for call, function, result in zip(calls, functions, results, strict=True):
+            row = call.public()
+            if result is None:
+                row["error"] = "No result available"
+                value = {"error": row["error"]}
+            else:
+                provider, sources, links = result
+                # Only web snippets can be shortened. Never clip a numeric result.
+                if call.tool in toolplan.WEB:
+                    value = [{"id": i, "title": clean(s["title"])[:96],
+                              "excerpt": clean(s["snippet"])[:size]}
+                             for i, s in enumerate(sources[:count], 1)]
+                else:
+                    value = [{"excerpt": clean(sources[0]["snippet"])}]
+                item = evidence(provider, call.query, sources, value)
+                row.update(provider=provider, sources=item["sources"] + links)
+                if "result" in item:
+                    row["result"] = item["result"]
+            frames.append(row)
+            payload = {"tool": call.tool, "query": call.query, "result": value}
+            conversation.append({"role": "tool", "tool_call_id": function["id"],
+                                 "content": json.dumps(payload, ensure_ascii=False)})
+        prompt = prompt_ids(tokenizer, conversation)
+        if len(prompt) <= capacity:
+            return prompt, frames
+    raise InvalidTurn("No room for tool results. Try a shorter chat.")
+
+
+def prepare_auto(tokenizer, messages, planning, capacity, stop, emit, lookup):
+    text = call_prefix("auto") + planning["text"]
+    calls = toolplan.parse(text, planning["reason"], messages[-1]["content"])
+    if not calls:
+        prompt = prompt_ids(tokenizer, messages)
+        if len(prompt) > capacity:
+            raise InvalidTurn("No room for chat history. Try a shorter chat.")
+        return prompt, dict(type="search", phase="direct")
+
+    emit(dict(type="search", phase="batch", calls=[call.public() for call in calls]))
+    if stop.is_set():
+        return None, None
+    results = toolplan.dispatch(calls, stop.is_set, lookup)
+    if stop.is_set():
+        return None, None
+    prompt, rows = auto_prompt(tokenizer, messages, calls, results, capacity)
+    return prompt, dict(type="search", phase="results", results=rows)
+
+
+def prepare_manual(tokenizer, body, planning, capacity, stop, emit, lookup):
+    tool = body["tool"]
+    query = query_from(call_prefix(tool) + planning["text"], planning["reason"], tool)
+    emit(dict(type="search", phase="searching", query=query))
+    if stop.is_set():
+        return None, None
+    provider, sources = execute(body, query, stop.is_set, lookup)
+    if not sources:
+        raise InvalidTurn("No sources found. Try a more specific question.")
+    prompt, data = response_prompt(tokenizer, body["messages"], tool, query, sources, capacity)
+    return prompt, evidence(provider, query, sources, data)
 
 
 def cold_batches(forward, first):
@@ -199,7 +277,7 @@ class Grant:
 
 
 def run(lane, tokenizer, body, tokens, capacity, stop, emit, lookup):
-    """Only a complete, retired EOS call can reach a tool."""
+    """Only a complete, retired EOS plan can reach a provider."""
     tool = body["tool"]
 
     def cancelled():
@@ -214,7 +292,7 @@ def run(lane, tokenizer, body, tokens, capacity, stop, emit, lookup):
 
     def answer(frame):
         if MARKER.search(frame.get("text", "")):
-            raise InvalidTurn("Only one tool call per question is allowed.")
+            raise InvalidTurn("The answer cannot start a second round of tool calls.")
         emit(frame)
 
     if lane.kv_bytes is not None:
@@ -225,22 +303,19 @@ def run(lane, tokenizer, body, tokens, capacity, stop, emit, lookup):
                       worker=grant.steps, intermediate=True)
         if stop.is_set():
             return cancelled()
-        query = query_from(call_prefix(tool) + planning["text"], planning["reason"], tool)
-        emit(dict(type="search", phase="searching", query=query))
-        if stop.is_set():
-            return cancelled()
         try:
-            provider, sources = execute(body, query, stop.is_set, lookup)
+            if tool == "auto":
+                prompt, frame = prepare_auto(tokenizer, body["messages"], planning, capacity, stop, emit, lookup)
+            else:
+                prompt, frame = prepare_manual(tokenizer, body, planning, capacity, stop, emit, lookup)
         except InvalidTurn:
             if stop.is_set():
                 return cancelled()
             raise
         if stop.is_set():
             return cancelled()
-        if not sources:
-            raise InvalidTurn("No sources found. Try a more specific question.")
-        prompt, data = response_prompt(tokenizer, body["messages"], tool, query, sources, capacity)
+        emit(frame)
         if stop.is_set():
             return cancelled()
-        emit(evidence(provider, query, sources, data))
-        lane.generate(body["session"], prompt, body["max_tokens"], stop, answer, worker=grant.steps)
+        publish = emit if frame["phase"] == "direct" else answer
+        lane.generate(body["session"], prompt, body["max_tokens"], stop, publish, worker=grant.steps)

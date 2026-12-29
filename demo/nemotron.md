@@ -25,7 +25,10 @@ Python and PyTorch handle HTTP, tokenization and model execution. The checks
 cover individual scheduler transitions and exclude the model and CUDA.
 Duplicates need a private scheduler release.
 
-Tools are optional and start off. Pick one and ask a self-contained question.
+**Auto** starts on. Try the Tokyo trip example to combine time, weather and
+a distance-based taxi estimate. Nemotron plans up to four independent calls
+from your latest question. Expand the summary to see results and sources.
+Choose **Off** to disable tools or pick a single tool explicitly.
 Web search and Read top result may send a generated query from your latest
 message to Tavily and Wikipedia. Weather and local time send a city to
 [Open-Meteo](https://open-meteo.com/). Summaries adapt their data and
@@ -33,11 +36,16 @@ message to Tavily and Wikipedia. Weather and local time send a city to
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) for this
 [noncommercial demo](https://open-meteo.com/en/terms). No provider keys are used.
 
+Auto uses [ECB reference rates](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml)
+without sending amounts. [Tokyo estimates](https://www.taxi-tokyo.or.jp/english/call/pricelist.html)
+cover daytime trips up to 20 km in the 23 wards and exclude congestion, fees,
+tolls and surcharges. They are estimates only.
+
 The calculator handles arithmetic, unit conversions and ISO date math. File
 search sends UTF-8 TXT, Markdown, CSV or JSON text up to 128 KiB to this
 Space only. Change tools or start a new chat to clear the file selection.
-Use public files only. Each turn can run one tool. Results and citations may
-be inaccurate. Tool execution and parsing are outside the scheduler proof.
+File search is manual only. Use public files only. Results and citations
+may be inaccurate. Tool execution and parsing are outside the scheduler proof.
 
 One chat turn runs at a time. The model uses attention and recurrent state
 within a turn. Each new question replays the conversation from the start.

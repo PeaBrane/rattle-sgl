@@ -83,12 +83,83 @@ class Weather(TestCase):
 
     def test_local_clock_distinguishes_noon_and_midnight(self):
         for hour, marker in ((0, "AM"), (12, "PM")):
-            with patch.object(Clock, "now", return_value=datetime(2026, 12, 29, hour, 1, tzinfo=UTC)), \
-                    patch.object(weather, "_get", return_value={
-                        "results": [{"name": "London", "country": "UK", "timezone": "Europe/London"}]
-                    }):
-                report = weather._report({}, True, lambda: False)
+            weather._until = 0
+            self.client.getresponse.return_value = city(name="London", country="UK", timezone="Europe/London")
+            with patch.object(Clock, "now", return_value=datetime(2026, 12, 29, hour, 1, tzinfo=UTC)):
+                report = self.lookup("London", time_only=True)
                 self.assertIn(f"12:01 {marker}", report)
+
+    def test_batch_shares_city_and_forecast_and_restores_request_order(self):
+        self.client.getresponse.side_effect = [
+            city(), forecast(), city(name="New York", country="United States", timezone="America/New_York"),
+        ]
+        calls = [("weather", "Berlin, DE"), ("local_time", "New York"),
+                 ("local_time", " berlin , de "), ("weather", "BERLIN,DE")]
+        report, new_york, berlin, duplicate = weather.batch(calls, self.stop.is_set)
+        self.assertIn("CURRENT (model estimate at 02:15) 6.4 °C", report)
+        self.assertIn("New York, United States · 2026-10-24 09:30 PM", new_york)
+        self.assertIn("Berlin, Germany · 2026-10-25 02:30 AM", berlin)
+        self.assertNotIn("CURRENT", berlin)
+        self.assertEqual(report, duplicate)
+        self.assertEqual(self.client.request.call_count, 3)
+        self.assertEqual(len(weather._calls), 3)
+
+    def test_missing_city_and_failed_forecast_leave_other_items_available(self):
+        self.client.getresponse.side_effect = [Reply({"results": []}), city(), Reply(status=503)]
+        calls = [("local_time", "Unknown"), ("weather", "Berlin"),
+                 ("weather", "Unknown"), ("local_time", "Berlin")]
+        results = weather.batch(calls, self.stop.is_set)
+        self.assertEqual(results[:3], [None, None, None])
+        self.assertIn("Berlin, Germany", results[3])
+        self.assertEqual(self.client.request.call_count, 3)
+
+    def test_validate_whole_plan_before_quota_or_network(self):
+        weather.validate("São Paulo, Brazil")
+        with self.assertRaisesRegex(ValueError, "^City lookup unavailable"):
+            weather.validate("secret.example")
+        valid = ("local_time", "Berlin")
+        for plan in ([valid, ("weather", "secret.example")], [valid, ("lookup", "Berlin")],
+                     [valid, ("weather",)], [valid] * 5):
+            with self.subTest(plan=plan), self.assertRaises(ValueError) as failure:
+                weather.batch(plan, self.stop.is_set)
+            self.assertNotIn("secret", str(failure.exception))
+        self.assertEqual(weather.batch([], self.stop.is_set), [])
+        self.assertFalse(weather._calls)
+        self.assertEqual(weather._until, 0)
+        self.connect.assert_not_called()
+
+    def test_batch_cancellation_discards_completed_items_and_skips_later_cities(self):
+        def send():
+            if self.client.request.call_count == 2:
+                self.stop.set()
+            return city()
+
+        self.client.getresponse.side_effect = send
+        calls = [("local_time", "Berlin"), ("weather", "London"), ("local_time", "Paris")]
+        self.assertEqual(weather.batch(calls, self.stop.is_set), [None] * 3)
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_single_deadline_keeps_prior_result_and_prevents_another_city(self):
+        calls = [("local_time", "Berlin"), ("weather", "London"), ("local_time", "Paris")]
+        with patch.object(weather, "monotonic", return_value=10) as now:
+            def send():
+                now.return_value += 3
+                return city()
+
+            self.client.getresponse.side_effect = send
+            results = weather.batch(calls, self.stop.is_set)
+        self.assertIn("Berlin, Germany", results[0])
+        self.assertEqual(results[1:], [None, None])
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_provider_backoff_halts_batch_and_applies_to_next_lookup(self):
+        self.client.getresponse.side_effect = [city(), Reply(status=429, **{"Retry-After": "120"})]
+        with patch.object(weather, "monotonic", return_value=10) as now:
+            results = weather.batch([("weather", "Berlin"), ("local_time", "Paris")], self.stop.is_set)
+            self.assertEqual(results, [None, None])
+            now.return_value = 100
+            self.unavailable(time_only=True)
+        self.assertEqual(self.client.request.call_count, 2)
 
     def test_bad_queries_and_early_stop_never_connect(self):
         for query in (None, "", " ", ",", "a", "a" * 97, "Paris, ", "Paris, France, CA", "123 Main St",

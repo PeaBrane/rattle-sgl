@@ -18,12 +18,28 @@ const sources = {...searching, phase: "sources", provider: "Tavily", sources: [
 ]};
 const start = {type: "start"};
 const done = {type: "done", text: "[not clickable](https://model.example/)"};
+const direct = {type: "search", phase: "direct"};
+const batch = {type: "search", phase: "batch", calls: [
+  {tool: "local_time", query: "Tokyo"},
+  {tool: "weather", query: "Tokyo"},
+  {tool: "taxi", query: "Tokyo 10 km USD"},
+  {tool: "web_search", query: "Tokyo transit <script>"},
+]};
+const results = {type: "search", phase: "results", results: [
+  {...batch.calls[0], provider: "Open-Meteo", result: "Tokyo\n09:30", sources: [
+    {url: "https://open-meteo.com/", title: "Open-Meteo"}]},
+  {...batch.calls[1], error: "Unavailable <img src=x>"},
+  {...batch.calls[2], provider: "Rates", result: "Estimate <b>only</b>", sources: [
+    {url: "https://www.ecb.europa.eu/", title: "ECB"},
+    {url: "https://example.org/tariffs", title: "Tariff"}]},
+  {...batch.calls[3], provider: "Tavily", sources: sources.sources},
+]};
 
 // Run the page's actual event handlers, request and stream reader without a browser.
 class Element extends EventTarget {
   style = {};
   value = "";
-  classList = {toggle() {}};
+  classList = {toggle() {}, add() {}};
   children = [];
   attrs = new Map();
   constructor(name) { super(); this.localName = name; }
@@ -32,7 +48,13 @@ class Element extends EventTarget {
   removeAttribute(key) { this.attrs.delete(key); }
   hasAttribute(key) { return this.attrs.has(key); }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
-  cloneNode() { return new Element(this.localName); }
+  cloneNode() {
+    const copy = new Element(this.localName);
+    if (this.localName === "reply-template") {
+      copy.querySelector(".sources").hidden = copy.querySelector(".tool-batch").hidden = true;
+    }
+    return copy;
+  }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(node) { this.append(node); return node; }
   replaceChildren(...nodes) { this.children = nodes; }
@@ -95,18 +117,26 @@ function page(lite = false) {
   return {nodes, calls, ask, send, select, choose, file, disclosure: nodes["search-disclosure"]};
 }
 
-test("tools are opt-in, disclosed before submitting, reset on new chat and unavailable in Lite", async () => {
+test("Auto is disclosed before submitting, resets on new chat and stays unavailable in Lite", async () => {
   assert.equal(html.match(/id="search-control" hidden/g).length, 1);
   assert.deepEqual([...html.matchAll(/<option value="(\w*)"/g)].map(match => match[1]),
-    ["", "web_search", "read_result", "calculate", "search_document", "weather", "local_time"]);
+    ["auto", "", "web_search", "read_result", "calculate", "search_document", "weather", "local_time"]);
   for (const lite of [false, true]) {
     const {nodes, ask, select, disclosure, calls} = page(lite);
-    assert.equal(nodes.tool.value, "");
-    assert.equal(disclosure.hidden, true);
+    assert.equal(nodes.tool.value, lite ? "" : "auto");
+    assert.equal(nodes.tokyo.hidden, lite);
+    assert.equal(nodes.kyoto.hidden, !lite);
+    assert.equal(disclosure.hidden, lite);
+    if (!lite) assert.match(disclosure.textContent, /generated queries.*Tavily.*Wikipedia.*city names.*Open-Meteo.*ECB/);
     const first = await ask();
-    assert.deepEqual(Object.keys(first.body).sort(), ["id", "max_tokens", "messages", "session"]);
+    if (lite) assert.ok(!("tool" in first.body));
+    else assert.equal(first.body.tool, "auto");
+    if (!lite) await first.push(planning, direct);
     await first.push(start, done);
     await first.finished;
+    assert.equal(first.reply.querySelector(".sources").hidden, true);
+    assert.equal(first.reply.querySelector(".tool-batch").hidden, true);
+    assert.equal(nodes["engine-status"].textContent, "Complete");
     select("web_search");
     assert.equal(disclosure.hidden, lite);
     if (!lite) assert.match(disclosure.textContent, /current message may be sent to Tavily and Wikipedia/);
@@ -116,11 +146,102 @@ test("tools are opt-in, disclosed before submitting, reset on new chat and unava
     if (lite) assert.ok(!("tool" in second.body));
     else assert.equal(second.body.tool, "web_search");
     nodes["new-chat"].click();
-    assert.equal(nodes.tool.value, "");
-    assert.equal(disclosure.hidden, true);
+    assert.equal(nodes.tool.value, lite ? "" : "auto");
+    assert.equal(disclosure.hidden, lite);
     await second.push(sources, done);
     await second.finished;
     assert.deepEqual(nodes.messages.children, [nodes.empty]);
+  }
+});
+
+test("Off survives New chat and omits tools and documents entirely", async () => {
+  const {nodes, select, ask, disclosure} = page();
+  select("");
+  nodes["new-chat"].click();
+  assert.equal(nodes.tool.value, "");
+  assert.equal(disclosure.hidden, true);
+  assert.equal(nodes.tokyo.hidden, true);
+  const turn = await ask();
+  assert.deepEqual(Object.keys(turn.body).sort(), ["id", "max_tokens", "messages", "session"]);
+  await turn.push(start, done);
+  await turn.finished;
+});
+
+test("Auto folds mixed outputs and safe sources into one summary that flags partial failure", async () => {
+  const {nodes, ask, calls} = page();
+  const turn = await ask("Tokyo trip");
+  const details = turn.reply.querySelector(".tool-batch");
+  await turn.push(planning, batch);
+  assert.equal(details.hidden, true);
+  assert.match(nodes.announcement.textContent, /local time.*weather.*taxi estimate.*web search/);
+  await turn.push({...results, text: "private plan", rate: 12345});
+  assert.equal(nodes.rate.hidden, true);
+  assert.equal(details.hidden, false);
+  assert.ok(!details.open);
+  assert.match(details.querySelector("summary").textContent, /Local time.*Weather unavailable.*Taxi estimate.*Web search/);
+  const [clock, weather, taxi, web] = details.children;
+  assert.equal(clock.querySelector(".tool-result").textContent, results.results[0].result);
+  assert.ok(weather.querySelector("p").textContent.includes(results.results[1].error));
+  assert.equal(taxi.querySelector(".tool-result").textContent, results.results[2].result);
+  assert.deepEqual(taxi.querySelector("ol").children.map(item => item.children[0].href),
+    results.results[2].sources.map(source => source.url));
+  assert.ok(web.querySelector("p").textContent.includes(batch.calls[3].query));
+  assert.equal(web.querySelector(".tool-result").hidden, true);
+  assert.deepEqual(web.querySelector("ol").children.map(item => item.value), [1, 3]);
+  await turn.push(start, {type: "update", text: "Answer"}, done);
+  await turn.finished;
+  assert.equal(calls.length, 1);
+  const next = await ask("Follow up");
+  assert.deepEqual(next.body.messages.map(m => m.content), ["Tokyo trip", done.text, "Follow up"]);
+  const more = [{tool: "currency", query: "10 EUR in USD"}, {tool: "calculate", query: "1 + 2"},
+    {tool: "read_result", query: "Kyoto"}];
+  await next.push(planning, {...batch, calls: more}, {...results, results: [
+    {...more[0], provider: "Rates", result: "Example rate", sources: []},
+    {...more[1], provider: "Calculator", result: "3", sources: []},
+    {...more[2], provider: "Wikipedia", sources: [sources.sources[2]]},
+  ]}, start, done);
+  await next.finished;
+  assert.equal(nodes["engine-status"].textContent, "Complete");
+  assert.equal(next.reply.querySelector(".tool-batch").children.length, 3);
+});
+
+test("Auto refuses unexpected tools, extra calls and unpaired or out-of-order results", async () => {
+  for (const frames of [
+    [{...batch, calls: [{tool: "search_document", query: "private"}]}],
+    [{...batch, calls: [...batch.calls, batch.calls[0]]}],
+    [results],
+    [batch, {...results, results: results.results.slice(1)}],
+    [batch, {...results, results: [...results.results].reverse()}],
+    [batch, {...results, results: [...results.results.slice(0, 3), {...results.results[3], query: "other"}]}],
+    [batch, {...results, results: [...results.results.slice(0, 3), {...results.results[3], provider: "Rates"}]}],
+  ]) {
+    const {nodes, ask} = page();
+    const turn = await ask();
+    await turn.push(planning, ...frames, done);
+    await turn.finished;
+    assert.equal(turn.reply.querySelector(".tool-batch").hidden, true);
+    assert.equal(nodes["engine-status"].textContent, "Unavailable");
+    assert.equal(nodes.message.value, "First question");
+  }
+});
+
+test("Stop fences late Auto frames during planning, dispatch, results and direct replies", async () => {
+  for (const frames of [[planning], [planning, batch], [planning, batch, results], [planning, direct]]) {
+    const {nodes, ask, calls} = page();
+    const turn = await ask();
+    await turn.push(...frames);
+    nodes.send.click();
+    assert.equal(calls.at(-1).url, "/stop");
+    assert.equal(calls.at(-1).body.id, turn.body.id);
+    assert.ok(turn.signal.aborted);
+    const retry = await ask("Try again");
+    await turn.push(results, start, done);
+    await turn.finished;
+    assert.equal(retry.body.messages.length, 1);
+    await retry.push(planning, direct, start, done);
+    await retry.finished;
+    assert.equal(retry.reply.querySelector(".tool-batch").hidden, true);
+    assert.equal(nodes["engine-status"].textContent, "Complete");
   }
 });
 

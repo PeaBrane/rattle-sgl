@@ -16,19 +16,43 @@ text and user messages remain plain text.
 
 ## Optional tools on Nemotron
 
-Tools start off. Pick one in the composer and ask a self-contained question.
-The selection persists until changed or cleared by New chat. The app offers
-just that function to Nemotron. It prefills the selected function name and the
-opening query tag. Nemotron generates the argument and all closing tags.
-A direct answer in place of the call fails closed.
+**Auto** starts selected. Try “What time is it in Tokyo, what’s the weather
+there, and about how much is a 10 km taxi ride in USD?” The answer streams
+below an expandable list of results and sources. Ordinary questions have
+no tool panel. Choose **Off** for a single model pass without tool access.
+Off survives New chat on the same page. Reloading restores Auto.
+
+1. Nemotron sees the latest question and plans zero to four independent calls
+   as a JSON array of string pairs. The Space buffers the plan through EOS.
+2. Python validates the complete list, allowed names, shapes, inputs and
+   duplicates before any external call. At most one web search or page read
+   is allowed. Independent providers run concurrently. Calls for the same
+   city share geocoding, and conversions share a dated exchange-rate table.
+3. Nemotron sees the conversation and ordered tool results, including
+   unavailable items. It answers once. It cannot use a result to start
+   another call. An empty plan goes straight to the original conversation.
+
+There are two model passes in Auto. The tool picker also lets you choose
+one function explicitly. In that mode, the Space prefills the opening XML
+tags and requires the model to generate the argument and closing tags.
+File search always requires an explicit selection. HTTP clients opt into
+Auto by sending `"tool": "auto"`. Omitting the field keeps tools off.
 
 | Selection | Example | What leaves the Space |
 | --- | --- | --- |
 | Web search | When did Apollo 11 land? | A generated query goes to [Tavily keyless](https://docs.tavily.com/documentation/keyless), with English Wikipedia as a limited fallback. |
 | Read top result | Read about hydrogen and explain its atomic number. | The same query route requests page text or a Wikipedia introduction. The model receives one passage, up to 1,400 characters. The server never follows a supplied URL. |
-| Calculator | Convert 12 mi to km. Add 30 days to 2028-02-01. | Nothing. One bounded decimal expression, conversion or ISO date calculation per turn. |
+| Calculator | Convert 12 mi to km. Add 30 days to 2028-02-01. | Nothing. Arithmetic, unit conversions and ISO date calculations run locally. |
 | Search file | What is the lighthouse code? | Nothing. The browser sends the text to this Space. Keyword matching selects up to two passages. |
 | Weather or local time | What time is it in Kyoto, Japan? | A city goes to [Open-Meteo](https://open-meteo.com/). Weather also sends the resolved coordinates. |
+| Currency and Tokyo taxi estimates (Auto) | Convert 350 EUR to USD. Estimate a 5 km ride in Tokyo. | The Space fetches the [ECB daily table](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml) without sending amounts or chat text. |
+
+The [Tokyo fare table](https://www.taxi-tokyo.or.jp/english/call/pricelist.html)
+covers a standard car in the 23 wards. This distance-only estimate uses the
+upper tariff effective April 20, 2026 for trips up to 20 km. It excludes
+congestion, waiting, surcharges, tolls and fees. The tool returns yen if
+the exchange rate is unavailable. The [ECB rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)
+are indicative. The adapter rejects rates older than five days.
 
 File search takes a single UTF-8 TXT, Markdown, CSV or JSON file up to 128 KiB.
 The browser resends its text on each file question until switching tools or
@@ -38,14 +62,12 @@ are for this [noncommercial demo](https://open-meteo.com/en/terms). Summaries
 adapt Open-Meteo data and [GeoNames](https://www.geonames.org/) locations under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-The planner sees the latest question alone. The Python adapter buffers its
-output until the scheduler retires the request. A call needs EOS, a complete
-matching XML envelope and one printable argument. A malformed, truncated or
-substituted call cannot start a tool. The adapter can restart the worker once
-in the same 45-second grant with fresh model state, the conversation, the
-matching assistant call and the result. The private socket carries the new
-prefill plan. The UI shows the source or raw result separately from the
-model's interpretation. Citations and generated answers can be wrong.
+A malformed or truncated plan cannot start a lookup. The adapter restarts the
+worker at most once in a 40-second grant with fresh model state. The private
+socket carries the new prefill plan. Auto screens some common sensitive
+patterns before web and city lookups. This filter can miss private information.
+Never send secrets. Verify citations, city matches and estimates against the
+separate results panel.
 
 Provider requests have fixed HTTPS destinations, deadlines, cooldowns and
 response limits. They use no credentials. Stop ends the wait and suppresses
@@ -97,7 +119,7 @@ is a comparison against another engine.
 
 The hosted app requires ZeroGPU mode. It has no owner inference API key,
 Modal route, payment automation or hardware upgrade. Nemotron requests
-45 seconds at xlarge, which uses quota at twice the standard rate.
+40 seconds at xlarge, which uses quota at twice the standard rate.
 Lite requests 15 seconds at standard size. [Free quotas](https://huggingface.co/docs/hub/spaces-zerogpu)
 and available hardware constrain service. Authenticated visitors are subject
 to their own plan. On exhaustion the UI displays the error and preserves
@@ -133,13 +155,14 @@ RATTLE_CHAT_TEST_BINARY="$BINARY" .venv/bin/python -m unittest demo.test_webtool
 .venv/bin/python demo/publish.py --model nemotron --publish "$REVIEWED_SPACE_SHA"
 .venv/bin/python demo/publish.py --space PeaBrane/rattle-sgl-lite --model qwen --publish "$REVIEWED_LITE_SHA"
 .venv/bin/python demo/smoke.py --hf nemotron
+.venv/bin/python demo/smoke.py --hf auto
 .venv/bin/python demo/smoke.py --hf web_search
 .venv/bin/python demo/smoke.py --lite --hf all
 ```
 
 The scheduler test uses scripted model output and an injected provider.
 Set `RATTLE_NEMOTRON_TEMPLATE` to the pinned Jinja template for an optional
-rendering check with Jinja2. Each hosted tool mode (`web_search`, `read_result`,
+rendering check with Jinja2. Each hosted tool mode (`auto`, `web_search`, `read_result`,
 `calculate`, `search_document`, `weather`, `local_time`) sends one request and
 uses the caller's included GPU quota. Run these separately from offline CI.
 
