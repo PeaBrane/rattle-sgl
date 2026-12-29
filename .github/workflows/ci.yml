@@ -110,14 +110,23 @@ jobs:
       - name: Check host and protocol verdicts, adversarial histories and mock devices
         timeout-minutes: 45
         run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
-      - name: Exercise synthetic public chat tools against the checked scheduler
-        run: |
-          uv pip install --python .venv/bin/python starlette==1.11.2
-          RATTLE_CHAT_TEST_BINARY="$RUNNER_TEMP/rattle-sgl-checked/checked/sgl" \
-            .venv/bin/python -B -m unittest demo.test_webtool
-      - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
+      - name: Replay the agent CLI and Space bridge against checked controllers
         run: |
           rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1
+          checked="$RUNNER_TEMP/rattle-sgl-checked"
+          export RATTLE_AGENT_CONTROLLER="$checked/protocols/agent"
+          export RATTLE_AGENT_TEST_BINARY="$RATTLE_AGENT_CONTROLLER"
+          export RATTLE_CHAT_TEST_BINARY="$checked/checked/sgl"
+          export RATTLE_SPACE_TEST_BINARY="$PWD/native/agent/target/debug/rattle-space"
+          cargo build --locked --manifest-path native/agent/Cargo.toml --bins
+          cargo test --locked --manifest-path native/agent/Cargo.toml --all-targets -- --include-ignored
+          .venv/bin/python -B native/agent/tests/provider.py \
+            --binary native/agent/target/debug/rattle-agent --controller "$RATTLE_AGENT_CONTROLLER"
+          uv pip install --python .venv/bin/python starlette==1.11.2 huggingface-hub==2.8.0
+          .venv/bin/python -B -m unittest demo.test_agent_e2e demo.test_webtool
+      - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
+        run: |
           export RUSTUP_TOOLCHAIN=1.100.1
           cargo build --locked --manifest-path native/frontend/Cargo.toml
           cargo test --locked --manifest-path native/frontend/Cargo.toml

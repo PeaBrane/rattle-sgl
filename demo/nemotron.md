@@ -20,10 +20,18 @@ on shared ZeroGPU under the NVIDIA Nemotron Open Model License. It requests
 an xlarge grant, which consumes visitor quota at twice the standard rate.
 If the GPU is busy or quota runs out, try again later. There is no paid fallback.
 
-A checked Rattle scheduler issues each prefill and decode ticket. Gradio,
-Python and PyTorch handle HTTP, tokenization and model execution. The checks
-cover individual scheduler transitions and exclude the model and CUDA.
+The [Rattle-SGL server and companion](https://github.com/PeaBrane/rattle-sgl)
+run in separate processes. A Rattle scheduler issues each prefill and decode
+ticket. The agent uses streaming Chat Completions over a private connection.
+Its own checked controller gates tool batches and output. The checks cover
+individual transitions. They exclude the network, model, tools and CUDA.
 Duplicates need a private scheduler release.
+
+Answers can use up to **384 tokens**. **Thinking** starts off. Low, Medium and
+High allow up to 48, 96 and 192 additional reasoning tokens. Expand the row
+to read Nemotron's generated reasoning. Only the answer goes into the next
+turn. Tool selection has a separate 128-token limit. These stages share one
+35-second GPU grant, so a long reply may stop early.
 
 **Auto** starts on. Try the Tokyo trip example to combine time, weather and
 a distance-based taxi estimate. Nemotron plans up to four independent calls

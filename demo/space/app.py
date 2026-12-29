@@ -1,12 +1,13 @@
 """Gradio Server with a streamed, bounded ZeroGPU chat route."""
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from copy import copy
 import json
 import math
 from pathlib import Path
 import socket
 import tempfile
+from threading import Event
 
 import spaces
 from spaces.zero import ZeroGPUMiddleware, ZeroGPUQuotaExceeded, ZeroGPUPendingCreditsExceeded, context
@@ -17,9 +18,9 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import uvicorn
 
-import lookup
 import webtool
-from chat import KEY, Lane, MAX_DOCUMENT, MAX_PROMPT, PAGES, WIDTH, StopSignal, TurnResponse, install, validate
+from chat import (CLOSE_THINK, KEY, Lane, MAX_DOCUMENT, MAX_GENERATION, MAX_PROMPT,
+                  PAGES, WIDTH, StopSignal, TurnResponse, install, validate)
 from toolplan import direct_only
 
 if not spaces.zero.zerogpu_mode_enabled():
@@ -27,6 +28,10 @@ if not spaces.zero.zerogpu_mode_enabled():
 
 HYBRID = False
 if HYBRID:
+    import gateway
+    import helper
+    from artifacts import install_agent
+
     MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
     REV = "bf77c3174f68ad409e1c2aa60daeb46e32d1c606"
 else:
@@ -34,6 +39,9 @@ else:
     REV = "c1899de289a04d12100db370d81485cdf75e47ca"
 ROOT = tempfile.TemporaryDirectory(prefix="chat-")
 BINARY = install(ROOT.name)
+if HYBRID:
+    AGENT = install_agent(ROOT.name)
+    TOOLS = ROOT.name + "/tools.sock"
 INDEX = Path("index.html").read_text()
 TOKENIZER = AutoTokenizer.from_pretrained(MODEL, revision=REV, trust_remote_code=False)
 MODEL_GPU, loading = AutoModelForCausalLM.from_pretrained(
@@ -46,6 +54,9 @@ CFG = MODEL_GPU.config
 if HYBRID:
     if CFG.model_type != "nemotron_h" or CFG.num_hidden_layers != 52:
         raise RuntimeError("Unexpected hybrid architecture")
+    if (TOKENIZER.encode("</think>", add_special_tokens=False) != [CLOSE_THINK]
+            or TOKENIZER.decode([CLOSE_THINK], skip_special_tokens=True) != "</think>"):
+        raise RuntimeError("Unexpected Nemotron thinking delimiter")
     KV_BYTES = None
 else:
     KV_SHAPE = (PAGES * WIDTH, CFG.num_hidden_layers, 2, CFG.num_key_value_heads, CFG.head_dim)
@@ -166,12 +177,17 @@ expiry = None
 
 @asynccontextmanager
 async def lifespan(app):
-    yield
-    for stop, task in list(running.values()):
-        stop.set()
-        await task
-    lane.reset()
-    ROOT.cleanup()
+    try:
+        with helper.serve(TOOLS) if HYBRID else nullcontext():
+            try:
+                yield
+            finally:
+                for stop, task in list(running.values()):
+                    stop.set()
+                    await task
+    finally:
+        lane.reset()
+        ROOT.cleanup()
 
 
 app = gr.Server(title="Rattle Chat", openapi_url=None, docs_url=None, redoc_url=None,
@@ -226,13 +242,17 @@ async def produce(body, tokens, stop, events):
     try:
         original = context.get()
         turn = copy(original)
-        turn.disconnect_detector = lambda: stop.is_set() or original.disconnected()
+        # ZeroGPU polls this while queued and when granting an allocation.
+        # A failed agent must release a late grant without claiming visitor Stop.
+        abort = Event()
+        turn.disconnect_detector = lambda: abort.is_set() or stop.is_set() or original.disconnected()
         with context.set_context_var(turn):
-            if "tool" in body:
-                await asyncio.to_thread(webtool.run, lane, TOKENIZER, body, tokens, MAX_PROMPT,
-                                        stop, emit, lookup)
+            if HYBRID:
+                await asyncio.to_thread(gateway.run, lane, TOKENIZER, body, stop, emit, AGENT, TOOLS, MODEL,
+                                        abort=abort)
             else:
-                await asyncio.to_thread(lane.generate, body["session"], tokens, body["max_tokens"], stop, emit)
+                await asyncio.to_thread(lane.generate, body["session"], tokens, body["max_tokens"], stop, emit,
+                                        thinking=body.get("thinking", "off"))
     except webtool.InvalidTurn as exc:
         lane.reset()
         if stop._finish():
@@ -260,7 +280,7 @@ async def produce(body, tokens, stop, events):
 async def chat(request: Request):
     body = await read_body(request)
     try:
-        validate(body, tools=webtool.MODES if HYBRID else ())
+        validate(body, tools=webtool.MODES if HYBRID else (), nemotron=HYBRID)
     except UnicodeError:
         raise HTTPException(400, "Use valid Unicode.") from None
     except ValueError as exc:
@@ -269,18 +289,31 @@ async def chat(request: Request):
         raise HTTPException(429, "Rattle is serving another turn. Please try again shortly.")
     if body.get("tool") == "auto" and direct_only(body["messages"][-1]["content"]):
         del body["tool"]
-    tokens = webtool.prompt_ids(TOKENIZER, body["messages"], tool=body.get("tool"))
+    tokens = webtool.prompt_ids(TOKENIZER, body["messages"], tool=body.get("tool"),
+                                thinking=body.get("thinking", "off") != "off")
     if len(tokens) > MAX_PROMPT:
         raise HTTPException(413, "This chat exceeds 1,024 tokens. Shorten it or start a new chat.")
     if expiry is not None:
         expiry.cancel()
     stop = StopSignal()
-    events = asyncio.Queue(maxsize=140)
+    events = asyncio.Queue(maxsize=MAX_GENERATION + 12)
     task = asyncio.create_task(produce(body, tokens, stop, events))
     running[body["id"]] = (stop, task)
 
     async def stream():
+        last = {}
         while (event := await events.get()) is not None:
+            # Stop can arrive while the HTTP writer is behind. Never send the
+            # queued tail or repeat it in the cancelled turn's final snapshot.
+            if HYBRID and stop.is_set():
+                if event["type"] not in ("done", "error"):
+                    continue
+                if event["type"] == "done":
+                    event.update(text=last.get("text", ""), completion_tokens=last.get("completion_tokens", 0))
+                    if "reasoning" in event:
+                        event["reasoning"] = last.get("reasoning", "")
+            elif event["type"] == "update":
+                last = event
             yield json.dumps(event, ensure_ascii=False) + "\n"
 
     return TurnResponse(stream(), stop)

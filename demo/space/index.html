@@ -119,6 +119,14 @@
     .tool-batch summary:hover, .tool-batch[open] summary { color: var(--brand); }
     .tool-batch .sources { border-top: 1px solid var(--line); padding-top: 8px; }
     .tool-batch .unavailable { color: var(--error); }
+    .reasoning { margin: 6px 0; font-size: 13px; color: var(--sub); }
+    .reasoning summary { width: fit-content; cursor: pointer; padding: 4px 0; font-weight: 550; }
+    .reasoning summary:hover, .reasoning[data-streaming] summary { color: var(--brand); }
+    .reasoning p { margin: 4px 0 12px 4px; border-left: 2px solid var(--line); padding-left: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    @media (prefers-reduced-motion: no-preference) {
+      .reasoning[data-streaming] summary { animation: breathe 1.6s ease-in-out infinite alternate; }
+      @keyframes breathe { to { opacity: .58; } }
+    }
     .tool-result { margin: 5px 0 12px; border-left: 2px solid var(--brand); border-radius: 0 8px 8px 0; background: var(--rail); color: var(--ink); padding: 8px 12px; max-height: 12em; overflow: auto; white-space: pre-wrap; }
     .pending { margin-top: 8px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
     .metrics { margin-top: 9px; font-size: 12px; color: var(--sub); font-variant-numeric: tabular-nums; }
@@ -133,8 +141,9 @@
     .examples button { border: 1px solid var(--line); border-radius: 24px; padding: 7px 11px; color: var(--sub); font-size: 12px; }
     .examples button:hover { color: var(--brand); }
     .search-control { flex-wrap: wrap; gap: 5px 10px; margin: 0 0 8px; font-size: 12px; color: var(--sub); line-height: 1.4; }
-    #tool { padding: 7px 10px; border: 1px solid var(--line); border-radius: 18px; font: inherit; font-weight: 550; background: var(--paper); color: var(--ink); }
-    #tool:has(option:checked:not([value=""])) { color: var(--brand); background: var(--pale); }
+    .search-control label { display: inline-flex; align-items: center; gap: 6px; }
+    .search-control select { padding: 7px 10px; border: 1px solid var(--line); border-radius: 18px; font: inherit; font-weight: 550; background: var(--paper); color: var(--ink); }
+    .search-control select:has(option:checked:not([value=""], [value="off"])) { color: var(--brand); background: var(--pale); }
     #tool-file { flex: 1 1 210px; min-width: 0; max-width: 100%; font: inherit; }
     #tool-file::file-selector-button { border: 0; border-radius: 8px; padding: 8px; background: var(--chip); color: var(--ink); font: inherit; cursor: pointer; }
     #search-disclosure { flex: 1 1 245px; }
@@ -235,7 +244,7 @@
           </div>
           <p id="notice" class="notice" hidden></p>
           <div class="search-control row" id="search-control" hidden>
-            <label for="tool">Tools</label>
+            <label for="tool">Tools
             <select id="tool" aria-describedby="search-disclosure" autocomplete="off">
               <option value="auto" selected>Auto</option>
               <option value="">Off</option>
@@ -246,6 +255,15 @@
               <option value="weather">Weather</option>
               <option value="local_time">Local time</option>
             </select>
+            </label>
+            <label for="thinking">Thinking
+              <select id="thinking" autocomplete="off">
+                <option value="off" selected>Off</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
             <input id="tool-file" type="file" accept=".txt,.md,.csv,.json" aria-label="File to search" aria-describedby="search-disclosure" hidden>
             <p id="search-disclosure" aria-live="polite" hidden></p>
           </div>
@@ -267,9 +285,9 @@
           <path id="spark-line" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
         </svg>
         <dl id="usage" hidden>
-          <dt data-field="first" title="Time from sending to first visible text in this browser, including waiting and network time">First text · browser</dt><dd data-value="first"></dd>
+          <dt data-field="first" title="Time to first visible answer text, including waiting, tools, reasoning and network time">First answer · browser</dt><dd data-value="first"></dd>
           <dt data-field="prompt">Input tokens</dt><dd data-value="prompt"></dd>
-          <dt data-field="completion">Output tokens</dt><dd data-value="completion"></dd>
+          <dt data-field="completion" title="Includes reasoning and its closing delimiter when enabled. Excludes tool planning.">Output tokens</dt><dd data-value="completion"></dd>
         </dl>
         <section id="cache" class="block" hidden>
           <div class="row"><h3>KV cache</h3><span class="caption">16 tokens per page</span></div>
@@ -305,7 +323,8 @@
         <ol hidden></ol>
       </div>
       <details class="tool-batch" hidden><summary></summary></details>
-      <p class="pending">Waiting for the engine…</p>
+      <details class="reasoning" hidden><summary></summary><p dir="auto"></p></details>
+      <p class="pending">Waiting for the model…</p>
       <div class="answer" hidden></div>
       <p class="metrics" hidden></p>
     </article>
@@ -385,7 +404,7 @@
     const ui = Object.fromEntries([
       "new-chat", "engine-toggle", "layout", "transcript", "messages", "empty", "composer",
       "examples", "notice", "message", "send", "send-icon", "engine", "engine-status", "rate",
-      "search-control", "tool", "tool-file", "search-disclosure", "tokyo", "kyoto",
+      "search-control", "tool", "thinking", "tool-file", "search-disclosure", "tokyo", "kyoto",
       "spark", "spark-line", "usage", "cache", "cache-scope", "meter", "meter-label", "ticks", "scheduler", "announcement",
     ].map(id => [id, node(id)]));
     const fields = Array.from(ui.engine.querySelectorAll("[data-field]"), label => ({
@@ -394,7 +413,7 @@
     const ticks = Array.from({length: 20}, () => ui.ticks.appendChild(document.createElement("i")));
     const MAX_MESSAGES = 12;
     const MAX_CHARACTERS = 4096;
-    const MAX_OUTPUT_TOKENS = 128;
+    const MAX_OUTPUT_TOKENS = ui["search-control"].hidden ? 128 : 384;
     const PAGE_CAPACITY = 80;
     const count = new Intl.NumberFormat("en-US");
     const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 1});
@@ -487,6 +506,7 @@
       const needsFile = selectedTool() === "search_document" && Boolean(fileNotice(ui["tool-file"].files[0]));
       ui.send.disabled = !busy && (!hasUUID || !ui.message.value.trim() || needsFile);
       ui.tool.disabled = busy;
+      ui.thinking.disabled = busy;
       ui["tool-file"].disabled = busy;
       ui["send-icon"].setAttribute("href", busy ? "#stop" : "#arrow");
       ui.message.readOnly = busy;
@@ -560,7 +580,7 @@
 
     function renderReplyMetrics(request, note) {
       const parts = [];
-      if (request.first !== undefined) parts.push(`${elapsed(request.first)} to first text`);
+      if (request.first !== undefined) parts.push(`${elapsed(request.first)} to first answer text`);
       if (request.rate !== undefined) parts.push(`${decimal.format(request.rate)} tokens/s`);
       if (note) parts.push(note);
       request.metrics.hidden = !parts.length;
@@ -579,6 +599,7 @@
 
     function finish(request, {phase, announcement, notice = "", note = ""}) {
       const restoreFocus = document.activeElement === ui.send;
+      endThinking(request);
       active = null;
       if (request.text?.trim()) {
         history.push({role: "user", content: request.prompt}, {role: "assistant", content: request.text});
@@ -799,8 +820,8 @@
       let status;
       if (phase === "planning" && !request.planning) {
         request.planning = true;
-        setPhase("Planning", true);
-        status = auto ? "Thinking…" : "Preparing the selected tool…";
+        setPhase(auto ? "Selecting tools" : "Preparing tool", true);
+        status = auto ? "Selecting tools…" : "Preparing the selected tool…";
       } else if (auto && phase === "batch" && request.planning && !request.calls) {
         if (!Array.isArray(calls) || !calls.length || calls.length > 4 ||
             calls.some(call => typeof call?.tool !== "string" || !Object.hasOwn(autoLabels, call.tool) || typeof call.query !== "string")) {
@@ -815,7 +836,7 @@
         status = `${tool.action} “${query}”…`;
       } else {
         if (auto && phase === "direct" && request.planning && !request.calls) {
-          status = "Thinking…";
+          status = "Waiting for the model…";
         } else if (auto && phase === "results") {
           status = showBatch(request, frame.results);
         } else if (!auto && phase === "sources") {
@@ -826,24 +847,43 @@
         request.searchEnded = true;
         setPhase("Waiting", true);
       }
-      request.pending.textContent = request.searchEnded ? replyStatus(request) : status;
+      request.pending.textContent = request.searchEnded ? "Waiting for the model…" : status;
       ui.announcement.textContent = status;
       scrollToLatest();
     }
 
-    function replyStatus(request) {
-      if (request.tool !== "auto") return "Waiting for the model…";
-      return request.calls ? "Putting it together…" : "Thinking…";
+    function endThinking(request) {
+      const row = request.reasoning;
+      row.removeAttribute("data-streaming");
+      row.querySelector("summary").textContent = "Reasoning";
+    }
+
+    function renderThinking(request, frame) {
+      const row = request.reasoning;
+      if (request.level === "off" || !frame.reasoning?.trim()) {
+        if (row.hasAttribute("data-streaming")) endThinking(request);
+        return false;
+      }
+      row.hidden = false;
+      row.querySelector("p").textContent = frame.reasoning;
+      if (frame.type !== "update" || frame.thinking !== true || frame.text) {
+        endThinking(request);
+        return false;
+      }
+      row.setAttribute("data-streaming", "");
+      row.querySelector("summary").textContent = "Thinking…";
+      return true;
     }
 
     function handleFrame(request, frame) {
       if (frame.type === "search") return handleSearch(request, frame);
       request.searchEnded = true;
+      const thinking = renderThinking(request, frame);
       if (typeof frame.text === "string") {
         request.text = frame.text;
         const visible = Boolean(frame.text.trim());
         request.answer.hidden = !visible;
-        request.pending.hidden = visible;
+        request.pending.hidden = visible || thinking;
         renderAnswer(request.answer, frame.text);
         if (visible && request.first === undefined) request.first = performance.now() - request.sentAt;
       }
@@ -862,15 +902,18 @@
         finish(request, {
           phase: cancelled ? "Stopped" : "Complete",
           announcement: cancelled ? "Generation stopped." : "Rattle’s reply is ready.",
-          notice: request.text?.trim() || cancelled ? "" : "The model returned an empty reply. Try rephrasing your message.",
-          note: cancelled ? "Stopped" : frame.reason === "length" ? "Output limit reached" : "",
+          notice: request.text?.trim() || cancelled ? "" : frame.reason === "time"
+            ? "GPU time ran out before an answer. Try a shorter question or less thinking."
+            : "The model returned an empty reply. Try rephrasing your message.",
+          note: cancelled ? "Stopped" : frame.reason === "length" ? "Output limit reached"
+            : frame.reason === "time" ? "GPU time limit reached" : "",
         });
         return;
       }
       const waiting = request.stats.waiting > 0 && request.stats.active === 0;
-      const generating = !waiting && frame.type === "update";
-      setPhase(generating ? "Generating" : "Waiting", true);
-      request.pending.textContent = generating ? "Generating…" : replyStatus(request);
+      const generating = !waiting && frame.type === "update" && request.text?.trim();
+      setPhase(thinking ? "Thinking" : generating ? "Generating" : "Waiting", true);
+      request.pending.textContent = "Waiting for the model…";
       renderReplyMetrics(request);
       scrollToLatest();
     }
@@ -944,7 +987,8 @@
       reply.setAttribute("aria-busy", "true");
       const request = {
         id: crypto.randomUUID(), controller: new AbortController(), prompt, question, reply,
-        tool,
+        tool, level: ui["search-control"].hidden ? "off" : ui.thinking.value,
+        reasoning: reply.querySelector(".reasoning"),
         pending: reply.querySelector(".pending"), answer: reply.querySelector(".answer"),
         metrics: reply.querySelector(".metrics"), stats: {}, samples: [],
       };
@@ -965,6 +1009,7 @@
       try {
         request.sentAt = performance.now();
         const body = {messages, id: request.id, session, max_tokens: MAX_OUTPUT_TOKENS};
+        if (request.level !== "off") body.thinking = request.level;
         if (tool) body.tool = tool;
         if (file) {
           body.document = await readDocument(file);
@@ -1024,6 +1069,7 @@
 
     toggleEngine(!matchMedia("(max-width: 720px)").matches);
     ui.tool.value = ui["search-control"].hidden ? "" : "auto";
+    ui.thinking.value = "off";
     configureTool();
   </script>
 </body>

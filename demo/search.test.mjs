@@ -52,6 +52,7 @@ class Element extends EventTarget {
     const copy = new Element(this.localName);
     if (this.localName === "reply-template") {
       copy.querySelector(".sources").hidden = copy.querySelector(".tool-batch").hidden = true;
+      copy.querySelector(".reasoning").hidden = true;
     }
     return copy;
   }
@@ -119,8 +120,11 @@ function page(lite = false) {
 
 test("Auto is disclosed before submitting, resets on new chat and stays unavailable in Lite", async () => {
   assert.equal(html.match(/id="search-control" hidden/g).length, 1);
-  assert.deepEqual([...html.matchAll(/<option value="(\w*)"/g)].map(match => match[1]),
+  const options = id => [...html.split('<select id="' + id + '"')[1].split("</select>")[0]
+    .matchAll(/<option value="(\w*)"/g)].map(match => match[1]);
+  assert.deepEqual(options("tool"),
     ["auto", "", "web_search", "read_result", "calculate", "search_document", "weather", "local_time"]);
+  assert.deepEqual(options("thinking"), ["off", "low", "medium", "high"]);
   for (const lite of [false, true]) {
     const {nodes, ask, select, disclosure, calls} = page(lite);
     assert.equal(nodes.tool.value, lite ? "" : "auto");
@@ -129,11 +133,14 @@ test("Auto is disclosed before submitting, resets on new chat and stays unavaila
     assert.equal(disclosure.hidden, lite);
     if (!lite) assert.match(disclosure.textContent, /generated queries.*Tavily.*Wikipedia.*city names.*Open-Meteo.*ECB/);
     const first = await ask();
+    assert.equal(first.body.max_tokens, lite ? 128 : 384);
+    assert.ok(!("thinking" in first.body));
     if (lite) assert.ok(!("tool" in first.body));
     else assert.equal(first.body.tool, "auto");
     if (!lite) await first.push(planning, direct);
     await first.push(start, done);
     await first.finished;
+    assert.equal(first.reply.querySelector(".reasoning").hidden, true);
     assert.equal(first.reply.querySelector(".sources").hidden, true);
     assert.equal(first.reply.querySelector(".tool-batch").hidden, true);
     assert.equal(nodes["engine-status"].textContent, "Complete");
@@ -151,6 +158,75 @@ test("Auto is disclosed before submitting, resets on new chat and stays unavaila
     await second.push(sources, done);
     await second.finished;
     assert.deepEqual(nodes.messages.children, [nodes.empty]);
+  }
+});
+
+const thought = {type: "update", reasoning: "京都 <img src=x>", text: "", thinking: true};
+
+test("Only actual reasoning animates, stays expandable and never enters history", async () => {
+  const {nodes, ask} = page();
+  nodes.thinking.value = "medium";
+  const turn = await ask();
+  assert.equal(turn.body.thinking, "medium");
+  assert.equal(nodes.thinking.disabled, true);
+  const row = turn.reply.querySelector(".reasoning");
+  const pending = turn.reply.querySelector(".pending");
+  assert.equal(row.hidden, true);
+  await turn.push(planning);
+  assert.equal(pending.textContent, "Selecting tools…");
+  await turn.push(batch, results, start, {...thought, reasoning: ""});
+  assert.equal(row.hidden, true);
+  assert.equal(pending.textContent, "Waiting for the model…");
+  await turn.push(thought);
+  assert.equal(row.hidden, false);
+  assert.ok(!row.open);
+  assert.ok(row.hasAttribute("data-streaming"));
+  assert.equal(row.querySelector("p").textContent, thought.reasoning);
+  assert.equal(pending.hidden, true);
+  assert.equal(nodes["engine-status"].textContent, "Thinking");
+  row.open = true;
+  const closed = {...thought, thinking: false};
+  await turn.push(closed);
+  assert.equal(row.hasAttribute("data-streaming"), false);
+  assert.equal(row.open, true);
+  assert.equal(pending.hidden, false);
+  assert.equal(nodes["engine-status"].textContent, "Waiting");
+  await turn.push({...closed, text: "Hello"});
+  assert.equal(nodes["engine-status"].textContent, "Generating");
+  await turn.push({...closed, type: "done", text: "Hello"});
+  await turn.finished;
+  assert.equal(row.open, true);
+  assert.equal(nodes.thinking.disabled, false);
+  nodes.thinking.value = "off";
+  const next = await ask("And?");
+  assert.deepEqual(next.body.messages.map(m => m.content), ["First question", "Hello", "And?"]);
+  await next.push(planning, direct, start, thought, done);
+  await next.finished;
+  assert.equal(next.reply.querySelector(".reasoning").hidden, true);
+});
+
+test("Stop, failure and time limit end reasoning and fence late content before any answer", async () => {
+  for (const exit of ["stop", "error", "time"]) {
+    const {nodes, ask, select} = page();
+    select("");
+    nodes.thinking.value = "high";
+    const turn = await ask();
+    const row = turn.reply.querySelector(".reasoning");
+    await turn.push(start, thought);
+    if (exit === "stop") {
+      nodes.send.click();
+      assert.equal(turn.signal.aborted, true);
+      await turn.push(done);
+    } else {
+      await turn.push(exit === "error" ? {type: "error", message: "Busy"} :
+        {...thought, type: "done", reason: "time"});
+    }
+    await turn.finished;
+    assert.equal(row.hasAttribute("data-streaming"), false);
+    const retry = await ask("Try again");
+    assert.equal(retry.body.messages.length, 1);
+    await retry.push(start, done);
+    await retry.finished;
   }
 });
 

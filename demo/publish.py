@@ -7,6 +7,11 @@ from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, HfApi
 
+if __package__:
+    from .space import artifacts
+else:
+    from space import artifacts
+
 SPACE = "PeaBrane/rattle-sgl"
 LITE = "PeaBrane/rattle-sgl-lite"
 SHA = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
@@ -19,6 +24,8 @@ ROOT = Path(__file__).parent / "space"
 def release(nemotron):
     files = {name: (ROOT / name).read_text(encoding="utf-8") for name in PUBLIC}
     if nemotron:
+        for name in ("artifacts.py", "gateway.py", "provider.py", "helper.py"):
+            files[name] = (ROOT / name).read_text(encoding="utf-8")
         files["README.md"] = (ROOT.parent / "nemotron.md").read_text(encoding="utf-8")
         for name, old, new in (
             ("app.py", "HYBRID = False", "HYBRID = True"),
@@ -33,7 +40,7 @@ def release(nemotron):
     return {name: content.encode() for name, content in files.items()}
 
 
-def publish(api, space, head, model, binary=None):
+def publish(api, space, head, model, binary=None, agent_bundle=None):
     info = api.space_info(space)
     runtime = info.runtime
     if (api.whoami()["name"] != "PeaBrane" or info.sdk != "gradio"
@@ -43,9 +50,19 @@ def publish(api, space, head, model, binary=None):
     if not head or head != info.sha or info.id != space:
         raise SystemExit("Review the updated Space before publishing")
     files = release(model == "nemotron")
+    if binary and set(f.rfilename for f in info.siblings) - {".gitattributes", "README.md"}:
+        raise SystemExit("Install private release parts only on a reviewed empty Space")
+    if (space, model) not in ((SPACE, "nemotron"), (LITE, "qwen")):
+        raise SystemExit("Unexpected Space and model pairing")
+    if model == "nemotron":
+        if agent_bundle is None:
+            raise SystemExit("Supply the reviewed chat agent bundle")
+        payload = agent_bundle.read_bytes()
+        artifacts.verify(payload)
+        files[artifacts.BUNDLE] = payload
+    elif agent_bundle is not None:
+        raise SystemExit("Lite does not use the chat agent")
     if binary:
-        if set(f.rfilename for f in info.siblings) - {".gitattributes", "README.md"}:
-            raise SystemExit("Install private release parts only on a reviewed empty Space")
         data = binary.read_bytes()
         if hashlib.sha256(data).hexdigest() != SHA:
             raise SystemExit("Scheduler digest does not match checked release")
@@ -73,8 +90,9 @@ def publish(api, space, head, model, binary=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--agent-bundle", type=Path)
     parser.add_argument("--publish", metavar="EXPECTED_HEAD", required=True)
     parser.add_argument("--space", choices=(SPACE, LITE), default=SPACE)
     parser.add_argument("--model", choices=("qwen", "nemotron"), required=True)
     args = parser.parse_args()
-    print(publish(HfApi(), args.space, args.publish, args.model, args.binary))
+    print(publish(HfApi(), args.space, args.publish, args.model, args.binary, args.agent_bundle))

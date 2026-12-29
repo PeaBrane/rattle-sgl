@@ -73,7 +73,7 @@ class Call:
         return dict(tool=self.tool, query=self.query)
 
 
-def parse(text, reason, latest):
+def parse(text, reason, latest, *, evaluate=True):
     # Pairs keep the grammar small and cannot contain duplicate object keys.
     if reason != "stop" or len(text) > 2048:
         raise InvalidTurn("The tool plan was cut short. Try fewer tasks.")
@@ -102,7 +102,8 @@ def parse(text, reason, latest):
         value = None
         try:
             if name == "calculate":
-                value = calculate.evaluate(query)
+                if evaluate:
+                    value = calculate.evaluate(query)
             elif name in CITY:
                 weather.validate(query)
             elif name in RATES:

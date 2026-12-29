@@ -1,16 +1,19 @@
 """Synthetic model output through the actual chat lane. Never load weights."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+from select import select
+import socket
+from tempfile import TemporaryDirectory
 from threading import Barrier
-from types import SimpleNamespace
 from unittest import TestCase, skipUnless
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
-from demo.space import chat, document, lookup, toolplan, webtool
+from demo.space import chat, document, gateway, helper, lookup, toolplan, webtool
 
 
 QUERY = "public example"
@@ -22,6 +25,7 @@ CALL = f"""<tool_call>
 </function>
 </tool_call>"""
 BINARY = os.environ.get("RATTLE_CHAT_TEST_BINARY")
+AGENT = tuple(os.environ.get(f"RATTLE_{name}_TEST_BINARY") for name in ("SPACE", "AGENT"))
 
 
 def request():
@@ -55,6 +59,36 @@ class Tokenizer:
 
 
 class Envelope(TestCase):
+    def test_separate_answers_and_plans_for_nemotron_only(self):
+        body = dict(request(), thinking="medium", max_tokens=384)
+        chat.validate(body, tools=webtool.MODES, nemotron=True)
+        for change in ({"thinking": 1}, {"thinking": []}, {"thinking": "max"}, {"max_tokens": 385}):
+            with self.assertRaises(ValueError):
+                chat.validate(dict(body, **change), tools=webtool.MODES, nemotron=True)
+        for change in ({"thinking": "low"}, {"max_tokens": 129}):
+            with self.assertRaises(ValueError):
+                chat.validate(dict(request(), **change), tools=webtool.MODES)
+        tokenizer = Tokenizer()
+        for tool in ("auto", "web_search", None):
+            ids = webtool.prompt_ids(tokenizer, body["messages"], tool=tool, thinking=True)
+            rendered = tokenizer.text[tuple(ids)]
+            if tokenizer.template:
+                end = "<think></think>" + webtool.call_prefix(tool) if tool else "<think>\n"
+                self.assertTrue(rendered.endswith(end))
+            else:
+                self.assertIn('"enable_thinking": ' + ("false" if tool else "true"), rendered)
+
+    def test_fragmented_markers_and_combined_end_answer_piece(self):
+        pieces = ["<", "think", ">", "x", "</", "thi", "nk>yes"]
+        turn = chat.Completion(lambda ids: "".join(pieces[i] for i in ids), 1, "low")
+        for i in range(len(pieces) - 1):
+            turn.append(i)
+            self.assertEqual(turn.fields["text"], "")
+            self.assertEqual(turn.fields["reasoning"], "x" if i >= 3 else "")
+        turn.append(len(pieces) - 1)
+        self.assertEqual(turn.fields, dict(thinking=False, reasoning="x", text="yes"))
+        self.assertEqual(turn.select(55, {0}, 20)[1], "length")
+
     def test_opt_in_and_history_isolation(self):
         body = request()
         chat.validate(body, tools=webtool.TOOLS)
@@ -157,6 +191,76 @@ class Envelope(TestCase):
 @skipUnless(BINARY, "Set RATTLE_CHAT_TEST_BINARY to a scheduler executable")
 class RealLane(TestCase):
     def setUp(self):
+        self.stop = chat.StopSignal()
+        self.frames = []
+
+        def decode(ids):
+            return "".join("</think>" if t == 13 else chr(t) for t in ids)
+
+        self.lane = chat.Lane(Path(BINARY), None, decode, {0}, None)
+        self.addCleanup(self.lane.reset)
+
+    def test_maximum_turn_forces_close_and_commits_the_entire_answer(self):
+        def forward(filename, row):
+            self.assertEqual(len(row[2]), 1024)
+            for _ in range(192):
+                row = yield ord("x")
+            row = yield ord("!")
+            self.assertEqual(row[2], [13])
+            for _ in range(384):
+                row = yield ord("a")
+            self.assertIsNone(row)
+
+        self.lane.generate("session", [8] * 1024, 384, self.stop, self.frames.append,
+                           worker=forward, thinking="high")
+        self.assertFalse(any(f.get("text") for f in self.frames[:194]))
+        last = self.frames[-1]
+        self.assertEqual(last["reason"], "length")
+        self.assertEqual(last["reasoning"], "x" * 192)
+        self.assertEqual(last["text"], "a" * 384)
+        self.assertEqual(last["completion_tokens"], 577)
+        self.assertFalse(any(last["stats"].values()))
+
+    def test_early_close_eos_or_short_clock_preserves_answer_limit(self):
+        for sampled, remaining in [(13, 28), (0, 28), (99, 9)]:
+            def forward(filename, row):
+                yield ord("x")
+                row = yield sampled
+                self.assertEqual(row[2], [13])
+                yield ord("y")
+                self.assertIsNone((yield ord("z")))
+
+            stop = chat.StopSignal()
+            with patch.object(stop, "remaining", side_effect=[28, remaining, 8, 7]):
+                self.lane.generate("session", [8], 1, stop, self.frames.append,
+                                   worker=forward, thinking="low")
+            self.assertEqual(self.frames[-1]["reason"], "length")
+            self.assertEqual(self.frames[-1]["text"], "y")
+            self.assertEqual(self.frames[-1]["reasoning"], "x")
+
+    def test_cancellation_or_timeout_mid_thought_retires_the_ticket(self):
+        for cancel in (True, False):
+            stop = chat.StopSignal()
+            def forward(filename, row):
+                yield ord("x")
+                if cancel:
+                    stop.set()
+                yield ord("!")
+
+            with patch.object(stop, "remaining", side_effect=[28, 0]):
+                self.lane.generate("session", [8], 10, stop, self.frames.append,
+                                   worker=forward, thinking="medium")
+            last = self.frames[-1]
+            self.assertEqual(last["reason"], "cancelled" if cancel else "time")
+            self.assertEqual(last["text"], "")
+            self.assertEqual(last["reasoning"], "x")
+            self.assertFalse(any(last["stats"].values()))
+            self.assertIsNone(self.lane.proc)
+
+
+@skipUnless(BINARY and all(AGENT), "Set RATTLE_{SPACE,AGENT,CHAT}_TEST_BINARY to run tool turns")
+class ToolLane(TestCase):
+    def setUp(self):
         self.tokenizer = Tokenizer()
         self.body = request()
         self.stop = chat.StopSignal()
@@ -167,8 +271,7 @@ class RealLane(TestCase):
         self.answer_for = lambda text: re.search(r"Public result = ([a-f0-9]+)", text)[1] + " [1]"
         self.grants = 0
         self.secret = secrets.token_hex(6)
-        self.lookup = SimpleNamespace(search=Mock(side_effect=self.search),
-                                      SearchUnavailable=lookup.SearchUnavailable)
+        self.search_mock = self.enterContext(patch.object(lookup, "search", side_effect=self.search))
         self.lane = chat.Lane(Path(BINARY), self.worker, lambda ids: "".join(map(chr, ids)), {0}, None)
         self.addCleanup(self.lane.reset)
 
@@ -208,9 +311,44 @@ class RealLane(TestCase):
         return webtool.cold_batches(self.forward, row)
 
     def drive(self):
-        tokens = webtool.prompt_ids(self.tokenizer, self.body["messages"], tool=self.body["tool"])
-        webtool.run(self.lane, self.tokenizer, self.body, tokens, chat.MAX_PROMPT,
-                    self.stop, self.frames.append, self.lookup)
+        # Run the real helper handler in a thread so provider mocks stay local.
+        # Closing parent also wakes the listener if the plan never reached dispatch.
+        def serve():
+            if listener in select([listener, control], [], [], 5)[0]:
+                with listener.accept()[0] as peer:
+                    self.peer = peer
+                    helper._respond(peer, control)
+
+        control, parent = socket.socketpair()
+        with (control, parent, TemporaryDirectory(dir="/tmp") as directory,
+              socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool):
+            endpoint = str(Path(directory) / "tools.sock")
+            listener.bind(endpoint)
+            listener.listen(1)
+            job = pool.submit(serve)
+            try:
+                gateway.run(self.lane, self.tokenizer, self.body, self.stop, self.frames.append,
+                            AGENT, endpoint, "mock")
+            finally:
+                parent.shutdown(socket.SHUT_WR)
+                job.result(timeout=5)
+
+    def test_tool_answer_only_thinks(self):
+        self.body.update(thinking="low", max_tokens=384)
+        self.answer_for = lambda text: "look at [1]</think>Answer"
+        self.drive()
+        if self.tokenizer.template:
+            self.assertTrue(self.prompts[1].endswith("<think>\n"))
+        self.assertEqual(self.frames[-1]["text"], "Answer")
+        self.assertEqual(self.frames[-1]["reasoning"], "look at [1]")
+        self.assertFalse(any("look" in f.get("text", "") for f in self.frames))
+
+    def test_planning_cannot_spend_the_answer_budget(self):
+        self.body.update(thinking="high", max_tokens=384)
+        self.plan += " " * 129
+        with self.assertRaises(webtool.InvalidTurn):
+            self.drive()
+        self.search_mock.assert_not_called()
 
     def test_auto_no_calls_keeps_history_out_of_planning_and_in_the_answer(self):
         self.body["tool"] = "auto"
@@ -222,17 +360,18 @@ class RealLane(TestCase):
         self.assertEqual(self.frames[1]["phase"], "direct")
         self.assertEqual(self.frames[-1]["text"], "Hello")
         self.assertEqual(self.grants, 1)
-        self.lookup.search.assert_not_called()
+        self.search_mock.assert_not_called()
 
     def test_auto_invalid_tail_and_exact_truncation_never_start_a_lookup(self):
         self.body["tool"] = "auto"
         for tail in ('["shell","x"]', '["calculate","1/0"]', '["weather","bad@city"]', '["calculate","2"]'):
+            self.stop = chat.StopSignal()
             self.plan = '[["web_search","safe"],' + tail + ']'
             if tail == '["calculate","2"]':
                 self.body["max_tokens"] = len(self.plan) - 1  # opening bracket is prefilled
             with self.subTest(tail=tail), self.assertRaises(webtool.InvalidTurn):
                 self.drive()
-            self.lookup.search.assert_not_called()
+            self.search_mock.assert_not_called()
             self.assertIsNone(self.lane.proc)
             self.prompts.clear()
             self.retired.clear()
@@ -270,7 +409,7 @@ class RealLane(TestCase):
             started.wait()
             return [("Fare estimate", [{"title": "Source", "url": "https://example.com/"}])]
 
-        self.lookup.search.side_effect = search
+        self.search_mock.side_effect = search
         with patch.object(toolplan.weather, "batch", weather), patch.object(toolplan.rates, "batch", rates):
             self.drive()
         self.assertEqual(self.grants, 1)
@@ -305,7 +444,7 @@ class RealLane(TestCase):
         self.drive()
         self.assertEqual(self.grants, 1)
         self.assertEqual(self.retired, [0, 0])
-        self.lookup.search.assert_called_once()
+        self.search_mock.assert_called_once()
         self.assertEqual([f["phase"] for f in self.frames if f["type"] == "search"],
                          ["planning", "searching", "sources"])
         self.assertEqual(self.frames[2]["sources"], [{"title": "Example", "url": "https://example.org/"}])
@@ -321,7 +460,7 @@ class RealLane(TestCase):
         self.body.update(tool="search_document", document=self.secret)
         with self.assertRaises(webtool.InvalidTurn):
             self.drive()
-        self.lookup.search.assert_not_called()
+        self.search_mock.assert_not_called()
         self.assertIsNone(self.lane.proc)
         self.assertEqual(self.retired, [0])
         self.assertNotIn(self.secret, str(self.frames))
@@ -330,7 +469,7 @@ class RealLane(TestCase):
         self.body.update(tool="search_document", document="example Public result = " + self.secret)
         self.plan = CALL.replace("web_search", "search_document")
         self.drive()
-        self.lookup.search.assert_not_called()
+        self.search_mock.assert_not_called()
         self.assertEqual(self.frames[-1]["text"], self.secret + " [1]")
         self.assertEqual(self.frames[2]["sources"], [])
         self.assertIn(self.secret, self.frames[2]["result"])
@@ -349,18 +488,24 @@ class RealLane(TestCase):
                     if tool == "read_result":
                         city.assert_not_called()
                     else:
-                        city.assert_called_once_with(QUERY, self.stop.is_set, time_only=tool == "local_time")
+                        city.assert_called_once_with(QUERY, ANY, time_only=tool == "local_time")
                 self.assertEqual(self.frames[-1]["text"], self.secret + " [1]")
                 self.assertFalse(any(self.frames[-1]["stats"].values()))
-        self.lookup.search.assert_called_once()
+        self.search_mock.assert_called_once()
 
     def test_stop_during_lookup_and_recovery(self):
+        observed = []
+
         def delayed(query, stopped, *, read):
-            self.assertTrue(self.stop.set())
-            self.assertTrue(stopped())
+            observed.append(self.stop.set())
+            # Stop crosses the gateway and the tool socket before the helper sees it.
+            select([self.peer], [], [], 2)
+            observed.append(stopped())
             raise lookup.SearchUnavailable()
-        self.lookup.search.side_effect = delayed
+
+        self.search_mock.side_effect = delayed
         self.drive()
+        self.assertEqual(observed, [True, True])
         self.assertEqual(self.retired, [0])
         self.assertEqual(self.frames[-1]["reason"], "cancelled")
         self.assertNotIn("sources", str(self.frames))
@@ -368,16 +513,16 @@ class RealLane(TestCase):
         self.prompts.clear()
         self.retired.clear()
         self.frames.clear()
-        self.lookup.search.side_effect = self.search
+        self.search_mock.side_effect = self.search
         self.drive()
         self.assertEqual(self.frames[-1]["text"], self.secret + " [1]")
-        self.assertEqual(self.lookup.search.call_count, 2)
+        self.assertEqual(self.search_mock.call_count, 2)
 
     def test_direct_answer_is_never_a_tool_result(self):
         self.plan = "I already know this answer."
         with self.assertRaises(webtool.InvalidTurn):
             self.drive()
-        self.lookup.search.assert_not_called()
+        self.search_mock.assert_not_called()
         self.assertNotIn(self.plan, str(self.frames))
 
     def test_truncation_at_closing_tag_cannot_execute(self):
@@ -386,5 +531,5 @@ class RealLane(TestCase):
             self.drive()
         self.assertIsNone(self.lane.proc)
         self.assertEqual(self.retired, [0])
-        self.lookup.search.assert_not_called()
+        self.search_mock.assert_not_called()
         self.assertNotIn("<tool_call>", str(self.frames))

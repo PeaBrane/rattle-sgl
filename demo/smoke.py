@@ -177,8 +177,9 @@ def test_tool(tool):
     print("PASS hosted", tool, flush=True)
 
 
-def test_limits():
-    rejected(question("alpha", limit=129), 400)
+def test_limits(hybrid):
+    rejected(question("alpha", limit=385 if hybrid else 129), 400)
+    rejected(dict(question("alpha"), thinking="invalid"), 400)
     rejected(question("a", limit=True), 400)
     rejected(question("句" * 1700), 413)
     rejected(question("q" * 4097), 400)
@@ -260,7 +261,7 @@ if __name__ == "__main__":
         test_tool(args.mode)
     else:
         if args.mode != "chat":
-            test_limits()
+            test_limits(hybrid)
         if args.mode != "limits":
             if hybrid:
                 test_nemotron()

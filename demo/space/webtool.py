@@ -1,4 +1,4 @@
-"""Auto planning and explicit tool calls. Two cold requests share one GPU grant."""
+"""Nemotron prompt rendering, tool adapters and cold GPU grant handling."""
 from contextlib import closing
 import json
 import re
@@ -55,7 +55,7 @@ def call_prefix(tool):
     return f"<tool_call>\n<function={tool}>\n<parameter=query>\n"
 
 
-def prompt_ids(tokenizer, messages, *, tool=None):
+def prompt_ids(tokenizer, messages, *, tool=None, thinking=False):
     kwargs = {}
     # Neither chat history nor file contents enter either planner.
     if tool == "auto":
@@ -68,7 +68,7 @@ def prompt_ids(tokenizer, messages, *, tool=None):
                            "required": ["query"]},
         }}]
     rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                             enable_thinking=False, **kwargs)
+                                             enable_thinking=thinking and not tool, **kwargs)
     # The model must complete the selected format and reach EOS.
     if tool:
         rendered += call_prefix(tool)
@@ -99,7 +99,7 @@ def clean(text):
     return " ".join(unicodedata.normalize("NFKC", text).split()).replace("<", "‹").replace(">", "›")
 
 
-def response_prompt(tokenizer, messages, tool, query, sources, capacity):
+def response_prompt(tokenizer, messages, tool, query, sources, capacity, *, thinking=False):
     call = {"type": "function", "id": "call1",
             "function": {"name": tool, "arguments": {"query": query}}}
     instructions = ANSWER
@@ -127,7 +127,7 @@ def response_prompt(tokenizer, messages, tool, query, sources, capacity):
             {"role": "assistant", "content": "", "tool_calls": [call]},
             {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(data, ensure_ascii=False)},
         ]
-        tokens = prompt_ids(tokenizer, conversation)
+        tokens = prompt_ids(tokenizer, conversation, thinking=thinking)
         if len(tokens) <= capacity:
             return tokens, data
     raise InvalidTurn("No room for the result. Start a new chat with a shorter question.")
@@ -149,7 +149,7 @@ def evidence(provider, query, sources, data):
     return frame
 
 
-def auto_prompt(tokenizer, messages, calls, results, capacity):
+def auto_prompt(tokenizer, messages, calls, results, capacity, *, thinking=False):
     # Nemotron's template serializes tool responses in order, omitting the IDs.
     # Keep a stable association in both the rendered result and the visible evidence.
     functions = [{"type": "function", "id": f"call{i}",
@@ -185,42 +185,10 @@ def auto_prompt(tokenizer, messages, calls, results, capacity):
             payload = {"tool": call.tool, "query": call.query, "result": value}
             conversation.append({"role": "tool", "tool_call_id": function["id"],
                                  "content": json.dumps(payload, ensure_ascii=False)})
-        prompt = prompt_ids(tokenizer, conversation)
+        prompt = prompt_ids(tokenizer, conversation, thinking=thinking)
         if len(prompt) <= capacity:
             return prompt, frames
     raise InvalidTurn("No room for tool results. Try a shorter chat.")
-
-
-def prepare_auto(tokenizer, messages, planning, capacity, stop, emit, lookup):
-    text = call_prefix("auto") + planning["text"]
-    calls = toolplan.parse(text, planning["reason"], messages[-1]["content"])
-    if not calls:
-        prompt = prompt_ids(tokenizer, messages)
-        if len(prompt) > capacity:
-            raise InvalidTurn("No room for chat history. Try a shorter chat.")
-        return prompt, dict(type="search", phase="direct")
-
-    emit(dict(type="search", phase="batch", calls=[call.public() for call in calls]))
-    if stop.is_set():
-        return None, None
-    results = toolplan.dispatch(calls, stop.is_set, lookup)
-    if stop.is_set():
-        return None, None
-    prompt, rows = auto_prompt(tokenizer, messages, calls, results, capacity)
-    return prompt, dict(type="search", phase="results", results=rows)
-
-
-def prepare_manual(tokenizer, body, planning, capacity, stop, emit, lookup):
-    tool = body["tool"]
-    query = query_from(call_prefix(tool) + planning["text"], planning["reason"], tool)
-    emit(dict(type="search", phase="searching", query=query))
-    if stop.is_set():
-        return None, None
-    provider, sources = execute(body, query, stop.is_set, lookup)
-    if not sources:
-        raise InvalidTurn("No sources found. Try a more specific question.")
-    prompt, data = response_prompt(tokenizer, body["messages"], tool, query, sources, capacity)
-    return prompt, evidence(provider, query, sources, data)
 
 
 def cold_batches(forward, first):
@@ -274,48 +242,3 @@ class Grant:
     def close(self):
         if self.stream is not None:
             self.stream.close()
-
-
-def run(lane, tokenizer, body, tokens, capacity, stop, emit, lookup):
-    """Only a complete, retired EOS plan can reach a provider."""
-    tool = body["tool"]
-
-    def cancelled():
-        stop._finish()
-        emit(dict(type="done", reason="cancelled", text=""))
-
-    planning = {}
-
-    def hold(frame):
-        if frame["type"] == "done":
-            planning.update(frame)
-
-    def answer(frame):
-        if MARKER.search(frame.get("text", "")):
-            raise InvalidTurn("The answer cannot start a second round of tool calls.")
-        emit(frame)
-
-    if lane.kv_bytes is not None:
-        raise InvalidTurn("Tools require Nemotron.")
-    emit(dict(type="search", phase="planning"))
-    with closing(Grant(lane.worker)) as grant:
-        lane.generate(body["session"], tokens, body["max_tokens"], stop, hold,
-                      worker=grant.steps, intermediate=True)
-        if stop.is_set():
-            return cancelled()
-        try:
-            if tool == "auto":
-                prompt, frame = prepare_auto(tokenizer, body["messages"], planning, capacity, stop, emit, lookup)
-            else:
-                prompt, frame = prepare_manual(tokenizer, body, planning, capacity, stop, emit, lookup)
-        except InvalidTurn:
-            if stop.is_set():
-                return cancelled()
-            raise
-        if stop.is_set():
-            return cancelled()
-        emit(frame)
-        if stop.is_set():
-            return cancelled()
-        publish = emit if frame["phase"] == "direct" else answer
-        lane.generate(body["session"], prompt, body["max_tokens"], stop, publish, worker=grant.steps)
