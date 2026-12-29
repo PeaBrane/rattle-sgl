@@ -1,8 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod History ⦃this_target : ThisTarget⦄ where
 
-from Rattle.sgl.specs.History use Life, effect
-from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+from Rattle.sgl.specs.History use Life, effect, interference
+from RattleGenerated.Prelude use Bool, cond, List, [], ℕ, ◌∷◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
 
 -- Finite projections can include arbitrary peer delays and stale receipts.
 -- Each step must establish the same relation as row.issue and stream_step.
@@ -37,4 +37,39 @@ pub bounded : (a : Life) (es : List Step) → valid a es →
     (total (λ e. e.3) es ≡ 1) × (total (λ e. e.4) es ≡ 1)
 bounded a es ok open_row live positive served =
     let all = compose a es ok in
+    grind
+
+-- Projection while the same head stays queued. Each visit records its
+-- remaining credit, new bypasses, work admitted, service and work left
+-- ahead. A receipt may discard more work than it serves (Stop or EOS).
+abbrev pub Visit : Type 0
+Visit = Bool × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub waiting : ℕ → Bool → ℕ → List Visit → Type 0
+waiting bound credit ahead [] = 0 ≡ 0
+waiting bound credit ahead (e ∷ es) =
+    interference credit e.0 e.1 e.2 bound ×
+    (e.3 + e.4 ≤ ahead + e.2) × waiting bound e.0 e.4 es
+
+abbrev pub count : (Visit → ℕ) → List Visit → ℕ
+count f [] = 0
+count f (e ∷ es) = f e + count f es
+
+abbrev pub pending : ℕ → List Visit → ℕ
+pending ahead [] = ahead
+pending ahead (e ∷ es) = pending e.4 es
+
+-- pick.work supplies interference on each admission attempt. Idle or
+-- completion-only turns leave credit unchanged. The caller must include
+-- all older work, account for each accepted receipt and retry fairly.
+pub waiting_bound : (bound : ℕ) (credit : Bool) (ahead : ℕ) (es : List Visit) →
+    waiting bound credit ahead es →
+    (count (λ e. e.1) es ≤ cond credit 1 0) ×
+    (count (λ e. e.2) es ≤ cond credit bound 0) ×
+    (count (λ e. e.3) es + pending ahead es ≤ ahead + cond credit bound 0)
+waiting_bound bound credit ahead [] ok = grind
+waiting_bound bound credit ahead (e ∷ es) ok =
+    let first = ok.0 in
+    let work = ok.1 in
+    let rest = waiting_bound bound e.0 e.4 es ok.2 in
     grind

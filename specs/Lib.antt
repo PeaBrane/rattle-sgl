@@ -1,5 +1,5 @@
 pub mod History
-pub from Rattle.sgl.specs.History use life, effect
+pub from Rattle.sgl.specs.History use life, effect, interference
 pub mod Ranks
 pub from Rattle.sgl.specs.Ranks use
     installable, same, flip, ack, close, epFits, ports, countsMatch, epEvidence

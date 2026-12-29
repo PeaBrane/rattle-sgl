@@ -32,10 +32,13 @@ attempt spends nothing. One successful bypass spends the head's credit,
 even if the successor is cancelled or replaced. Every admitted row still
 reserves its full remaining demand. No active row is retracted.
 
-While that head stays queued, later arrivals can add at most one row's
-work ahead of it, bounded by pool capacity times page width in token
-positions. The caller must preserve the queue entry and account for all
-work already ahead. Eventual admission also needs finite valid demands,
+[History.waiting_bound](../proofs/History.antt) sums the admission
+contract across a finite history of the same waiting head. The credit
+limits later arrivals to one bypass. Their added work is bounded by pool
+capacity times page width in token positions. Service already delivered
+plus work still ahead cannot exceed the initial work plus that allowance.
+The caller must preserve the queue entry, include all prior work and
+account for each receipt. Eventual admission also needs finite valid demands,
 fair scheduling, terminating transfers and device work, delivery of their
 receipts, and eventual release of outstanding pins. The local work bound
 gives neither a wall-clock deadline nor unconditional starvation freedom.
@@ -81,6 +84,8 @@ Use a [checked build](build.md) and run the following CPU cases.
 .venv/bin/python -m tests.backfill --binary "$SGL"
 .venv/bin/python -m tests.adaptive_route "$ROUTE"
 .venv/bin/python -m tests.adaptive_split "$SGL"
+.venv/bin/python -m tests.adversarial --binary "$SGL" --fork-matrix
+.venv/bin/python -m tests.local_index "$SGL" "$ROUTE" --frontend "$FRONTEND"
 ```
 
 The tests force full-pool contention, stale receipts, timing reversals

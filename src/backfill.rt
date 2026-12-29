@@ -72,8 +72,10 @@ pub fn pick(
     // = capacity * width by admit::candidate.work. Each accepted ordinary
     // receipt reduces W by at least one (stream_gate::stream_step.history).
     ensures work {
-        result ≡ Some 1 → (ahead added bound : ℕ) → added ≤ bound →
-        ahead + added + cond credit.new bound 0 ≤ ahead + cond credit.old bound 0
+        (result ≡ Some 1 → (added bound : ℕ) → added ≤ bound →
+            specs.interference credit.old credit.new 1 added bound) ×
+        (result ≢ Some 1 → (bound : ℕ) →
+            specs.interference credit.old credit.new 0 0 bound)
     }
 {
     if ledger::reserve(refs, first, ranks, pinned, committed, first_need) {
