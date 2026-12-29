@@ -41,6 +41,10 @@ class Element extends EventTarget {
   value = "";
   classList = {toggle() {}, add() {}};
   children = [];
+  get textContent() {
+    return this.children.map(child => typeof child === "string" ? child : child.textContent).join("");
+  }
+  set textContent(text) { this.replaceChildren(String(text)); }
   attrs = new Map();
   constructor(name) { super(); this.localName = name; }
   getAttribute(key) { return this.attrs.get(key); }
@@ -86,10 +90,13 @@ function page(lite = false) {
     file.dispatchEvent(new Event("change"));
   }
   const calls = [];
+  const timers = new Set();
   const window = {};
   window.parent = window;
   const send = runInNewContext(script + "\nsend", {
     window, crypto: {randomUUID}, performance, URL, AbortController, TextDecoder,
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     document: {getElementById: id => nodes[id], createElement: tag => new Element(tag),
                createDocumentFragment: () => new Element("fragment")},
     requestAnimationFrame: () => 1, matchMedia: () => ({matches: false}),
@@ -115,7 +122,7 @@ function page(lite = false) {
     }
     return {reply, body, signal, push, finished};
   }
-  return {nodes, calls, ask, send, select, choose, file, disclosure: nodes["search-disclosure"]};
+  return {nodes, calls, ask, send, select, choose, file, timers, disclosure: nodes["search-disclosure"]};
 }
 
 test("Auto is disclosed before submitting, resets on new chat and stays unavailable in Lite", async () => {
@@ -205,9 +212,52 @@ test("Only actual reasoning animates, stays expandable and never enters history"
   assert.equal(next.reply.querySelector(".reasoning").hidden, true);
 });
 
+test("Stalled reasoning resumes only on growth and reports a forced close separately", async () => {
+  const {nodes, ask, select, timers} = page();
+  select("");
+  nodes.thinking.value = "low";
+  const turn = await ask();
+  const row = turn.reply.querySelector(".reasoning");
+  await turn.push(start, thought);
+  const [expire] = timers;
+  await turn.push(thought);
+  assert.ok(timers.has(expire));
+  expire();
+  assert.equal(row.hasAttribute("data-streaming"), false);
+  assert.equal(turn.reply.querySelector(".pending").hidden, false);
+  await turn.push(thought);
+  assert.equal(nodes["engine-status"].textContent, "Waiting");
+  const more = {...thought, reasoning: thought.reasoning + " more"};
+  await turn.push(more);
+  expire();
+  assert.equal(nodes["engine-status"].textContent, "Thinking");
+  const closed = {...more, thinking: false, reasoning_end: "budget"};
+  await turn.push(closed, {...closed, text: "**"});
+  assert.equal(timers.size, 0);
+  assert.equal(nodes["engine-status"].textContent, "Waiting");
+  assert.equal(turn.reply.querySelector(".answer").hidden, true);
+  assert.doesNotMatch(turn.reply.querySelector(".metrics").textContent, /first answer/);
+  await turn.push({...closed, text: "**Yes**", type: "done"});
+  await turn.finished;
+  assert.equal(row.querySelector("summary").textContent, "Reasoning · token limit");
+  assert.match(turn.reply.querySelector(".metrics").textContent, /first answer/);
+});
+
+test("An empty Markdown block never counts as a visible reply or enters history", async () => {
+  const {nodes, ask} = page();
+  const turn = await ask();
+  await turn.push(start, {...done, text: "**"});
+  await turn.finished;
+  assert.match(nodes.notice.textContent, /empty reply/);
+  const retry = await ask("retry");
+  assert.equal(retry.body.messages.length, 1);
+  await retry.push(start, done);
+  await retry.finished;
+});
+
 test("Stop, failure and time limit end reasoning and fence late content before any answer", async () => {
   for (const exit of ["stop", "error", "time"]) {
-    const {nodes, ask, select} = page();
+    const {nodes, ask, select, timers} = page();
     select("");
     nodes.thinking.value = "high";
     const turn = await ask();
@@ -223,6 +273,7 @@ test("Stop, failure and time limit end reasoning and fence late content before a
     }
     await turn.finished;
     assert.equal(row.hasAttribute("data-streaming"), false);
+    assert.equal(timers.size, 0);
     const retry = await ask("Try again");
     assert.equal(retry.body.messages.length, 1);
     await retry.push(start, done);

@@ -29,8 +29,9 @@ Duplicates need a private scheduler release.
 
 Answers can use up to **384 tokens**. **Thinking** starts off. Low, Medium and
 High allow up to 48, 96 and 192 additional reasoning tokens. Expand the row
-to read Nemotron's generated reasoning. Only the answer goes into the next
-turn. Tool selection has a separate 128-token limit. These stages share one
+to read Nemotron's generated reasoning. The row marks early cutoffs and
+pauses its animation when the stream stalls. Only the answer goes into the
+next turn. Tool selection has a separate 128-token limit. These stages share one
 35-second GPU grant, so a long reply may stop early.
 
 **Auto** starts on. Try the Tokyo trip example to combine time, weather and

@@ -588,6 +588,7 @@
     }
 
     function abandon(request) {
+      endThinking(request);
       active = null;
       // Dispatch the cancellation before dropping the stream. The request ID fences late frames.
       fetch("/stop", {
@@ -601,7 +602,7 @@
       const restoreFocus = document.activeElement === ui.send;
       endThinking(request);
       active = null;
-      if (request.text?.trim()) {
+      if (request.hasAnswer) {
         history.push({role: "user", content: request.prompt}, {role: "assistant", content: request.text});
         renderReplyMetrics(request, note);
       } else {
@@ -853,23 +854,38 @@
     }
 
     function endThinking(request) {
+      clearTimeout(request.thinkingTimer);
+      request.thinkingTimer = undefined;
       const row = request.reasoning;
       row.removeAttribute("data-streaming");
-      row.querySelector("summary").textContent = "Reasoning";
+      const label = {budget: "token limit", time: "time limit", eos: "early end"}[request.reasoningEnd];
+      row.querySelector("summary").textContent = label ? "Reasoning · " + label : "Reasoning";
     }
 
     function renderThinking(request, frame) {
       const row = request.reasoning;
+      if (frame.reasoning_end) request.reasoningEnd = frame.reasoning_end;
       if (request.level === "off" || !frame.reasoning?.trim()) {
         if (row.hasAttribute("data-streaming")) endThinking(request);
         return false;
       }
       row.hidden = false;
-      row.querySelector("p").textContent = frame.reasoning;
+      const content = row.querySelector("p");
+      const grew = frame.reasoning.length > content.textContent.length;
+      content.textContent = frame.reasoning;
       if (frame.type !== "update" || frame.thinking !== true || frame.text) {
         endThinking(request);
         return false;
       }
+      if (!grew) return row.hasAttribute("data-streaming");
+      clearTimeout(request.thinkingTimer);
+      const timer = request.thinkingTimer = setTimeout(() => {
+        if (active !== request || request.thinkingTimer !== timer) return;
+        endThinking(request);
+        request.pending.hidden = false;
+        request.pending.textContent = "Waiting for the model…";
+        setPhase("Waiting", true);
+      }, 3000);
       row.setAttribute("data-streaming", "");
       row.querySelector("summary").textContent = "Thinking…";
       return true;
@@ -881,11 +897,11 @@
       const thinking = renderThinking(request, frame);
       if (typeof frame.text === "string") {
         request.text = frame.text;
-        const visible = Boolean(frame.text.trim());
-        request.answer.hidden = !visible;
-        request.pending.hidden = visible || thinking;
         renderAnswer(request.answer, frame.text);
-        if (visible && request.first === undefined) request.first = performance.now() - request.sentAt;
+        request.hasAnswer = Boolean(request.answer.textContent.trim());
+        request.answer.hidden = !request.hasAnswer;
+        request.pending.hidden = request.hasAnswer || thinking;
+        if (request.hasAnswer && request.first === undefined) request.first = performance.now() - request.sentAt;
       }
       readMetrics(request, frame);
       renderStats(request);
@@ -902,7 +918,7 @@
         finish(request, {
           phase: cancelled ? "Stopped" : "Complete",
           announcement: cancelled ? "Generation stopped." : "Rattle’s reply is ready.",
-          notice: request.text?.trim() || cancelled ? "" : frame.reason === "time"
+          notice: request.hasAnswer || cancelled ? "" : frame.reason === "time"
             ? "GPU time ran out before an answer. Try a shorter question or less thinking."
             : "The model returned an empty reply. Try rephrasing your message.",
           note: cancelled ? "Stopped" : frame.reason === "length" ? "Output limit reached"
@@ -911,7 +927,7 @@
         return;
       }
       const waiting = request.stats.waiting > 0 && request.stats.active === 0;
-      const generating = !waiting && frame.type === "update" && request.text?.trim();
+      const generating = !waiting && frame.type === "update" && request.hasAnswer;
       setPhase(thinking ? "Thinking" : generating ? "Generating" : "Waiting", true);
       request.pending.textContent = "Waiting for the model…";
       renderReplyMetrics(request);

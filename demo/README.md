@@ -132,11 +132,21 @@ tokens. Nemotron allows 384 answer tokens and a separate 128-token planner.
 
 Thinking is off by default. Low, Medium and High reserve another 48, 96 or
 192 tokens plus the closing delimiter. The [pinned template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/chat_template.jinja)
-opens the reasoning span. The demo forces token 13 through a scheduler ticket
-at the cap or on early EOS. The actual answer keeps its own cap even if the
-model closes early. The cold scheduler grows to at most 101 logical pages.
-Lite keeps its 80-page backing. The token splitter and limits are application
-code outside the scheduler proof. Only answer text enters browser history.
+opens the reasoning span. The current source prefers a sentence or line
+break within the last eight tokens of that allowance. At that boundary,
+the hard cap, early EOS or the time cutoff, it sends token 13 through the
+scheduler so the model sees the close. A natural close takes precedence.
+The answer keeps its own cap. Unused reasoning capacity never requires an
+extra forward after the last answer token. The cold scheduler grows to at
+most 101 logical pages. Lite keeps its 80-page backing.
+
+The Nemotron adapter withholds split reasoning tags and rejects an unexpected
+tag in the answer, including with thinking off. The current controller
+checks that classified reasoning cannot resume after a close or answer
+delta. Tag recognition, token limits and interpretation of untagged prose
+are outside the proof. The browser labels forced closes and pauses the
+animation after three seconds without new reasoning text. Only rendered
+answer content qualifies a turn for history and first-answer timing.
 
 Both passes share a soft cutoff 28 seconds after the first model token.
 The demo ends reasoning with 10 seconds left on that clock and marks
