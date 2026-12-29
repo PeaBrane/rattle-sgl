@@ -1,0 +1,67 @@
+#![dialect(Rattle)]
+
+//! One cell per physical page in a snapshot of all outstanding grants.
+//! Zero is free, one is shared read, two is exclusive write. There is no
+//! release within a snapshot, including for cancelled tickets.
+
+#[total]
+pub fn grant(cell: &mut u8, write: bool) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((cell.old ≡ 0) ⊎ ((cell.old ≡ 1) × (write ≡ false)))
+    }
+    ensures read { result ≡ true → write ≡ false → cell.new ≡ 1 }
+    ensures exclusive { result ≡ true → write ≡ true → (cell.old ≡ 0) × (cell.new ≡ 2) }
+    ensures denied { result ≡ false → cell.new ≡ cell.old }
+{
+    if *cell != 0 && (*cell != 1 || write) {
+        return false;
+    }
+    *cell = if write { 2 } else { 1 };
+    true
+}
+
+/// A partially filled page is still in the writable suffix. Even an
+/// otherwise idle suffix must have a sole pin and no published cache edge.
+#[total]
+pub fn forward(
+    cell: &mut u8,
+    index: usize,
+    ready: usize,
+    width: usize,
+    pins: usize,
+    published: bool,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < width) × (0 < pins) ×
+        (((index < ready / width) × (cell.old ≤ 1)) ⊎
+         ((ready / width ≤ index) × (pins ≡ 1) × (published ≡ false) × (cell.old ≡ 0))))
+    }
+    ensures shared { result ≡ true → index < ready / width → cell.new ≡ 1 }
+    ensures suffix { result ≡ true → ready / width ≤ index → cell.new ≡ 2 }
+    ensures denied { result ≡ false → cell.new ≡ cell.old }
+{
+    if width == 0 || pins == 0 {
+        return false;
+    }
+    let write = index >= ready / width;
+    if write && (pins != 1 || published) {
+        return false;
+    }
+    grant(cell, write)
+}
+
+/// The source can also serve concurrent readers. A conflict at either
+/// endpoint leaves both cells unchanged.
+#[total]
+pub fn copy(source: &mut u8, destination: &mut u8) -> bool
+    ensures exact { (result ≡ true) ↔ ((source.old ≤ 1) × (destination.old ≡ 0)) }
+    ensures accepted { result ≡ true → (source.new ≡ 1) × (destination.new ≡ 2) }
+    ensures denied {
+        result ≡ false → (source.new ≡ source.old) × (destination.new ≡ destination.old)
+    }
+{
+    if *destination != 0 || !grant(source, false) {
+        return false;
+    }
+    grant(destination, true)
+}

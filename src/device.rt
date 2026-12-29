@@ -25,6 +25,22 @@ pub const SPLIT_PEER: [u8; 10] = [
     tier::D_RESTORE,
 ];
 
+// A compute dispatch gets consecutive fresh tickets. Cancelled rows
+// still own their tickets until the worker acknowledges them.
+struct Flight {
+    before: u64,
+    through: u64,
+    issued: Instant,
+}
+
+impl Flight {
+    fn live(&self, s: &Scheduler) -> bool {
+        s.active
+            .iter()
+            .any(|r| self.before < r.ticket && r.ticket <= self.through)
+    }
+}
+
 pub struct Device {
     pub lane: u8,
     socket: TcpStream,
@@ -34,6 +50,7 @@ pub struct Device {
     reply: [u8; spec_native::REPLY],
     received: usize,
     issued: Instant,
+    flights: Option<[Option<Flight>; 2]>,
 }
 
 impl Device {
@@ -42,6 +59,7 @@ impl Device {
         port: u16,
         lane: u8,
         speculative: bool,
+        pipeline: bool,
         incarnation: &mut Option<[u8; 16]>,
     ) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
@@ -51,6 +69,9 @@ impl Device {
         } else if speculative {
             assert_eq!(lane, 0);
             spec_native::MAGIC
+        } else if pipeline {
+            assert_eq!(lane, 0);
+            0x53474c33u32
         } else if lane == 0 {
             0x53474c32u32
         } else if lane == rank_native::LEADER || lane == rank_native::FOLLOWER {
@@ -107,6 +128,7 @@ impl Device {
             reply: [0; spec_native::REPLY],
             received: 0,
             issued: Instant::now(),
+            flights: pipeline.then_some([None, None]),
         }
     }
 
@@ -127,9 +149,41 @@ impl Device {
             .any(|r| r.lane == self.lane && r.ticket != 0)
     }
 
-    pub fn submit(&mut self, s: &mut Scheduler, count: usize) {
+    pub fn can_submit(&mut self, s: &Scheduler) -> bool {
+        let Some(slots) = &mut self.flights else {
+            return !self.busy(s);
+        };
+        if self.sent != self.batch.len() {
+            return false;
+        }
+        for slot in slots.iter_mut() {
+            if slot.as_ref().is_some_and(|f| !f.live(s)) {
+                *slot = None;
+            }
+        }
+        crate::graph_gate::grant(slots[0].is_none(), slots[1].is_none()) < 2
+    }
+
+    pub fn submit(&mut self, s: &mut Scheduler, count: usize, before: u64) {
         self.begin();
         self.batch.extend_from_slice(&(count as u32).to_le_bytes());
+        if let Some(slots) = &mut self.flights {
+            let slot = crate::graph_gate::grant(slots[0].is_none(), slots[1].is_none());
+            assert_eq!(s.serial - before, count as u64);
+            slots[slot] = Some(Flight {
+                before,
+                through: s.serial,
+                issued: self.issued,
+            });
+            let inputs: usize = s
+                .active
+                .iter()
+                .filter(|r| r.ticket > before)
+                .map(|r| r.issued - r.ready)
+                .sum();
+            let bucket = crate::graph_gate::bucket(count, inputs);
+            self.batch.extend_from_slice(&(bucket as u32).to_le_bytes());
+        }
         if s.background(self.lane).is_some() {
             let side = if self.lane == tier::SPILL {
                 &mut s.tier
@@ -137,13 +191,20 @@ impl Device {
                 &mut s.decode
             };
             side.as_mut().unwrap().submit(&mut self.batch);
+            crate::access_host::check(s);
             return;
         }
         if let Some(spec) = &mut self.spec {
             assert_eq!(count, s.active.len());
             spec.issue(s, &mut self.batch);
         }
-        self.rows(s, count, self.lane);
+        crate::access_host::check(s);
+        self.rows(
+            s,
+            count,
+            self.lane,
+            if self.flights.is_some() { before } else { 0 },
+        );
     }
 
     fn begin(&mut self) {
@@ -167,7 +228,7 @@ impl Device {
             leader
                 .batch
                 .extend_from_slice(&(s.active.len() as u32).to_le_bytes());
-            leader.rows(s, s.active.len(), 0);
+            leader.rows(s, s.active.len(), 0, 0);
         } else {
             leader.batch.extend_from_slice(&arg.to_le_bytes());
         }
@@ -175,12 +236,12 @@ impl Device {
         follower.batch.extend_from_slice(&leader.batch);
     }
 
-    fn rows(&mut self, s: &Scheduler, count: usize, logical_lane: u8) {
+    fn rows(&mut self, s: &Scheduler, count: usize, logical_lane: u8, before: u64) {
         assert!(!s.active.is_empty() && s.active.len() <= s.limit);
         let b = &mut self.batch;
         let mut rows = 0;
         for r in &s.active {
-            if r.lane != logical_lane || r.ticket == 0 {
+            if r.lane != logical_lane || r.ticket <= before {
                 continue;
             }
             rows += 1;
@@ -220,6 +281,9 @@ impl Device {
             for token in r.tokens[start..end].iter().chain(draft) {
                 b.extend_from_slice(&token.to_le_bytes());
             }
+            if self.flights.is_some() {
+                crate::packing_host::slots(r, s.pool.width, s.pool.refs.len(), b);
+            }
         }
         assert_eq!(rows, count);
     }
@@ -229,6 +293,16 @@ impl Device {
             self.read_frame(spec_native::REPLY)?;
             let spec = self.spec.as_mut().unwrap();
             return Some(spec.receive(s, &self.reply, &mut self.batch));
+        }
+        // A newer dispatch or stale reply must never reset an older deadline.
+        if let Some(slots) = &self.flights {
+            self.issued = slots
+                .iter()
+                .flatten()
+                .filter(|f| f.live(s))
+                .map(|f| f.issued)
+                .min()
+                .unwrap();
         }
         let b = self.read_frame(24)?;
         let id = u64::from_le_bytes(b[..8].try_into().unwrap());

@@ -231,6 +231,17 @@ impl HiCache {
         (f.gpu, f.cpu)
     }
 
+    pub fn background_endpoints(&self, index: usize) -> (usize, usize) {
+        self.endpoints(self.background[index].ticket)
+    }
+
+    pub fn peer_slots(&self) -> (Option<usize>, Option<usize>) {
+        (
+            self.outgoing.as_ref().map(|f| f.cpu),
+            self.incoming.as_ref().map(|f| f.cpu),
+        )
+    }
+
     fn install(&mut self, cpu: usize, prefix: Vec<u32>, width: usize) {
         if !self.hints.is_empty() {
             let (prior, page) = prefix.split_at(prefix.len() - width);

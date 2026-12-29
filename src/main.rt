@@ -1,14 +1,19 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod access;
+mod access_host;
 mod admit;
 mod backfill;
 mod cache;
 mod device;
 mod drain;
+mod graph_gate;
 mod handoff;
 mod ledger;
 mod lifecycle;
+mod packing;
+mod packing_host;
 mod page;
 mod pages;
 mod peer;
@@ -438,7 +443,8 @@ fn main() {
         let hicache = mode == "--serve-hicache" || peer;
         let speculative = mode == "--serve-spec";
         let tp2 = mode == "--serve-tp2";
-        assert!(mode == "--serve" || split || hicache || speculative || tp2);
+        let pipeline = mode == "--serve-pipeline";
+        assert!(mode == "--serve" || pipeline || split || hicache || speculative || tp2);
         let port: u16 = args.next().unwrap().parse().unwrap();
         let mut ports = Vec::new();
         let lanes = if unified {
@@ -466,7 +472,8 @@ fn main() {
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--kv-events" if !events => events = true,
-                "--adaptive-routing" if !adaptive && !tp2 && !speculative => adaptive = true,
+                "--adaptive-routing" if !adaptive && !tp2 && !speculative && !pipeline => adaptive =
+                    true,
                 "--peer-domain" if peer && domain == 0 => {
                     domain = args.next().unwrap().parse().unwrap();
                     assert!(domain > 0);
@@ -516,6 +523,7 @@ fn main() {
                 worker,
                 lane,
                 speculative,
+                pipeline,
                 &mut incarnation,
             ));
         }

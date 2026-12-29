@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+use crate::{packing, Request};
+
+/// Append one little-endian slot per input token, in the same order as the row.
+pub fn slots(r: &Request, width: usize, pages: usize, buffer: &mut Vec<u8>) {
+    assert!(r.ticket != 0 && r.pull.is_none() && r.ready < r.issued);
+    for pos in r.ready..r.issued {
+        let slot = packing::slot(
+            &r.table,
+            width,
+            pages,
+            r.ready,
+            r.issued,
+            r.tokens.len(),
+            pos,
+        )
+        .expect("invalid compute write span");
+        buffer.extend_from_slice(&slot.to_le_bytes());
+    }
+}

@@ -6,6 +6,18 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+check_rejection replay_busy graph_gate \
+    '    if drained1 {' \
+    '    if !drained1 {' \
+    graph_gate-grant returns-clause-second
+check_rejection write_prefix packing \
+    '    if pos < ready' \
+    '    if false' \
+    packing-slot returns-clause-span
+check_rejection write_shared access \
+    '    if write && (pins != 1 || published) {' \
+    '    if write && published {' \
+    access-forward returns-clause-exact
 check_rejection spill_identity tier_gate \
     '    if (lane != 6 && lane != 12) || lane != received_lane || id != received {' \
     '    if (lane != 6 && lane != 12) || lane != received_lane {' \

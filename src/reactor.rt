@@ -258,7 +258,13 @@ impl Registry {
                 busy = true;
             }
         }
-        if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(scheduler) == 0) {
+        // Resolve prefix hits when work can actually issue. A full window
+        // may be about to publish the very prefix the next request needs.
+        let single = devices.len() == 1;
+        if single && !devices[0].can_submit(scheduler) {
+            return busy;
+        }
+        if !scheduler.waiting.is_empty() {
             scheduler.admit_waiting();
         }
         if let Some(peers) = &mut self.peers {
@@ -268,14 +274,15 @@ impl Registry {
             return busy;
         }
         for device in devices {
-            if device.busy(scheduler) {
+            if !single && !device.can_submit(scheduler) {
                 continue;
             }
+            let before = scheduler.serial;
             let count = scheduler.dispatch(device.lane, None);
             if count != 0 {
                 self.max_batch = self.max_batch.max(count);
                 scheduler.timing.start(device.lane);
-                device.submit(scheduler, count);
+                device.submit(scheduler, count, before);
                 busy = true;
             }
         }

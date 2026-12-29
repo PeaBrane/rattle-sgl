@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+//! Replay the actual device descriptors into a fresh access map before
+//! transmission. A conflict is a scheduler invariant failure. Keep P and D
+//! separate, including their CPU stores, even when page numbers coincide.
+
+use crate::{access, peer, tier, Scheduler};
+
+fn transfers(s: &Scheduler, side: &tier::HiCache, gpu: &mut [u8], decode: bool) {
+    let mut local = [0u8; 512];
+    let mut large = Vec::new();
+    let cpu = if side.capacity() <= local.len() {
+        &mut local[..side.capacity()]
+    } else {
+        large.resize(side.capacity(), 0);
+        &mut large[..]
+    };
+    let (export, import) = side.peer_slots();
+    if let Some(page) = export {
+        assert!(access::grant(&mut cpu[page], false));
+    }
+    if let Some(page) = import {
+        assert!(access::grant(&mut cpu[page], true));
+    }
+    // Include queued as well as sent writebacks. Their rows may have
+    // retired, and only the leaf of each pinned chain is copied.
+    for i in 0..side.pending() {
+        let (g, c) = side.background_endpoints(i);
+        assert!(s.pool.refs[g] > 0 && access::copy(&mut gpu[g], &mut cpu[c]));
+    }
+    for r in &s.active {
+        if r.ticket == 0 {
+            continue;
+        }
+        let restore = match (decode, r.lane) {
+            (false, tier::SPILL) => false,
+            (false, tier::RESTORE) | (true, tier::D_RESTORE) => true,
+            _ => continue,
+        };
+        let (g, c) = side.endpoints(r.ticket);
+        assert_eq!(r.table.last(), Some(&g));
+        if restore {
+            assert_eq!(s.pool.refs[g], 1);
+            assert!(!s.pool.published(g) && access::copy(&mut cpu[c], &mut gpu[g]));
+        } else {
+            assert!(s.pool.refs[g] > 0 && access::copy(&mut gpu[g], &mut cpu[c]));
+        }
+    }
+}
+
+fn rows(s: &Scheduler, prefill: &mut [u8], decode: &mut [u8]) {
+    let width = s.pool.width;
+    for r in &s.active {
+        // Cancellation suppresses output but the worker keeps its grant
+        // until a matching quiescent receipt consumes the ticket.
+        if r.ticket == 0 {
+            continue;
+        }
+        match r.lane {
+            0 | 1 | 2 | tier::COMPUTE => {
+                let gpu = if r.lane == 2 {
+                    &mut *decode
+                } else {
+                    &mut *prefill
+                };
+                assert!(r.ready < r.issued && (r.issued - 1) / width < r.table.len());
+                // Include speculative draft pages appended after issue.
+                for (index, &p) in r.table.iter().enumerate() {
+                    assert!(access::forward(
+                        &mut gpu[p],
+                        index,
+                        r.ready,
+                        width,
+                        s.pool.refs[p],
+                        s.pool.published(p),
+                    ));
+                }
+            }
+            3 => {
+                for &p in &r.table[r.ready / width..] {
+                    assert_eq!(s.pool.refs[p], 1);
+                    assert!(access::copy(&mut prefill[p], &mut decode[p]));
+                }
+            }
+            4 => {
+                // A lazy pull can write an interior P hole while other rows
+                // read that same logical page on D.
+                let p = r
+                    .pull
+                    .map_or_else(|| *r.table.last().unwrap(), |(i, _)| r.table[i]);
+                assert!(s.pool.refs[p] > 0 && access::copy(&mut decode[p], &mut prefill[p]));
+            }
+            tier::SPILL | tier::RESTORE | peer::IMPORT => assert!(s.tier.is_some()),
+            tier::D_RESTORE => assert!(s.decode.is_some()),
+            _ => panic!("unknown page access lane"),
+        }
+    }
+    if let Some(side) = &s.tier {
+        transfers(s, side, prefill, false);
+    }
+    if let Some(side) = &s.decode {
+        transfers(s, side, decode, true);
+    }
+}
+
+pub fn check(s: &Scheduler) {
+    let n = s.pool.refs.len();
+    // The serving pools fit on the stack. The standalone pipe also
+    // accepts caller-sized pools.
+    if n <= 256 {
+        rows(s, &mut [0; 256][..n], &mut [0; 256][..n]);
+    } else {
+        rows(s, &mut vec![0; n], &mut vec![0; n]);
+    }
+}

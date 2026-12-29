@@ -1,0 +1,60 @@
+#![dialect(Rattle)]
+
+//! Compute write addresses. Only the issued suffix may select a page.
+
+ghost { from native.List use get_elem? };
+
+// Same slot ceiling as native/device::Layout::valid.
+pub const MAX_SLOTS: usize = 262144;
+
+#[total]
+pub fn slot(
+    table: &[usize],
+    width: usize,
+    pages: usize,
+    ready: usize,
+    issued: usize,
+    stored: usize,
+    pos: usize,
+) -> Option<u32>
+    ensures span {
+        result ≢ None → (ready ≤ pos) × (pos < issued) × (issued ≤ stored) ×
+        (0 < width) × (pos / width < length table.now) × (length table.now ≤ pages) ×
+        (issued ≤ length table.now * width) × (pages * width ≤ types.packing-MAX_SLOTS)
+    }
+    ensures address {
+        (s : ℕ) → result ≡ Some s → (s < pages * width) ×
+        ((p : ℕ) → get_elem? table.now (pos / width) ≡ Some p →
+            (p < pages) × (s ≡ p * width + pos % width))
+    }
+    ensures complete {
+        (p : ℕ) → ready ≤ pos → pos < issued → issued ≤ stored →
+        0 < width → width ≤ types.packing-MAX_SLOTS → pages ≤ types.packing-MAX_SLOTS →
+        pages * width ≤ types.packing-MAX_SLOTS → length table.now ≤ pages →
+        issued ≤ length table.now * width → pos / width < length table.now →
+        get_elem? table.now (pos / width) ≡ Some p → p < pages →
+        result ≡ Some (p * width + pos % width)
+    }
+{
+    if pos < ready
+        || pos >= issued
+        || issued > stored
+        || width == 0
+        || width > MAX_SLOTS
+        || pages > MAX_SLOTS
+        || pages * width > MAX_SLOTS
+        || table.len() > pages
+        || issued > table.len() * width
+    {
+        return None;
+    }
+    let index = pos / width;
+    if index >= table.len() {
+        return None;
+    }
+    let page = table[index];
+    if page >= pages {
+        return None;
+    }
+    Some((page * width + pos % width) as u32)
+}

@@ -1,0 +1,34 @@
+#![dialect(Rattle)]
+
+/// Each row contributes at least one input to the exact total. A positive
+/// bucket permits replay only if that exact graph was prewarmed. Keep plan
+/// updates, replay and consumption of shared outputs on the same stream.
+#[total]
+pub fn bucket(rows: usize, inputs: usize) -> usize
+    ensures eligible { (0 < result) ↔ ((0 < rows) × (rows ≤ 8) × (inputs ≡ rows)) }
+    ensures exact { 0 < result → result ≡ rows }
+{
+    if rows == 0 || rows > 8 || inputs != rows {
+        return 0;
+    }
+    rows
+}
+
+/// Reserve the granted slot before the next decision. A slot is drained
+/// initially and again only after all users of that flight have finished.
+/// Cancellation alone cannot restore it. Two means wait.
+#[total]
+pub fn grant(drained0: bool, drained1: bool) -> usize
+    ensures bound { result ≤ 2 }
+    ensures first { (result ≡ 0) ↔ (drained0 ≡ true) }
+    ensures second { (result ≡ 1) ↔ ((drained0 ≡ false) × (drained1 ≡ true)) }
+    ensures wait { (result ≡ 2) ↔ ((drained0 ≡ false) × (drained1 ≡ false)) }
+{
+    if drained0 {
+        return 0;
+    }
+    if drained1 {
+        return 1;
+    }
+    2
+}
