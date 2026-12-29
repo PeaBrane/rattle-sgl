@@ -1,7 +1,6 @@
 """Run the checked scheduler's ordinary transcript with and without --backfill."""
 
 import argparse
-import subprocess
 from contextlib import closing
 from dataclasses import replace
 
@@ -10,16 +9,6 @@ from serving.driver import Driver, Event
 
 CONFIG = (4, 2, 4, 2)  # pages, page width, active limit, chunk
 FULL = list(range(20, 28))
-
-
-class Backfill(Driver):
-    def __init__(self, binary):
-        self.capacity = CONFIG[0] * CONFIG[1]
-        self.eos = {99}
-        self.proc = subprocess.Popen(
-            [binary, "--backfill"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        )
-        self._write(" ".join(map(str, CONFIG)))
 
 
 def plan(d, ids, committed):
@@ -154,7 +143,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with closing(Driver(args.binary, *CONFIG)) as default:
         pressure(default, False)
-    with closing(Backfill(args.binary)) as enabled:
+    with closing(Driver(args.binary, *CONFIG, backfill=True)) as enabled:
         pressure(enabled, True)
         shared(enabled)
         dormant(enabled)

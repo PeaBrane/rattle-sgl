@@ -41,7 +41,9 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
 
 ## Decisions and assumptions
 
-- Admission is FIFO with room for 128 requests, 8 rows per batch, 128
+- Admission defaults to FIFO. Put [`--backfill`](pressure.md) before the
+  mode to let one fitting successor pass a blocked head once.
+  The host has room for 128 requests, 8 rows per batch, 128
   tokens per chunk and 256 pages of 16 tokens. A new batch waits for
   every ticket of the prior batch on that lane. The [split host](disagg.md)
   can issue other lanes independently. Other sockets continue to make progress

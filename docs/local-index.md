@@ -2,9 +2,11 @@
 
 Each indexed [native frontend](native.md#run-the-cpu-test) starts its own
 Rattle route process to score GPU and CPU snapshots from its token hosts.
-The concurrent compressed radix tree (CRTC) is the live index in both
-routing modes. It charges for queued work, missing pages and CPU restores.
-The optional frontend `--crtc` selects the default snapshot mode.
+The concurrent compressed radix tree (CRTC) is the live index in all
+three modes. It charges for queued work, missing pages and CPU restores.
+The optional frontend `--crtc` selects the default snapshot mode. Use
+`--peer` for fixed-cost peer hints or [`--adaptive-routing`](pressure.md)
+for v4 snapshots with measured service costs and optional peer hints.
 [Stock Dynamo](dynamo.md) runs its own router.
 
 Start two [device workers](device.md) with the same model, tokenizer,

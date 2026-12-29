@@ -16,7 +16,7 @@ the calling protocol. Their composition needs tests and review.
 | `row::issue` | Check a live funded extent and bind the next serial to an idle row. | Preserve the global serial frontier, table identity and demand. |
 | `row::complete` | Classify an ordinary receipt, fence publication and consume the ticket. A late reply cannot install a prefix, publish a token or repeat a terminal. When a token would overflow the stream, the row retires on that receipt. | Authenticate the device, keep the same row, table and extent and supply accurate stream credit. Apply each returned decision once. |
 | `ledger::retract` | For a matching nonzero ticket, check the cleared interval against the page geometry and release exactly the single-reader suffix. Commitments stay fixed while the removed pins become future demand. | Authenticate the cleanup grant, private ownership and quiescence. Truncate the table and return those pages to the free list once. |
-| `pages::victim` | Find an unpinned leaf if one exists, oldest first with stable tie break | Keep parent links, timestamps and child counts consistent |
+| [`victim::claim`](../src/victim.rt) | Check a free candidate or select an unpinned leaf with a stable LRU tie break, then grow the funded table and pin that slot | Keep free list, parent links, timestamps and child counts consistent. Unlink the old identity before another lookup. |
 | `prefix::matches` | Exact page key, parent, offset and room for a final prompt token | Publish immutable completed pages only, never alias a private suffix |
 | `lifecycle::resolve` | Reject stale tickets and suppress emission on cancellation or EOS | Use unique nonzero tickets and match the request ID |
 | `stream_gate::settle` | Compose ticket resolution and publication. A matching late completion after Stop returns retirement code 3 with no output or second terminal. A stale completion returns 5 with no effects. | The same request supplies the current ticket, cancellation bit, final chunk and stable stream credit. Apply each returned action once. |
@@ -145,12 +145,17 @@ unpinned ancestor. In a finite acyclic cache, if a reserved allocation
 needs eviction, an unpinned leaf is available. Two cold writers can run
 independently. Only the first acknowledged identical edge is published.
 
-[FIFO selection](../src/admit.rt) checks that only the head can enter.
+The default [FIFO policy](../src/admit.rt) considers only the head.
 The retry proof counts active rows because a shared page can remain
 pinned when one reader retires. Given valid prefix membership, a fitting
 head and coherent accounting when the last row retires, a failed retry
 after retirement leaves a strictly smaller, positive active count. The
-caller must retry that head and prevent bypass. Every active request
+caller must retry that head and prevent bypass. With the optional
+[bounded bypass](../docs/pressure.md), the count may rise once. Add one
+potential row while the head still holds its credit. A successful bypass
+turns that credit into one active row. A retiring row then decreases the
+sum even if a new arrival immediately takes the bypass. The host must
+preserve the head's credit across retries. Every active request
 gets a row each round in aggregate mode. Asynchronous modes additionally
 need fair lane dispatch and responses for their outstanding work.
 Once earlier work drains, any accepted request fits

@@ -75,7 +75,7 @@ class Index:
 
 
 @contextmanager
-def host(binary, epoch, port=0, *, tier=False, lose_device=False):
+def host(binary, epoch, port=0, *, tier=False, lose_device=False, adaptive=False):
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.create_server((HOST, 0)))
                      for _ in range(3 if tier else 1)]
@@ -84,6 +84,8 @@ def host(binary, epoch, port=0, *, tier=False, lose_device=False):
         ports = [str(listener.getsockname()[1]) for listener in listeners]
         mode = "--serve-hicache" if tier else "--serve"
         flags = ["--route-epoch", str(epoch)] if epoch else []
+        if adaptive:
+            flags.append("--adaptive-routing")
         proc = stack.enter_context(subprocess.Popen(
             [binary, mode, str(port), *ports, "--kv-events", *flags],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0,
@@ -241,7 +243,7 @@ def wait_for_polls(port):
 
 
 @contextmanager
-def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False):
+def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False, adaptive=False):
     from tests.native_frontend import process
 
     with socket.socket() as reserved:
@@ -250,9 +252,12 @@ def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False
     flags = ["--qwen3-tools"] if tools else []
     if crtc:
         flags.append("--crtc")
+    if adaptive:
+        flags.append("--adaptive-routing")
+    command = "--adaptive" if adaptive else "--crtc"
     launcher = Path(assets) / f"route-{instance}"
     launcher.write_text(
-        f'#!/bin/sh\n[ "$1" = "--crtc" ] || exit 64\nexec {shlex.quote(str(route))} "$@"\n'
+        f'#!/bin/sh\n[ "$1" = "{command}" ] || exit 64\nexec {shlex.quote(str(route))} "$@"\n'
     )
     launcher.chmod(0o700)
     with process(frontend, ",".join(map(str, ports)), str(client), "mock", assets,
@@ -270,6 +275,50 @@ def indexed(frontend, route, assets, ports, instance, *, tools=False, crtc=False
         assert request_json(client, "GET", "/ready") == {"status": "ready"}
         yield client
         assert proc.poll() is None
+
+
+def adaptive_native(binary, route, frontend):
+    from tests.native_frontend import fixture, start_client
+
+    with ExitStack() as stack:
+        assets = stack.enter_context(TemporaryDirectory())
+        fixture(Path(assets))
+        slow, a = stack.enter_context(host(binary, 31, adaptive=True))
+        fast, b = stack.enter_context(host(binary, 32, adaptive=True))
+        prompt = list(b"native prefix for two frontends")
+        expected = expected_tokens(prompt, 1)
+        assert WIDTH < len(prompt) < 2 * WIDTH
+        # Only the slow worker has the first page. Hold its device receipt
+        # so the actual host timing (including reactor delay) prices that hit.
+        with generate(slow, 1, prompt, 1) as stream:
+            row = a.batch()[1]
+            sleep(0.20)
+            complete_stream(a, stream, row, expected, len(prompt))
+        wait_metrics(slow, **IDLE)
+        ports = [slow, fast]
+
+        def serve(instance, worker, start):
+            with (indexed(frontend, route, assets, ports, instance, adaptive=True) as client,
+                  start_client(client, prompt=prompt, max_tokens=1) as conn):
+                row, = worker.batch().values()
+                assert row.rid >> 32 == instance and row.start == start, row
+                assert row.tokens == prompt[start:]
+                worker.complete(row)
+                with conn.getresponse() as response:
+                    assert json.load(response)["choices"][0]["text"] == bytes(expected).decode()
+
+        # One cold destination keeps the whole choice on fixed costs.
+        assert request_json(fast, "GET", "/routing/v4")[8:13] == [0] * 5
+        serve(86, a, WIDTH)
+        wait_metrics(slow, **IDLE, hits=WIDTH, terminals=2)
+        aggregate(fast, b, 1, list(b"different warmup"), 0)
+        older, quicker = [request_json(port, "GET", "/routing/v4") for port in ports]
+        assert older[9] > 2 * quicker[9] > 0, (older, quicker)
+        # Identical query, same useful hit, now a lower cost to recompute.
+        serve(87, b, 0)
+        wait_metrics(fast, **IDLE, hits=0, terminals=2)
+        wait_metrics(slow, **IDLE, hits=WIDTH, terminals=2)
+    print("native adaptive routing passed cold fallback and measured recomputation")
 
 
 def native(binary, route, frontend):
@@ -339,3 +388,4 @@ if __name__ == "__main__":
     print("local route snapshots passed: isolated views, pressure, GPU/CPU, wire parity, restart")
     if args.frontend:
         native(args.host, args.route, args.frontend)
+        adaptive_native(args.host, args.route, args.frontend)

@@ -24,13 +24,17 @@ class Event:
 
 
 class Driver:
-    def __init__(self, binary: str, num_pages: int, page_size: int, batch_size: int, chunk_size: int):
+    def __init__(
+        self, binary: str, num_pages: int, page_size: int, batch_size: int, chunk_size: int,
+        *, backfill: bool = False,
+    ):
         config = (num_pages, page_size, batch_size, chunk_size)
         if not all(type(n) is int and 0 < n <= 2**31 - 1 for n in config):
             raise ValueError("invalid scheduler dimensions")
         self.capacity = page_size * num_pages
         self.eos: set[int] = set()
-        self.proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        command = [binary, "--backfill"] if backfill else [binary]
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._write(" ".join(map(str, config)))
 
     def _write(self, command: str, payload: bytes = b"") -> None:

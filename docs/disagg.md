@@ -4,7 +4,7 @@
 
 Run [the checked Linux binary](build.md) and one replaceable
 [native device worker](device.md) on an isolated machine.
-The Rattle process owns the same HTTP registry, FIFO, reservations,
+The Rattle process owns the same HTTP registry, admission queue, reservations,
 radix tree, streaming limits and cancellation decisions as the
 [aggregate server](reactor.md). The plugin prints four loopback ports.
 Pass them in order. Use `mock` instead of a local Qwen3-0.6B model
@@ -50,6 +50,8 @@ first pulls any missing pinned history pages from decode to prefill. This
 gives a D→P→D path for an extension, with the final P→D copy acknowledging
 the newly computed slots before publication. In eager mode, a decode step
 that completes a page holds its prediction through the reverse copy.
+With [`--adaptive-routing`](pressure.md) the host can also choose D→P→D
+for a short, uncontended append if measured rates favor the split.
 The split metrics count acknowledged forward tokens (`pd_tokens`), reverse
 pages (`dp_pages`) and prompt suffixes run on decode (`local_prefills`).
 
