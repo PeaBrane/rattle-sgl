@@ -47,6 +47,7 @@ struct Request {
     left: usize,
     demand: usize,
     credit: bool,
+    remaining: usize,
     table: Vec<usize>,
     ready: usize,
     issued: usize,
@@ -68,6 +69,7 @@ struct Scheduler {
     chunk: usize,
     serial: u64,
     backfill: bool,
+    work_budget: usize,
     timing: timing::Costs,
 }
 
@@ -105,7 +107,8 @@ impl Scheduler {
         ) else { return false; };
         self.waiting.push(Request {
             prompt: tokens.len(), lane: 0, pending: 0, prediction: (0, false),
-            id, tokens, left, demand, credit, table: Vec::new(), ready: 0, issued: 0,
+            id, tokens, left, demand, credit, remaining: self.work_budget,
+            table: Vec::new(), ready: 0, issued: 0,
             ticket: 0, cancelled: false,
             hint: None, pull: None, checked_pages: 0,
         });
@@ -157,12 +160,23 @@ impl Scheduler {
             // Skip the second walk when even a cold head fits. A shared hit
             // can still give the head priority inside pick.
             let mut selected = i;
-            if first.credit && !tail.is_empty() && first.demand > pool.refs.len() - pool.committed {
-                let second = pool.lookup(&tail[0].tokens);
-                let Some(offset) = backfill::pick(
-                    &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
-                    &mut first.credit, &table, first.demand, &second, tail[0].demand,
-                ) else { break; };
+            if (first.credit || first.remaining > 0) && !tail.is_empty() &&
+                first.demand > pool.refs.len() - pool.committed {
+                let next = &tail[0];
+                let second = pool.lookup(&next.tokens);
+                let choice = if first.credit {
+                    backfill::pick(
+                        &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
+                        &mut first.credit, &table, first.demand, &second, next.demand,
+                    )
+                } else {
+                    backfill::metered(
+                        &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
+                        &mut first.remaining, &table, first.demand, &second, next.demand,
+                        &next.tokens, next.left,
+                    )
+                };
+                let Some(offset) = choice else { break; };
                 if offset == 1 {
                     selected += 1;
                     table = second;
@@ -319,6 +333,11 @@ impl Scheduler {
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let backfill = args.next_if(|arg| arg == "--backfill").is_some();
+    let work_budget = if !backfill && args.next_if(|arg| arg == "--backfill-work").is_some() {
+        let budget = args.next().unwrap().parse::<usize>().unwrap();
+        assert!(budget > 0);
+        budget
+    } else { 0 };
     if let Some(mode) = args.next() {
         let unified = mode == "--serve-split-peer";
         let lazy = mode == "--serve-pd" || unified;
@@ -362,7 +381,7 @@ fn main() {
             tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
             decode: unified.then(|| tier::HiCache::new(256, 512, true)),
             lazy: lazy.then(|| vec![residency::empty(); 256]),
-            limit: 8, chunk: 128, serial: 0, backfill, timing: timing::Costs::new(adaptive),
+            limit: 8, chunk: 128, serial: 0, backfill, work_budget, timing: timing::Costs::new(adaptive),
         };
         let mut devices = Vec::new();
         let mut incarnation = None;
@@ -396,7 +415,7 @@ fn main() {
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
         tier: None, decode: None, lazy: None,
-        backfill, timing: timing::Costs::new(false),
+        backfill, work_budget, timing: timing::Costs::new(false),
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();

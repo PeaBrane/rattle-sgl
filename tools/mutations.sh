@@ -42,6 +42,10 @@ check_rejection bypass_credit backfill \
     '    *credit = false;' \
     '    *credit = true;' \
     backfill-pick returns-clause-spent
+check_rejection lost_debit backfill \
+    '        *remaining = *remaining - prompt.len() - (limit - 1);' \
+    '        *remaining = *remaining - prompt.len();' \
+    backfill-metered returns-clause-debit
 check_rejection stale_retract ledger \
     '    if issued == 0 || issued != completed || !quiet || !private || cleared >= until {' \
     '    if issued == 0 || !quiet || !private || cleared >= until {' \

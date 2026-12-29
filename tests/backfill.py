@@ -5,7 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 
 from serving.driver import Driver, Event
-from tests.adversarial import trial
+from tests.adversarial import explore, trial
 
 
 CONFIG = (4, 2, 4, 2)  # pages, page width, active limit, chunk
@@ -153,12 +153,56 @@ def tradeoff(binary, incumbent, successor, expected):
     assert outputs[0] == outputs[1]
 
 
+def metered(binary):
+    # Same batch, multiple grants, then cancellation, reordered/stale receipt,
+    # and ID reuse. Neither dismissal nor replay may refresh the waiting head.
+    with closing(Driver(binary, *CONFIG, work_budget=3)) as d:
+        assert d.submit(1, [10], 4) and d.submit(2, FULL, 1)
+        assert d.submit(3, [30], 2) and d.submit(4, [40], 1)
+        a, b, c = plan(d, [1, 3, 4], 4)
+        assert d.cancel(3)
+        assert d.complete([c, b, a], [5, 6, 7]) == [
+            Event(4, 5, True, "length"), Event(3, None, True, "cancelled"), Event(1, 7, False, ""),
+        ]
+        assert d.submit(3, [31], 1)
+        a, = plan(d, [1], 2)
+        assert d.complete([b], [8]) == [Event(3, None, False, "stale")]
+        assert d.complete([a], [8]) == [Event(1, 8, False, "")]
+        assert d.cancel(3) and d.cancel(2) and d.cancel(1)
+        drained(d)
+
+    for incumbent, limits, expected in (
+        (48, [1] * 4, [[48, 52, 53, 53, 53, 53], [48, 52, 1, 53, 53, 53], [48, 52, 1, 2, 3, 4]]),
+        (1, [48], [[1, 5, 53], [1, 52, 48], [1, 5, 53]]),
+        (1, [4], [[1, 5, 9], [1, 8, 4], [1, 8, 4]]),
+    ):
+        outputs = []
+        for mode, rounds in zip(({}, {"backfill": True}, {"work_budget": 4}), expected, strict=True):
+            with trial(binary, "metered", 4, 16, 4, 16, **mode) as h:
+                h.submit([100], incumbent)
+                h.submit([200] * 64)
+                for i, limit in enumerate(limits):
+                    h.submit([300 + i], limit)
+                finished = {}
+                while h.live:
+                    for row in h.step():
+                        if row.rid in h.done:
+                            finished[row.rid] = h.rounds
+                assert [finished[i + 1] for i in range(len(rounds))] == rounds, (mode, finished)
+                outputs.append(h.done)
+        assert outputs[0] == outputs[1] == outputs[2]
+    count = sum(explore(binary, seed, work_budget=4) for seed in range(32))
+    assert count > 0
+    print(f"32 metered histories, {count} bypasses")
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("backfill checks require Python assertions")
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
     args = parser.parse_args()
+    metered(args.binary)
     with closing(Driver(args.binary, *CONFIG)) as default:
         pressure(default, False)
     with closing(Driver(args.binary, *CONFIG, backfill=True)) as enabled:

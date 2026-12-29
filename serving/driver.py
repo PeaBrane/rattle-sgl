@@ -26,7 +26,7 @@ class Event:
 class Driver:
     def __init__(
         self, binary: str, num_pages: int, page_size: int, batch_size: int, chunk_size: int,
-        *, backfill: bool = False,
+        *, backfill: bool = False, work_budget: int | None = None,
     ):
         config = (num_pages, page_size, batch_size, chunk_size)
         if not all(type(n) is int and 0 < n <= 2**31 - 1 for n in config):
@@ -34,6 +34,10 @@ class Driver:
         self.capacity = page_size * num_pages
         self.eos: set[int] = set()
         command = [binary, "--backfill"] if backfill else [binary]
+        if work_budget is not None:
+            if backfill or type(work_budget) is not int or not 0 < work_budget < 2**64:
+                raise ValueError("invalid backfill budget")
+            command = [binary, "--backfill-work", str(work_budget)]
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._write(" ".join(map(str, config)))
 

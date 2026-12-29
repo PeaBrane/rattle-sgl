@@ -55,6 +55,35 @@ opt-in. Three requests arrive together. The middle one needs all four
 Both policies produce the same tokens. A single long successor can
 still delay the head by 47 rounds. These counts measure scheduling order.
 
+## A fixed work budget
+
+Use `--backfill-work N` in place of `--backfill` to bound interference by
+token positions. A waiting head can let multiple immediate successors
+pass. Each successful bypass permanently spends the successor's prompt
+length plus its output limit minus one. Reuse and early termination can
+reduce actual work. Neither refunds the budget. Failed reservations spend
+nothing. The first successor that exceeds the remaining budget blocks
+younger work. All modes reserve the entire remaining KV demand.
+
+The same [CPU replay](../tests/backfill.py) compares completion rounds
+under each policy with identical outputs and a four-page pool.
+
+| First request and successors | FIFO | One bypass | Budget of 4 |
+| --- | --- | --- | --- |
+| 48 decode steps, four single-token jobs | Head 52, jobs 53/53/53/53 | Head 52, jobs 1/53/53/53 | Head 52, jobs 1/2/3/4 |
+| One step, one 48-step job | Head 5, job 53 | Head 52, job 48 | Head 5, job 53 |
+| One step, one four-step job | Head 5, job 9 | Head 8, job 4 | Head 8, job 4 |
+
+The head needs all four pages. These are scheduler rounds with a synthetic
+worker. The last case illustrates why FIFO remains the default.
+
+`backfill::metered` checks the debit, head priority, surviving readers
+and reservation accounting. `History.metered_bound` bounds the number
+of bypasses and total service ahead across a finite history, assuming
+the same waiting entry and truthful accounting of all work and receipts.
+The executable host supplies those inputs. Eventual admission still needs
+the fairness and completion conditions above.
+
 ## Learning when to reuse
 
 Append `--adaptive-routing` to a worker's serving arguments. For indexed

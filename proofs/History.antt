@@ -73,3 +73,28 @@ waiting_bound bound credit ahead (e ∷ es) ok =
     let work = ok.1 in
     let rest = waiting_bound bound e.0 e.4 es ok.2 in
     grind
+
+-- Remaining budget, successful bypasses, their actual initial work,
+-- matching receipts served, and the aggregate work still ahead.
+abbrev pub Meter : Type 0
+Meter = ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub metered : ℕ → ℕ → List Meter → Type 0
+metered fuel ahead [] = 0 ≤ fuel
+metered fuel ahead (e ∷ es) =
+    (e.1 + e.0 ≤ fuel) × (e.2 + e.0 ≤ fuel) ×
+    (e.3 + e.4 ≤ ahead + e.2) × metered e.0 e.4 es
+
+abbrev pub sum : (Meter → ℕ) → List Meter → ℕ
+sum f [] = 0
+sum f (e ∷ es) = f e + sum f es
+
+-- Idle retries and cancellations cannot mint budget. Every bypass spends
+-- at least one unit, even when its entire prefix is already resident.
+pub metered_bound : (fuel ahead : ℕ) (es : List Meter) → metered fuel ahead es →
+    (sum (λ e. e.1) es ≤ fuel) × (sum (λ e. e.2) es ≤ fuel) ×
+    (sum (λ e. e.3) es ≤ ahead + fuel)
+metered_bound fuel ahead [] ok = grind
+metered_bound fuel ahead (e ∷ es) ok =
+    let rest = metered_bound e.0 e.4 es ok.3 in
+    grind

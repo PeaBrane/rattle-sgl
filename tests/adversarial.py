@@ -18,7 +18,7 @@ class Request:
     ready: int = 0
     output: list[int] = field(default_factory=list)
     cancelled: bool = False
-    bypassed: bool = False
+    charged: int = 0
 
     def work_left(self) -> int:
         return len(self.prompt) + self.limit - 1 - self.ready
@@ -28,8 +28,10 @@ class Request:
 
 
 class History:
-    def __init__(self, driver: Driver, pages: int, width: int, batch: int, chunk: int, *, backfill=False):
+    def __init__(self, driver: Driver, pages: int, width: int, batch: int, chunk: int,
+                 *, backfill=False, work_budget=None):
         self.backfill = backfill
+        self.work_budget = work_budget
         self.bypasses = 0
         self.driver = driver
         self.pages, self.width, self.batch, self.chunk = pages, width, batch, chunk
@@ -108,21 +110,23 @@ class History:
         n = len(entering)
         if {row.rid for row in entering} == set(waiting[:n]):
             return
-        assert self.backfill and 0 < n < len(waiting), "FIFO"
-        assert [row.rid for row in entering] == waiting[:n - 1] + [waiting[n]], "skipped successor"
-        head = self.live[waiting[n - 1]]
-        assert not head.bypassed, "second admission past the same head"
-        head.bypassed = True
-        self.bypasses += 1
+        assert (self.backfill or self.work_budget) and 0 < n < len(waiting), "FIFO"
+        gap = next(i for i, row in enumerate(entering) if row.rid != waiting[i])
+        bypasses = entering[gap:]
+        assert [row.rid for row in bypasses] == waiting[gap + 1:n + 1], "skipped successor"
+        head = self.live[waiting[gap]]
+        for row in bypasses:
+            cost = self.live[row.rid].work_left()
+            head.charged += cost if self.work_budget else 1
+            assert head.charged <= (self.work_budget or 1), "bypass budget refreshed"
+            head.deadline += cost - row.start
+            self.bypasses += 1
         # Reconstruct the commitment without the bypass from distinct
         # physical pages and unallocated tails, independently of pool stats.
-        other = [row for row in rows if row.rid != waiting[n]]
+        other = [row for row in rows if row not in bypasses]
         pins = {page for row in other for page in self.used_pages(row)}
         tails = sum(self.live[row.rid].demand(self.width) - len(self.used_pages(row)) for row in other)
         assert len(pins) + tails + head.demand(self.width) > self.pages, "bypassed a cold fit"
-        # Only the immediate successor can add work ahead of this request.
-        # Give it exactly its unprocessed inputs, once, including future decode.
-        head.deadline += self.live[waiting[n]].work_left() - entering[-1].start
 
     def plan(self) -> list[Row]:
         assert self.live and not self.flight
@@ -226,9 +230,10 @@ class History:
 
 
 @contextmanager
-def trial(binary: str, label: str, pages: int, width: int, batch: int, chunk: int, *, backfill=False):
-    driver = Driver(binary, pages, width, batch, chunk, backfill=backfill)
-    history = History(driver, pages, width, batch, chunk, backfill=backfill)
+def trial(binary: str, label: str, pages: int, width: int, batch: int, chunk: int, *,
+          backfill=False, work_budget=None):
+    driver = Driver(binary, pages, width, batch, chunk, backfill=backfill, work_budget=work_budget)
+    history = History(driver, pages, width, batch, chunk, backfill=backfill, work_budget=work_budget)
     try:
         yield history
         history.drain()
@@ -437,12 +442,13 @@ def fork_matrix(binary):
     print(f"ok {count} bounded fork histories", flush=True)
 
 
-def explore(binary: str, seed: int, *, backfill=False):
+def explore(binary: str, seed: int, *, backfill=False, work_budget=None):
     rng = random.Random(seed)
     pages, width = rng.randint(1, 7), rng.randint(1, 4)
     capacity = pages * width
     batch, chunk = rng.randint(1, 4), rng.randint(1, capacity + 1)
-    with trial(binary, f"seed {seed} {backfill=}", pages, width, batch, chunk, backfill=backfill) as h:
+    with trial(binary, f"seed {seed} {backfill=} {work_budget=}", pages, width, batch, chunk,
+               backfill=backfill, work_budget=work_budget) as h:
         def arrive():
             size = rng.choice([1, capacity, rng.randint(1, capacity)])
             n = rng.randint(1, size)
