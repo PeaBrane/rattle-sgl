@@ -735,15 +735,13 @@
       let status;
       if (phase === "planning") {
         setPhase("Planning", true);
-        status = "Checking whether to use the selected tool…";
+        status = "Preparing the selected tool…";
       } else if (phase === "searching" && typeof query === "string") {
         setPhase("Using tool", true);
         status = `${tool.action} “${query}”…`;
       } else {
-        if (phase === "skipped") {
-          status = "Answering without using the selected tool.";
-        } else if (phase === "sources" && tool.providers.includes(provider) &&
-                   typeof query === "string" && Array.isArray(sources)) {
+        if (phase === "sources" && tool.providers.includes(provider) &&
+            typeof query === "string" && Array.isArray(sources)) {
           const list = summary.querySelector("ol");
           if (provider !== "Document" && provider !== "Calculator") sourceLinks(list, sources);
           else list.hidden = true;

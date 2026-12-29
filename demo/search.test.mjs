@@ -16,7 +16,6 @@ const sources = {...searching, phase: "sources", provider: "Tavily", sources: [
   {url: "https://en.wikipedia.org/wiki/Kyoto", title: "Kyoto"},
   {url: "https://example.org/extra", title: "fourth"},
 ]};
-const skipped = {type: "search", phase: "skipped"};
 const start = {type: "start"};
 const done = {type: "done", text: "[not clickable](https://model.example/)"};
 
@@ -132,7 +131,7 @@ test("split search frames, safe ordered external links, model-only metrics and h
   const summary = turn.reply.querySelector(".sources");
   assert.equal(nodes.tool.disabled, true);
   await turn.push(planning);
-  assert.match(nodes.announcement.textContent, /whether to use/);
+  assert.match(nodes.announcement.textContent, /Preparing the selected tool/);
   await turn.push({...searching, text: "private plan", rate: 100});
   assert.ok(nodes.announcement.textContent.includes(searching.query));
   assert.equal(nodes.rate.hidden, true);
@@ -157,16 +156,12 @@ test("split search frames, safe ordered external links, model-only metrics and h
   await next.finished;
 });
 
-test("skipped searches are labeled and unsafe Wikipedia links are dropped", async () => {
+test("read mode drops unsafe Wikipedia links", async () => {
   const {ask, select, disclosure} = page();
   select("read_result");
   assert.match(disclosure.textContent, /Tavily and Wikipedia/);
-  const turn = await ask();
-  assert.equal(turn.body.tool, "read_result");
-  await turn.push(planning, skipped, start, done);
-  await turn.finished;
-  assert.match(turn.reply.querySelector(".sources").querySelector("p").textContent, /without using/);
-  const next = await ask("Retry");
+  const next = await ask();
+  assert.equal(next.body.tool, "read_result");
   await next.push(planning, searching, {...sources, provider: "Wikipedia", sources:
     ["https://user:pass@example.org", "http://example.org", "https://["].map(url => ({url}))}, start, done);
   await next.finished;
@@ -176,7 +171,7 @@ test("skipped searches are labeled and unsafe Wikipedia links are dropped", asyn
 });
 
 test("Stop and errors restore unsent text at every search stage and fence late frames", async () => {
-  for (const frames of [[planning], [planning, searching], [planning, searching, sources], [planning, skipped]]) {
+  for (const frames of [[planning], [planning, searching], [planning, searching, sources]]) {
     for (const stop of [false, true]) {
       const {nodes, ask, select, calls} = page();
       select("web_search");
@@ -197,7 +192,7 @@ test("Stop and errors restore unsent text at every search stage and fence late f
       assert.equal(nodes.tool.disabled, false);
       const retry = await ask();
       assert.equal(retry.body.messages.length, 1);
-      await retry.push(planning, skipped, start, done);
+      await retry.push(planning, searching, sources, start, done);
       await retry.finished;
       assert.equal(nodes["engine-status"].textContent, "Complete");
     }

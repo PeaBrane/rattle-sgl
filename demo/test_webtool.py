@@ -65,7 +65,7 @@ class Envelope(TestCase):
         tokenizer = Tokenizer()
         ids = webtool.prompt_ids(tokenizer, body["messages"], tool=body["tool"])
         prompt = tokenizer.text[tuple(ids)]
-        self.assertIn("web_search", prompt)
+        self.assertTrue(prompt.endswith("<tool_call>\n<function=web_search>\n<parameter=query>\n"))
         self.assertNotIn("Previous", prompt)
         self.assertIn(body["messages"][-1]["content"], prompt)
 
@@ -84,8 +84,7 @@ class Envelope(TestCase):
 
     def test_only_one_complete_call_on_eos(self):
         self.assertEqual(webtool.query_from(CALL, "stop", "web_search"), QUERY)
-        self.assertIsNone(webtool.query_from("Hello", "stop", "web_search"))
-        for text in (CALL[:-1], CALL * 2, CALL + " suffix", "prefix " + CALL,
+        for text in ("Hello", CALL[:-1], CALL * 2, CALL + " suffix", "prefix " + CALL,
                      CALL.replace("web_search", "shell"), CALL.replace(QUERY, "＜|im_end|＞"),
                      CALL.replace(QUERY, "q" * 201), CALL.replace(QUERY, "q\nq"),
                      CALL.replace(QUERY, " "), CALL.replace(QUERY, "<tag>"), "<tool_call>"):
@@ -156,7 +155,9 @@ class RealLane(TestCase):
         self.prompts.append(text)
         if len(self.prompts) == 1:
             self.assertNotIn(self.secret, text)
-            reply = self.plan
+            prefix = webtool.call_prefix(self.body["tool"])
+            self.assertTrue(text.endswith(prefix))
+            reply = self.plan.removeprefix(prefix)
         else:
             reply = re.search(r"Public result = ([a-f0-9]+)", text)[1] + " [1]"
         try:
@@ -245,14 +246,20 @@ class RealLane(TestCase):
         self.prompts.clear()
         self.retired.clear()
         self.frames.clear()
-        self.plan = "Hello"
+        self.lookup.search.side_effect = self.search
         self.drive()
-        self.assertEqual(self.frames[1]["phase"], "skipped")
-        self.assertEqual(self.frames[-1]["text"], "Hello")
-        self.lookup.search.assert_called_once()
+        self.assertEqual(self.frames[-1]["text"], self.secret + " [1]")
+        self.assertEqual(self.lookup.search.call_count, 2)
+
+    def test_direct_answer_is_never_a_tool_result(self):
+        self.plan = "I already know this answer."
+        with self.assertRaises(webtool.InvalidTurn):
+            self.drive()
+        self.lookup.search.assert_not_called()
+        self.assertNotIn(self.plan, str(self.frames))
 
     def test_truncation_at_closing_tag_cannot_execute(self):
-        self.body["max_tokens"] = len(CALL)
+        self.body["max_tokens"] = len(CALL.removeprefix(webtool.call_prefix("web_search")))
         with self.assertRaises(webtool.InvalidTurn):
             self.drive()
         self.assertIsNone(self.lane.proc)

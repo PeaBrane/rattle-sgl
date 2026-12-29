@@ -18,7 +18,9 @@ text and user messages remain plain text.
 
 Tools start off. Pick one in the composer and ask a self-contained question.
 The selection persists until changed or cleared by New chat. The app offers
-just that function to Nemotron. A direct answer is labeled as such.
+just that function to Nemotron. It prefills the selected function name and the
+opening query tag. Nemotron generates the argument and all closing tags.
+A direct answer in place of the call fails closed.
 
 | Selection | Example | What leaves the Space |
 | --- | --- | --- |
