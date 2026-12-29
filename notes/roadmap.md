@@ -20,8 +20,11 @@ The [token server](../docs/reactor.md) runs the request registry,
 HTTP loop, bounded streams, scheduler, page tables and dispatch together.
 The Rust dialect connects the formal decisions to the registry and pool.
 The [Dynamo Rust frontend](../docs/native.md) adds HTTP, tokenization and
-OpenEngine gRPC to that executable. Torch and FlashInfer own the GPU kernels and
-device buffers. The [scheduler contracts](scheduler.md) and
+OpenEngine gRPC to that executable. The default plugin uses PyTorch and
+FlashInfer. An [optional Qwen3-0.6B worker](../docs/device.md#python-free-qwen-worker)
+owns CUDA buffers, cuBLAS projections and graph replay directly in Rust.
+Both can accept a second batch while waiting for the first event.
+The [scheduler contracts](scheduler.md) and
 [protocol controllers](protocols.md) cover specific transitions.
 The [upstream review](upstream.md) records design choices and potential
 native transport libraries.

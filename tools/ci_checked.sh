@@ -135,6 +135,7 @@ for suite in pd_qwen tier_qwen; do
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
+run_case pipeline -m tests.pipeline --binary "$binary" --executor "$worker"
 run_case pd-lazy -m tests.pd_lazy --binary "$binary"
 run_case adaptive-split -m tests.adaptive_split "$binary"
 # The --frontend variants include all base cases as well as HTTP clients.

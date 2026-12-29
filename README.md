@@ -120,9 +120,11 @@ the [scheduler](src/schedule.rt) can finish a response while optional
 writebacks are still running. It keeps the relevant page pins until
 the copies complete.
 
-The native worker embeds a Python/PyTorch
-model for weights, tensors, CUDA graphs and forward execution. Python device
-adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),
+The default GPU worker embeds a Python/PyTorch model. For BF16 Qwen3-0.6B,
+an [optional Rust backend](docs/device.md#python-free-qwen-worker) loads the
+checkpoint and runs cuBLAS and CUDA graphs without Python. Both workers can
+use the [two-batch pipeline](docs/device.md#two-batches-in-flight) with
+checked slot addresses and event-fenced replies. The [hybrid TP2](docs/hybrid-lab.md),
 [MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)
 exercise selected blocks with synthetic weights. Full checkpoint support
 and arbitrary combinations of serving modes remain [open](notes/roadmap.md).

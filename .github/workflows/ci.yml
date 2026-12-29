@@ -83,12 +83,19 @@ jobs:
             cargo test --locked --manifest-path "$manifest"
             cargo clippy --locked --all-targets --all-features --manifest-path "$manifest" -- -D warnings
           done
-      - name: Link both GPU worker configurations without a GPU
+      - name: Link the GPU workers and test native Qwen without a GPU
         env:
           RUSTUP_TOOLCHAIN: 1.90.0
           PYO3_PYTHON: /usr/bin/python3
         run: |
           cargo build --locked --manifest-path native/executor/Cargo.toml --features gpu
+          cargo test --locked --manifest-path native/executor/Cargo.toml --features gpu,native-gpu
+          cargo build --locked --manifest-path native/executor/Cargo.toml --features native-gpu
+          deps=$(ldd native/executor/target/debug/sgl-executor)
+          if grep -Ei 'libpython|not found' <<<"$deps"; then
+            echo "Native-only worker has missing libraries or unexpectedly links Python" >&2
+            exit 1
+          fi
           cargo build --locked --manifest-path native/executor/Cargo.toml --features nixl
 
   checked:

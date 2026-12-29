@@ -3,8 +3,9 @@
 The [Rattle token host](reactor.md) schedules requests and grants access to
 logical KV pages. `sgl-executor` is its Rust device process. It packs batches,
 runs the model, moves KV and acknowledges completion only after the
-required device fence. The real-model path embeds a
-[PyTorch Qwen3-0.6B plugin](../serving/qwen.py).
+required device fence. The default GPU path embeds a
+[PyTorch Qwen3-0.6B plugin](../serving/qwen.py). For single-GPU compute,
+you can also run the [Python-free worker](#python-free-qwen-worker).
 
 Choose a worker topology below. Each executor session pairs with one
 host over trusted loopback. Peer modes also expose a separate private TCP
@@ -33,6 +34,7 @@ after drain or failure.
 | Mode | Host flag | Port order | Real model |
 | --- | --- | --- | --- |
 | compute | `--serve` | forward | One GPU |
+| pipeline | `--serve-pipeline` | forward with two outstanding batches | One GPU |
 | [tier](hicache.md) | `--serve-hicache` | forward, spill, restore | One GPU and pinned host memory |
 | [spec](spec-native.md) | `--serve-spec` | One shared forward and scrub port | One GPU |
 | [pd](disagg.md) | `--serve-pd` (lazy), `--serve-pd-eager` (eager) | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
@@ -68,6 +70,95 @@ split worker uses the GPU feature and [host-staged TCP](disagg.md#cross-process-
 Start the host after the executor prints its port. The host listens for
 generation once the device reports ready.
 
+### Python-free Qwen worker
+
+Use a single unsharded BF16 Qwen3-0.6B checkpoint with tied embeddings.
+The [loader](../native/executor/src/forward/weights.rs) checks the configuration,
+tensor shapes and dtypes before allocating model tensors. The build needs
+Rust. Execution needs an SM80 or newer CUDA device, the NVIDIA driver and
+matching cuBLAS and NVRTC shared libraries (CUDA 12 or 13) on the loader path.
+
+```sh
+cargo build --locked --release --features native-gpu --manifest-path native/executor/Cargo.toml \
+    --target-dir native/executor/target/native
+NATIVE=native/executor/target/native/release/sgl-executor
+"$NATIVE" --backend native --model "$MODEL" --mode pipeline --port 9011
+# In a second terminal
+"$BINARY" --serve-pipeline 9010 9011
+```
+
+Use `--mode compute` with `--serve` for one batch at a time. The explicit
+`--backend native` selects the Rust backend and fails if it is unavailable.
+The Rust [model](../native/executor/src/forward/model.rs) runs all 28 layers,
+using cuBLAS for projections and [NVRTC kernels](../native/executor/src/forward/kernels.cu)
+for operations including RoPE, paged attention and greedy selection.
+Decode graph warmup compares replay against eager execution. The native
+backend supports these two compute modes only. Continue using the PyTorch
+plugin for tiered caching, disaggregation and speculation.
+
+## Two batches in flight
+
+Pair executor `--mode pipeline` with host `--serve-pipeline`. The token HTTP
+API stays the same. The private compute link changes from SGL2 to SGL3.
+All integer fields use little-endian encoding. The worker rejects the wrong
+magic or an inconsistent descriptor before issuing work.
+
+| Direction | SGL3 fields in order |
+| --- | --- |
+| Host → worker at startup | Four u32 values for magic `0x53474c33`, pool pages, page width and row limit |
+| Worker → host after warmup | Four bytes `RDY2`, as in SGL2 |
+| Host → worker for each batch | u32 row count, u32 graph bucket, then that many rows |
+| Each row | u64 request ID, u64 ticket, u32 start, u32 page count, u32 input count, then u32 arrays of page IDs, token IDs and one physical slot per input |
+| Worker → host after the fence | One 24-byte reply per row in order, with u64 request ID, u64 ticket, u32 token and u32 EOS flag |
+
+The graph bucket is zero for a batch containing any multi-token row. For
+an all-single-token batch it equals the row count. A physical slot for
+logical position `p` is `pages[p / width] * width + p % width`, using
+integer division. The slot array covers exactly the inputs starting at
+`start`. A longer page table can include reserved pages beyond that span.
+
+The [wire decoder](../native/device/src/wire.rs) is the only constructor
+of `Dispatch`. The adapter gets a read-only view of a single layout, row
+list, slot vector and graph bucket. A backend must opt into submission
+and return an owned `Pending`. Unsupported backends reject the request.
+The mock alone can return an already computed checksum.
+
+The model ABI is private to the executor. The [packer](../native/executor/src/pack.rs)
+fills one buffer with six consecutive int32 sections. They contain the
+token, position and slot columns together, query offsets, page offsets,
+page IDs, final page lengths and output indices. Lengths are in words.
+Both backends consume that layout. The device link carries page and slot
+numbers, never process-local CUDA addresses. On the PyTorch path, pipeline
+startup requires `prepare_pipeline(max_rows)` to return `qwen-pipeline-v1`
+before warmup. Its `launch` call takes the packed buffer, sizes, bank index
+and graph bucket. Ordinary compute still uses the two-argument call.
+
+* The host [checks page access](../src/access.rt) before sending work.
+  Shared prefix readers can coexist. A compute write needs an unpublished
+  page with one pin and no other access. The host reconstructs the map from
+  live rows, including cancelled tickets, and tier transfers. This guard
+  also runs on ordinary device submissions. Rank commands and peer link
+  setup have separate checks.
+* [Packing](../src/packing.rt) checks each write position in the issued
+  suffix and computes its physical slot. The [graph gate](../src/graph_gate.rt)
+  allows a prewarmed exact-size bucket only for one input per row, up to
+  eight rows. The host checks for a free flight before admitting waiting
+  requests so newly published prefixes can be reused.
+* One thread submits work, another waits for CUDA events and returns replies
+  in order. Both batches use **one ordered stream**. The native backend
+  uses two pinned staging slots. PyTorch uses two attention planning banks.
+  A waiting client can cancel while the GPU works. The host suppresses
+  publication and retains the ticket until its own completion. A newer
+  batch cannot extend the older batch's deadline.
+
+The executable contracts establish individual access, slot and grant
+decisions. Host enumeration, accurate pin counts and publication state,
+positive row lengths, ticket ranges, frame serialization and the mapping
+from logical pages to physical tensors remain caller obligations. CUDA,
+cuBLAS, foreign allocations and truthful completion events are trusted.
+Two pending replies show overlapping host lifetimes. They do not establish
+parallel GPU execution or a throughput gain.
+
 ## Who owns a batch
 
 1. The [protocol worker](../native/device/src/wire.rs) bounds the frame,
@@ -78,9 +169,11 @@ generation once the device reports ready.
    logit indices. Reserved suffix pages stay outside the attention plan.
 3. The model owns weights, fixed KV tensors, graph capture and launch.
    It submits a copy of greedy IDs to pinned memory on its explicit
-   stream. The [Rust adapter](../native/executor/src/gpu.rs) retains
-   input, output or exception through the stream event. It waits outside
-   the GIL and reads predictions only after the event succeeds.
+   stream. The [PyTorch adapter](../native/executor/src/gpu.rs) retains
+   input, output or exception through the stream event and waits outside
+   the GIL. The [native driver](../native/executor/src/forward/driver.rs)
+   keeps a lease on pinned staging through its event. Both read predictions
+   only after completion.
 4. [CUDA](../native/cuda/src/lib.rs) also fences each spill, restore or
    granted speculative scrub. The host controls residency, eviction and
    the size of any rollback. [NIXL](../native/transfer/) registers both
@@ -101,6 +194,70 @@ on the adapter and driver for truthful completion and physical quiescence.
 PyTorch, CUDA, UCX, NIXL and their bindings remain outside the proofs.
 
 ## Reproduce the checks
+
+Exercise SGL3 cancellation, a blocked third batch, late receipts, slot
+validation and a queued fork on CPU with the checked host and mock worker.
+
+```sh
+.venv/bin/python -B -m tests.pipeline --binary "$BINARY" --executor "$DEVICE"
+```
+
+For the GPU comparison, the build commands above keep two release
+executables at distinct paths. Set `DEVICE` to the `gpu` build,
+`NATIVE` to the `native-gpu` build and use the same
+`PYO3_PYTHON` and `PYTHONPATH` as above. The test runs the whole checkpoint
+on a CUDA device and expects an existing local snapshot.
+
+```sh
+"$PYO3_PYTHON" -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
+    --chat --native "$NATIVE" --out chat.json
+"$PYO3_PYTHON" -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
+    --executor "$DEVICE" --native "$NATIVE" --out stress.json
+```
+
+The chat probe sends eight templated prompts through the token HTTP API,
+including translations, code and a pair of shared-prefix reading questions.
+It runs one sequential and two concurrent rounds per native mode. It checks
+up to 16 greedy tokens, EOS handling, cache hits and drain against uncached
+BF16 Transformers with both eager attention and scaled dot product
+attention (SDPA). The Python dependencies here are for the test and its
+references. The native executable runs in a separate process.
+
+The stress probe compares 12 greedy tokens per completed request to uncached
+Transformers inference, including cold and warm prefill, a fork, concurrent
+requests and recovery after Stop. It checks that every submission has a
+fence and that both pipelines reached two outstanding replies. The native
+worker also reports logical operations, captures and replays. These
+counters are software receipts, separate from a CUDA profiler trace.
+
+### L4 results and limits
+
+On Qwen3-0.6B revision `c1899de2` with BF16 weights, native chat matched
+both references for all 48 requests (eight prompts, six runs each).
+The outputs were 8–16 tokens long. This covers short greedy continuations
+and does not measure chat quality or general model parity.
+
+The strict [stress probe](../tests/runtime_gpu.py) **failed exact parity**.
+All three paths matched
+uncached Transformers eager attention on 15 of 16 completed requests.
+The 16 requests reuse four prompts. Each path also cancelled a separate
+request, recovered and drained with zero pinned pages or outstanding
+commitments. Both pipelines peaked at two pending batches and recorded
+176 submissions and 176 fences. The Rust backend captured eight graphs
+and replayed them 156 times.
+
+The mismatch was a 561-token repeating prompt paired with a cached
+145-token request. On the same prefix through four generated tokens,
+both workers chose token `6303` at step five. Uncached Transformers chose
+`315` with BF16 eager attention and `6303` with either BF16 SDPA or
+FP32 eager attention. The two PyTorch paths agreed throughout. The native
+continuation differed from PyTorch starting at step six. Serial native
+replay with 128-token prefill chunks reproduced the pipelined result on
+two different page layouts. Changing the chunk size to 64 or 256 changed
+the continuation. This shows numerical sensitivity and leaves exact
+parity open. The test records the token IDs before failing.
+
+### Existing device and transfer checks
 
 ```sh
 for crate in device cuda transfer executor; do

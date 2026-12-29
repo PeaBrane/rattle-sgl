@@ -29,7 +29,7 @@ def sample(port, rid, prompt, count):
     return output
 
 
-def reference(model):
+def reference(model, *, attention="eager"):
     if model == "mock":
         return list(range(133)), reactor.expected_tokens
     import torch
@@ -37,16 +37,19 @@ def reference(model):
 
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
     hf = AutoModelForCausalLM.from_pretrained(
-        model, local_files_only=True, torch_dtype=torch.bfloat16, attn_implementation="eager"
+        model, local_files_only=True, torch_dtype=torch.bfloat16, attn_implementation=attention
     ).cuda().eval()
 
     @torch.inference_mode()
-    def oracle(prompt, count):
+    def oracle(prompt, count, *, eos=()):
         tokens = list(prompt)
         for _ in range(count):
             inputs = torch.tensor([tokens], device="cuda")
             logits = hf(inputs, use_cache=False, logits_to_keep=1).logits[0, -1]
-            tokens.append(logits.argmax().item())
+            token = logits.argmax().item()
+            if token in eos:
+                break
+            tokens.append(token)
         return tokens[len(prompt):]
 
     return tokenizer.encode(" red blue green" * 50, add_special_tokens=False), oracle

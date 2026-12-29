@@ -14,7 +14,9 @@ Build products and reports stay on the disposable runner. Test output is
 in the Actions log.
 
 * The device job runs the CUDA driver double, transfer and protocol tests.
-  It also links the GPU and NIXL variants. Linking checks the build only.
+  It exercises native Qwen weight and graph layout checks alongside the
+  PyTorch adapter, verifies that the native-only build does not link Python,
+  and links the NIXL variant. Actual GPU launches require a [separate probe](device.md#reproduce-the-checks).
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated
   visitor handshake, disconnects, recovery and the release allowlist.
   They cannot establish live visitor quota attribution.
@@ -27,7 +29,8 @@ in the Actions log.
   and tool failures. It checks speculative batch
   settlement and joint KV/recurrent checkpoint recovery on CPU.
   It exercises the scheduler and loopback HTTP server, holds real CPU
-  worker replies across Stop, compares four executor modes against their
+  worker replies across Stop, [queues a fork](../tests/pipeline.py) behind two
+  outstanding batches, compares the original four executor modes against their
   checksum references, rejects five replay corruptions, checks peer and
   lane interleavings, and drives the Rust frontend with and without
   tool parsing. It exercises local and remote CPU hits, a stalled CRTC
@@ -215,6 +218,9 @@ syntax error, wrong goal or unexpected success fails the run.
 
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
+| Reissue a busy pipeline slot | `graph_gate-grant` | `returns-clause-second` |
+| Pack a write before the issued suffix | `packing-slot` | `returns-clause-span` |
+| Permit a compute write to a page with another pin | `access-forward` | `returns-clause-exact` |
 | Leave single-bypass credit available | `backfill-pick` | `returns-clause-spent` |
 | Undercharge a bypass by the decode work | `backfill-metered` | `returns-clause-debit` |
 | Ignore the detached spill row identity | `tier_gate-writeback` | `returns-clause-fenced` |

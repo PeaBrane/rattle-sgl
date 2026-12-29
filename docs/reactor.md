@@ -54,7 +54,9 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
   within its admission budget. The host caps both active plus waiting
   requests and open generation streams at 128. It uses up to 8 rows
   per batch and 128 tokens per prefill chunk, with 256 pages of 16
-  tokens. A lane waits for its prior batch to settle. Split and HiCache
+  tokens. By default each lane waits for its prior batch to settle.
+  [Pipeline mode](device.md#two-batches-in-flight) can submit a second batch
+  of independent rows while the first awaits completion. Split and HiCache
   lanes can issue independently when their dependencies permit it.
   The HTTP loop continues servicing sockets during device work.
 - An ordinary compute lane can drain up to the scheduler's row limit
