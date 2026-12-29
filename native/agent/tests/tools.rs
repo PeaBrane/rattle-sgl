@@ -35,13 +35,18 @@ impl Tools for Stalled {
         vec![json!({"type":"function","function":{"name":"stall"}})]
     }
 
-    async fn call(&self, _: &str, _: Value) -> Result<String, ()> {
+    async fn call(&self, _: &str, arguments: Value) -> Result<String, ()> {
+        if let Some(result) = arguments["result"].as_str() {
+            return Ok(result.to_owned());
+        }
         let _guard = InFlight(&self.dropped);
         self.input
             .try_send(Command::Steer("corrected".into()))
             .unwrap();
         if self.stop {
-            self.input.try_send(Command::Stop).unwrap();
+            self.input
+                .try_send(Command::Steer("duplicate".into()))
+                .unwrap();
         }
         pending().await
     }
@@ -78,7 +83,7 @@ async fn response(listener: &TcpListener, delta: Value, reason: &str) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-async fn interrupt(stop: bool) {
+async fn interrupt(stop: bool, after_committed_batch: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         controller: std::env::var_os("RATTLE_AGENT_CONTROLLER").unwrap().into(),
@@ -100,15 +105,29 @@ async fn interrupt(stop: bool) {
         stop,
     };
     let provider = async {
-        let request = response(
-            &listener,
-            json!({"tool_calls":[{
-                "index":0,"type":"function","id":"old",
-                "function":{"name":"stall","arguments":"{}"}
-            }]}),
-            "tool_calls",
-        )
-        .await;
+        let stalled = json!({
+            "index":0,"type":"function","id":"stalled",
+            "function":{"name":"stall","arguments":"{}"}
+        });
+        let request = if after_committed_batch {
+            let completed = json!({
+                "index":0,"type":"function","id":"completed",
+                "function":{"name":"stall","arguments":r#"{"result":"old result"}"#}
+            });
+            let first = response(&listener, json!({"tool_calls":[completed]}), "tool_calls").await;
+            assert_eq!(first["max_tokens"], 32);
+            let request = response(&listener, json!({"tool_calls":[stalled]}), "tool_calls").await;
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1]["tool_calls"][0]["id"], "completed");
+            assert_eq!(
+                messages[2],
+                json!({"role":"tool","tool_call_id":"completed","content":"old result"})
+            );
+            request
+        } else {
+            response(&listener, json!({"tool_calls":[stalled]}), "tool_calls").await
+        };
         assert_eq!(request["max_tokens"], 32);
         if stop {
             return;
@@ -136,6 +155,11 @@ async fn interrupt(stop: bool) {
         &tools,
         &mut commands,
         |event| {
+            // Queue Stop after the drain started, precisely when the duplicate
+            // was rejected. A snapshot of the original queue length misses it.
+            if stop && matches!(event, Event::SteerRejected) {
+                tools.input.try_send(Command::Stop).unwrap();
+            }
             if matches!(event, Event::SteerApplied | Event::Stopped) {
                 assert!(tools.dropped.load(Ordering::SeqCst));
             }
@@ -150,12 +174,37 @@ async fn interrupt(stop: bool) {
     .unwrap();
     assert!(tools.dropped.load(Ordering::SeqCst));
     assert!(history.messages().is_empty());
-    assert!(!events.iter().any(|e| matches!(e, Event::Tool(..))));
+    if after_committed_batch {
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Started,
+                Event::Planning,
+                Event::Tools(1),
+                Event::Tool(0, true),
+                Event::Planning,
+                Event::Tools(1),
+                Event::SteerAccepted,
+                Event::SteerApplied,
+                Event::Planning,
+                Event::Answering,
+                Event::Delta(text),
+                Event::Done
+            ] if text == "new"
+        ));
+    } else {
+        assert!(!events.iter().any(|e| matches!(e, Event::Tool(..))));
+    }
     if stop {
         assert!(result.unwrap().is_none());
         assert!(matches!(
             events.as_slice(),
-            [.., Event::SteerAccepted, Event::Stopped]
+            [
+                ..,
+                Event::SteerAccepted,
+                Event::SteerRejected,
+                Event::Stopped
+            ]
         ));
     } else {
         let updated = result.unwrap().unwrap();
@@ -182,13 +231,19 @@ async fn interrupt(stop: bool) {
 #[tokio::test]
 #[ignore = "requires RATTLE_AGENT_CONTROLLER"]
 async fn steer_drops_stalled_tool_before_new_epoch() {
-    interrupt(false).await;
+    interrupt(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires RATTLE_AGENT_CONTROLLER"]
+async fn steer_during_second_tool_batch_discards_first_batch_history() {
+    interrupt(false, true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires RATTLE_AGENT_CONTROLLER"]
 async fn stop_supersedes_steer_during_tool_drain() {
-    interrupt(true).await;
+    interrupt(true, false).await;
 }
 
 #[tokio::test]

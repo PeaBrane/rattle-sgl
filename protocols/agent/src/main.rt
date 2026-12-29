@@ -33,11 +33,12 @@ fn main() {
             used = (used + 1).min(line.len() + 1);
             continue;
         }
-        let accepted = match line.get(..used).and_then(parse) {
+        let action = match line.get(..used).and_then(parse) {
             Some((epoch, op, value)) => turn::step(&mut state, epoch, op, value),
-            None => false,
+            None => 0,
         };
-        writeln!(out, "{} {} {}", accepted as u8, state.epoch, state.phase).unwrap();
+        // Distinct from the old accepted/epoch/phase wire. Mixed pairs fail closed.
+        writeln!(out, "A {} {}", state.epoch, action).unwrap();
         out.flush().unwrap();
         used = 0;
     }

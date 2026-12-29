@@ -25,16 +25,17 @@ abbrev pub waiting : Slots → Bool
 waiting p = p.0 || p.1 || p.2 || p.3
 
 -- Idle, planning, tools, answering, draining for steer, draining for Stop, finished.
-abbrev pub accepts : ℕ → ℕ → ℕ → Slots → Bool → ℕ → ℕ → Bool
-accepts e phase batch p visible op v =
+abbrev pub accepts : ℕ → ℕ → ℕ → ℕ → Slots → ℕ → ℕ → Bool
+accepts e phase rounds batch p op v =
     let active = ltb 0 phase && leb phase 3 in
-    (eqb op 1 && eqb phase 0 && leb v 1) ||
-    (eqb op 2 && eqb phase 1 && leb v 4) ||
+    (eqb op 1 && eqb phase 0 && leb v 2) ||
+    (eqb phase 1 && leb v 4 && (
+        (eqb op 2 && eqb batch 0 && ltb 0 rounds) ||
+        (eqb op 9 && eqb batch 2 && eqb rounds 2))) ||
     (eqb op 3 && eqb phase 2 && owes p batch v) ||
     (eqb v 0 && (
         ((eqb op 4 || eqb op 5) && eqb phase 3) ||
         (eqb op 6 && active && ltb e 4) ||
         (eqb op 7 && ltb 0 phase && leb phase 4) ||
         (eqb op 8 && ((eqb phase 4 && ltb e 4) || eqb phase 5)) ||
-        (eqb op 9 && eqb phase 3 && eqb batch 1 && not visible) ||
         (eqb op 10 && active)))

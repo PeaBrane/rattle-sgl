@@ -9,25 +9,102 @@ use tokio::{
 use crate::Error;
 
 #[derive(Clone, Copy)]
-pub enum Op {
-    Begin = 1,
-    Plan,
-    Tool,
-    Publish,
+pub enum Batch {
+    First,
+    Second,
+}
+
+#[derive(Clone, Copy)]
+pub enum Input {
+    Start(u8),
+    Planned(Batch, usize),
+    Receipt(usize),
+    Delta,
     Finish,
     Steer,
     Stop,
-    Quiescent,
-    FollowUp,
+    SteerDrained,
+    StopDrained,
     Failure,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Refused,
+    Plan(Batch),
+    Dispatch(usize),
+    Answer,
+    DrainSteer,
+    DrainStop,
+    Commit,
+    Publish,
+    Wait,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy)]
+pub struct Grant {
+    pub epoch: u8,
+    pub action: Action,
+}
+
+impl Input {
+    fn frame(self) -> (u8, usize) {
+        match self {
+            Self::Start(rounds) => (1, rounds.into()),
+            Self::Planned(Batch::First, count) => (2, count),
+            Self::Receipt(slot) => (3, slot),
+            Self::Delta => (4, 0),
+            Self::Finish => (5, 0),
+            Self::Steer => (6, 0),
+            Self::Stop => (7, 0),
+            Self::SteerDrained | Self::StopDrained => (8, 0),
+            Self::Planned(Batch::Second, count) => (9, count),
+            Self::Failure => (10, 0),
+        }
+    }
+
+    // Bind the reply to the current input. Only a refused steer is recoverable.
+    fn decode(self, epoch: u8, line: &str) -> Result<Grant, Error> {
+        let (generation, code) = line
+            .strip_prefix("A ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .and_then(|s| s.split_once(' '))
+            .ok_or(Error::Controller)?;
+        let action = match (self, code) {
+            (Self::Steer, "0") => Action::Refused,
+            (Self::Start(1..=2) | Self::SteerDrained, "1") => Action::Plan(Batch::First),
+            (Self::Planned(Batch::First, 1..=4), "2") => Action::Dispatch(0),
+            (Self::Start(0) | Self::SteerDrained | Self::Planned(_, 0) | Self::Receipt(_), "3") => {
+                Action::Answer
+            }
+            (Self::Steer, "4") => Action::DrainSteer,
+            (Self::Stop, "5") => Action::DrainStop,
+            (Self::Finish, "6") => Action::Commit,
+            (Self::Delta, "7") => Action::Publish,
+            (Self::Receipt(_), "8") => Action::Wait,
+            (Self::Receipt(0..=3), "9") => Action::Plan(Batch::Second),
+            (Self::Failure, "10") => Action::Failed,
+            (Self::StopDrained, "11") => Action::Stopped,
+            (Self::Planned(Batch::Second, 1..=4), "12") => Action::Dispatch(4),
+            _ => return Err(Error::Controller),
+        };
+        let restart = matches!(self, Self::SteerDrained);
+        let epoch = epoch
+            .checked_add(u8::from(restart))
+            .ok_or(Error::Controller)?;
+        if epoch > 4 || generation != epoch.to_string() {
+            return Err(Error::Controller);
+        }
+        Ok(Grant { epoch, action })
+    }
 }
 
 pub struct Controller {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    epoch: u32,
-    phase: u32,
 }
 
 impl Controller {
@@ -44,26 +121,18 @@ impl Controller {
             input: child.stdin.take().ok_or(Error::Controller)?,
             output: BufReader::new(child.stdout.take().ok_or(Error::Controller)?),
             child,
-            epoch: 1,
-            phase: 0,
         })
     }
 
-    pub async fn step(&mut self, op: Op, value: usize, expected: u32) -> Result<(), Error> {
-        if !self.attempt(op, value, expected).await? {
-            return Err(Error::Controller);
-        }
-        Ok(())
-    }
-
-    pub async fn attempt(&mut self, op: Op, value: usize, expected: u32) -> Result<bool, Error> {
-        timeout(Duration::from_secs(2), self.exchange(op, value, expected))
+    pub async fn react(&mut self, epoch: u8, input: Input) -> Result<Grant, Error> {
+        timeout(Duration::from_secs(2), self.exchange(epoch, input))
             .await
             .map_err(|_| Error::Controller)?
     }
 
-    async fn exchange(&mut self, op: Op, value: usize, expected: u32) -> Result<bool, Error> {
-        let line = format!("{} {} {}\n", self.epoch, op as u8, value);
+    async fn exchange(&mut self, epoch: u8, input: Input) -> Result<Grant, Error> {
+        let (op, value) = input.frame();
+        let line = format!("{epoch} {op} {value}\n");
         self.input
             .write_all(line.as_bytes())
             .await
@@ -74,16 +143,7 @@ impl Controller {
             .read_line(&mut reply)
             .await
             .map_err(|_| Error::Controller)?;
-        if reply == format!("0 {} {}\n", self.epoch, self.phase) {
-            return Ok(false);
-        }
-        let next = self.epoch + u32::from(matches!(op, Op::Quiescent) && self.phase == 4);
-        if reply != format!("1 {next} {expected}\n") {
-            return Err(Error::Controller);
-        }
-        self.epoch = next;
-        self.phase = expected;
-        Ok(true)
+        input.decode(epoch, &reply)
     }
 
     pub async fn close(mut self) {
@@ -93,6 +153,27 @@ impl Controller {
             .is_err()
         {
             let _ = self.child.kill().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_or_misbound_replies_cannot_start_work() {
+        for (input, reply) in [
+            (Input::Start(1), "1 1 1\n"), // old phase acknowledgement
+            (Input::Start(1), "A 1 1"),
+            (Input::SteerDrained, "A 1 1\n"),
+            (Input::SteerDrained, "A 1 11\n"),
+            (Input::StopDrained, "A 2 3\n"),
+            (Input::Planned(Batch::Second, 1), "A 1 2\n"),
+            (Input::Receipt(4), "A 1 9\n"),
+            (Input::Delta, "A 2 7\n"),
+        ] {
+            assert!(matches!(input.decode(1, reply), Err(Error::Controller)));
         }
     }
 }

@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::{
     History,
-    controller::{Controller, Op},
+    controller::{Action, Controller, Grant, Input},
     provider::{Call, Chunk, ProviderClient},
 };
 
@@ -128,7 +128,11 @@ impl Turn<'_> {
 
     /// Only cancel provider/tool futures. A partially consumed pipe reply would
     /// otherwise be mistaken for the next operation's permission.
-    async fn wait<T>(&mut self, future: impl Future<Output = T>) -> Result<T, Interrupt> {
+    async fn wait<T>(
+        &mut self,
+        epoch: u8,
+        future: impl Future<Output = T>,
+    ) -> Result<T, Interrupt> {
         tokio::pin!(future);
         loop {
             tokio::select! {
@@ -136,19 +140,19 @@ impl Turn<'_> {
                 _ = sleep_until(self.deadline) => return Err(Error::Timeout.into()),
                 Some(command) = self.commands.recv() => match command {
                     Command::Stop => {
-                        self.control.step(Op::Stop, 0, 5).await?;
+                        self.control.react(epoch, Input::Stop).await?;
                         return Err(Interrupt::Stop);
                     }
                     Command::Steer(text) => {
                         if text.trim().is_empty()
                             || text.len() > self.config.max_context_bytes
-                            || !self.control.attempt(Op::Steer, 0, 4).await?
+                            || matches!(self.control.react(epoch, Input::Steer).await?.action, Action::Refused)
                         {
                             self.send(Event::SteerRejected)?;
                             continue;
                         }
                         if self.send(Event::SteerAccepted).is_err() {
-                            self.control.step(Op::Stop, 0, 5).await?;
+                            self.control.react(epoch, Input::Stop).await?;
                             return Err(Interrupt::Stop);
                         }
                         return Err(Interrupt::Steer(text));
@@ -161,6 +165,7 @@ impl Turn<'_> {
 
     async fn generate(
         &mut self,
+        epoch: u8,
         history: &mut History,
         definitions: &[Value],
     ) -> Result<(Vec<Call>, String, bool), Interrupt> {
@@ -172,19 +177,25 @@ impl Turn<'_> {
         tokio::pin!(stream);
         let mut text = String::new();
         loop {
-            let chunk = self.wait(stream.next()).await?.ok_or(Error::Provider)??;
+            let chunk = self
+                .wait(epoch, stream.next())
+                .await?
+                .ok_or(Error::Provider)??;
             match chunk {
                 Chunk::Planning => self.send(Event::Planning)?,
                 Chunk::Text(delta) => {
-                    self.control.step(Op::Publish, 0, 3).await?;
+                    self.control.react(epoch, Input::Delta).await?;
                     text.push_str(&delta);
                     self.send(Event::Delta(delta))?;
                 }
                 Chunk::Reasoning(delta) => {
-                    self.control.step(Op::Publish, 0, 3).await?;
+                    self.control.react(epoch, Input::Delta).await?;
                     self.send(Event::Reasoning(delta))?;
                 }
-                Chunk::ReasoningDone => self.send(Event::ReasoningDone)?,
+                Chunk::ReasoningDone => {
+                    self.control.react(epoch, Input::Delta).await?;
+                    self.send(Event::ReasoningDone)?;
+                }
                 Chunk::End { calls, limited } => return Ok((calls, text, limited)),
             }
         }
@@ -192,10 +203,11 @@ impl Turn<'_> {
 
     async fn join(
         &mut self,
+        epoch: u8,
         history: &mut History,
         calls: &[Call],
-        round: usize,
-    ) -> Result<(), Interrupt> {
+        base: usize,
+    ) -> Result<Grant, Interrupt> {
         let entries: Vec<_> = calls
             .iter()
             .map(|call| {
@@ -211,18 +223,20 @@ impl Turn<'_> {
             .map_err(|_| Error::Context)?;
         self.send(Event::Tools(calls.len()))?;
         let tools = self.tools;
-        let results = self.wait(tools.batch(calls)).await?;
+        let results = self.wait(epoch, tools.batch(calls)).await?;
         if results.len() != calls.len() {
             return Err(Error::Tools.into());
         }
+        let mut next = None;
         for (index, (call, result)) in calls.iter().zip(results).enumerate() {
-            self.control
-                .step(
-                    Op::Tool,
-                    4 * round + index,
-                    if index + 1 == calls.len() { 3 } else { 2 },
-                )
+            let grant = self
+                .control
+                .react(epoch, Input::Receipt(base + index))
                 .await?;
+            if matches!(grant.action, Action::Wait) != (index + 1 < calls.len()) {
+                return Err(Error::Controller.into());
+            }
+            next = Some(grant);
             let ok = result.is_ok();
             let content = result.unwrap_or_else(|_| {
                 r#"{"error":"tool failed (invalid arguments, overflow or unavailable)"}"#.into()
@@ -233,49 +247,62 @@ impl Turn<'_> {
             history.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
             self.send(Event::Tool(index, ok))?;
         }
-        Ok(())
+        next.ok_or(Error::Controller.into())
     }
 
-    async fn epoch(
+    /// Interpret one controller grant at a time. The originating epoch travels
+    /// with the operation until its stream or tool future has been dropped.
+    async fn drive(
         &mut self,
+        mut grant: Grant,
         mut history: History,
         definitions: &[Value],
-        steered: bool,
     ) -> Result<History, Interrupt> {
         history
             .compact(self.config.max_context_bytes)
             .map_err(|_| Error::Context)?;
-        if steered {
+        if grant.epoch != 1 {
             self.send(Event::SteerApplied)?;
         }
-        if !definitions.is_empty() {
-            for round in 0..self.config.max_tool_rounds as usize {
-                if round > 0 {
-                    self.control.step(Op::FollowUp, 0, 1).await?;
+        let epoch = grant.epoch;
+        let mut calls = Vec::new();
+        loop {
+            grant = match grant.action {
+                Action::Plan(batch) => {
+                    if definitions.is_empty() {
+                        return Err(Error::Controller.into());
+                    }
+                    (calls, _, _) = self.generate(epoch, &mut history, definitions).await?;
+                    self.control
+                        .react(epoch, Input::Planned(batch, calls.len()))
+                        .await?
                 }
-                let (calls, _, _) = self.generate(&mut history, definitions).await?;
-                self.control
-                    .step(Op::Plan, calls.len(), if calls.is_empty() { 3 } else { 2 })
-                    .await?;
-                if calls.is_empty() {
-                    break;
+                Action::Dispatch(base) => self.join(epoch, &mut history, &calls, base).await?,
+                Action::Answer => {
+                    self.send(Event::Answering)?;
+                    let (_, text, limited) = self.generate(epoch, &mut history, &[]).await?;
+                    if text.trim().is_empty() {
+                        return Err(Error::Empty.into());
+                    }
+                    if limited {
+                        self.send(Event::Length)?;
+                    }
+                    history.push(json!({"role":"assistant","content":text}));
+                    history
+                        .compact(self.config.max_context_bytes)
+                        .map_err(|_| Error::Context)?;
+                    self.control.react(epoch, Input::Finish).await?
                 }
-                self.join(&mut history, &calls, round).await?;
-            }
+                Action::Commit => return Ok(history),
+                _ => return Err(Error::Controller.into()),
+            };
         }
-        self.send(Event::Answering)?;
-        let (_, text, limited) = self.generate(&mut history, &[]).await?;
-        if text.trim().is_empty() {
-            return Err(Error::Empty.into());
-        }
-        if limited {
-            self.send(Event::Length)?;
-        }
-        history.push(json!({"role":"assistant","content":text}));
-        history
-            .compact(self.config.max_context_bytes)
-            .map_err(|_| Error::Context)?;
-        Ok(history)
+    }
+
+    async fn stopped(&mut self, epoch: u8) -> Result<Option<History>, Error> {
+        self.control.react(epoch, Input::StopDrained).await?;
+        self.send(Event::Stopped)?;
+        Ok(None)
     }
 
     async fn run(
@@ -289,51 +316,47 @@ impl Turn<'_> {
         } else {
             vec![]
         };
-        let plan = !definitions.is_empty();
-        let mut steered = false;
+        let rounds = if definitions.is_empty() {
+            0
+        } else {
+            self.config.max_tool_rounds
+        };
+        let mut grant = self.control.react(1, Input::Start(rounds)).await?;
         loop {
-            self.control
-                .step(Op::Begin, usize::from(plan), if plan { 1 } else { 3 })
-                .await?;
+            let epoch = grant.epoch;
             let mut working = history.fork();
             working.push(json!({"role":"user","content":prompt}));
-            // Return from epoch drops the sole provider stream or batch future before
-            // local quiescence. Device work remains owned by the inference service.
-            match self.epoch(working, &definitions, steered).await {
+            // Returning from drive drops the sole provider stream or tool future.
+            // Drained means local detachment. The server owns GPU retirement.
+            match self.drive(grant, working, &definitions).await {
                 Ok(updated) => {
-                    self.control.step(Op::Finish, 0, 6).await?;
                     self.send(Event::Done)?;
                     return Ok(Some(updated));
                 }
                 Err(Interrupt::Fail(error)) => {
                     if error != Error::Controller {
-                        self.control.step(Op::Failure, 0, 6).await?;
+                        self.control.react(epoch, Input::Failure).await?;
                     }
                     return Err(error);
                 }
-                Err(Interrupt::Stop) => {
-                    self.control.step(Op::Quiescent, 0, 6).await?;
-                    self.send(Event::Stopped)?;
-                    return Ok(None);
-                }
+                Err(Interrupt::Stop) => return self.stopped(epoch).await,
                 Err(Interrupt::Steer(correction)) => {
                     // Stop can supersede an accepted steer before it takes effect.
-                    for _ in 0..self.commands.len() {
+                    // DrainSteer fences duplicate steers. Check again after each
+                    // rejection without yielding or letting a flood starve the turn.
+                    for _ in 0..self.commands.max_capacity() {
                         match self.commands.try_recv() {
                             Ok(Command::Stop) => {
-                                self.control.step(Op::Stop, 0, 5).await?;
-                                self.control.step(Op::Quiescent, 0, 6).await?;
-                                self.send(Event::Stopped)?;
-                                return Ok(None);
+                                self.control.react(epoch, Input::Stop).await?;
+                                return self.stopped(epoch).await;
                             }
                             Ok(Command::Steer(_)) => self.send(Event::SteerRejected)?,
                             Err(_) => break,
                         }
                     }
-                    self.control.step(Op::Quiescent, 0, 0).await?;
+                    grant = self.control.react(epoch, Input::SteerDrained).await?;
                     prompt.push_str("\n\nCorrection: ");
                     prompt.push_str(&correction);
-                    steered = true;
                 }
             }
         }

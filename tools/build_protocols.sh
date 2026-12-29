@@ -67,8 +67,12 @@ fi
 if [[ ${RATTLE_AGENT_CONTROL:-0} == 1 ]]; then
     package="$workspace/pilot/agent"
     check_rejection late_epoch turn \
-        '    if epoch != t.epoch { return false; }' \
-        '    if epoch > t.epoch { return false; }' \
-        turn-step returns-clause-fenced '' '' //pilot/agent:sgl
+        '    if epoch != t.epoch { return REFUSE; }' \
+        '    if epoch > t.epoch { return REFUSE; }' \
+        turn-step returns-then-phase-eq3-clause-fenced '' '' //pilot/agent:sgl
+    check_rejection extra_round turn \
+        '        if t.batch == 1 && t.rounds == 2 {' \
+        '        if t.batch == 1 && t.rounds == 1 {' \
+        turn-step returns-then-rounds-eq1-clause-follow '' '' //pilot/agent:sgl
     (cd "$package" && sha256sum --check --quiet "$out/agent.inputs.sha256")
 fi
