@@ -53,6 +53,9 @@ class Worker:
 
     def complete(self, row, *, eos=False):
         token, = self.model.forward([row])
+        return self.reply(row, token, eos=eos)
+
+    def reply(self, row, token=0, *, eos=False):
         reply = struct.pack("<QQII", row.rid, row.ticket, token, eos)
         self.link.sendall(reply)
         return reply

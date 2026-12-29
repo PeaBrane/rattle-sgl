@@ -20,6 +20,10 @@ TOOL = "lookup_fixture"
 RECORD = "blue"
 ARGUMENTS = {"record": RECORD}
 QUESTION = "Use lookup_fixture to get the numeric code for the record named blue. /no_think"
+INSTRUCTIONS = (
+    "First call lookup_fixture exactly once to fetch the requested record. "
+    "After the tool responds, reply with its number alone. Do not call it again."
+)
 
 
 def require(condition, message):
@@ -85,10 +89,7 @@ async def exercise(config, model, stream, requests, probe):
 
     agent = Agent(
         name="Fixture lookup",
-        instructions=(
-            "First call lookup_fixture exactly once to fetch the requested record. "
-            "After the tool responds, reply with its number alone. Do not call it again."
-        ),
+        instructions=INSTRUCTIONS,
         model=model,
         tools=[lookup_fixture],
         model_settings=ModelSettings(

@@ -25,7 +25,7 @@ its own offer list and deployment constraints.
 
 ## OpenAI Agents SDK compatibility
 
-The unmodified OpenAI Agents SDK is a separate client. The test below
+The unmodified OpenAI Agents SDK is a separate client. The GPU test below
 sends `/v1/chat/completions` through the
 [Qwen3 tool adapter](native.md#private-qwen3-tool-publication-experiment).
 Qwen3-0.6B generates the full tool envelope with automatic selection.
@@ -33,6 +33,25 @@ The SDK owns the loop and executes one in-memory fixture. The client
 offers one non-strict function with `/no_think` and a 128-token limit.
 Results here cover that SDK path. See the companion guide for evidence
 from the `rattle-agent` CLI and its controller.
+
+## Run both clients on CPU
+
+Serving CI starts the [Rust frontend](native.md#run-the-cpu-test) and
+[checked host](build.md) on loopback. The CLI calls its calculator. The
+SDK runs the same fixture as the GPU test in both JSON and streaming modes.
+The scripted device reads each follow-up from the host's paged token history
+and answers with the tool result bound to the call ID. Both clients check
+prefix reuse and an idle host after completion. This tests tool execution
+and transport with synthetic tokens. It cannot evaluate model tool choice.
+
+With the four executables built, run from the repository root.
+
+```sh
+uv pip install --python .venv/bin/python \
+  'openai-agents==0.30.0' 'openai==3.69.1' 'httpx2==2.12.0'
+.venv/bin/python -B -m tests.agent_stack --binary "$BINARY" --frontend "$FRONTEND" \
+  --agent "$AGENT" --controller "$CONTROLLER"
+```
 
 ## Run the real-model smoke test
 

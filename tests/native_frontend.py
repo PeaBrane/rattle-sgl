@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -24,7 +23,12 @@ def fixture(directory, tools=False):
         "decoder": {"type": "Fuse"},
         "model": {"type": "WordLevel", "vocab": {chr(i): i for i in range(128)}, "unk_token": "?"},
     }
-    template = "{% for m in messages %}{{ m.role }}={{ m.content }}|{% endfor %}assistant="
+    template = (
+        "{% for m in messages %}"
+        "{% for call in m.tool_calls %}call={{ call.id }}:{{ call.function.name }}|{% endfor %}"
+        "{{ m.role }}{% if m.tool_call_id %}:{{ m.tool_call_id }}{% endif %}={{ m.content }}|"
+        "{% endfor %}assistant="
+    )
     if tools:
         # Normal ASCII tokens keep delimiters incremental. One UTF-8 byte per
         # fallback token exercises the decoder's real pending-run logic.
@@ -150,9 +154,6 @@ def verify_tools(port, host, worker):
         "type": "object", "properties": {"q": {"type": "string"}}}}}
     call = '<tool_call>{"name":"f","arguments":{"q":"雪"}}</tool_call>'.encode()
 
-    def reply(row, token=0, eos=False):
-        worker.link.sendall(struct.pack("<QQII", row.rid, row.ticket, token, eos))
-
     def turn(data, end="stop", *, stream=True):
         limit = len(data) if end == "length" else 128
         assert 0 < len(data) <= limit and (end == "length" or len(data) < limit)
@@ -167,14 +168,14 @@ def verify_tools(port, host, worker):
                 else:
                     assert row.tokens == [previous]
                 previous = byte if byte < 128 else byte + 128
-                reply(row, previous)
+                worker.reply(row, previous)
             if end != "length":
                 held, = worker.batch().values()
                 if end == "cancel":
                     assert reactor.request_json(host, "DELETE", f"/generate/{held.rid}") == {"cancelled": True}
                     reactor.wait_metrics(host, cancelled=3, pinned=len(held.pages), inflight=1)
                 else:
-                    reply(held, eos=True)
+                    worker.reply(held, eos=True)
             with conn.getresponse() as response:
                 assert response.status == 200, response.status
                 if not stream:
@@ -186,7 +187,7 @@ def verify_tools(port, host, worker):
             if end == "cancel":
                 assert "error" in events.pop(), events
                 assert all(e["choices"][0].get("finish_reason") is None for e in events)
-                reply(held, eos=True)
+                worker.reply(held, eos=True)
             assert len({e["id"] for e in events}) == 1
             return [e["choices"][0] for e in events]
 
@@ -250,7 +251,8 @@ def verify_tools(port, host, worker):
     print("Hermes tool and reasoning publication, UTF-8, cancellation and recovery passed", json.dumps(stats))
 
 
-def run(binary, frontend, tools=False):
+@contextmanager
+def stack(binary, frontend, tools=False):
     with TemporaryDirectory() as tmp, socket.socket() as listener:
         fixture(Path(tmp), tools)
         listener.bind((reactor.HOST, 0))
@@ -280,14 +282,19 @@ def run(binary, frontend, tools=False):
                             assert server.poll() is None and monotonic() < deadline
                             sleep(0.05)
                     assert reactor.request_json(port, "GET", "/ready") == {"status": "ready"}
-                    verify(port, host, worker)
-                    verify_grpc(port, host, worker)
-                    if tools:
-                        verify_tools(port, host, worker)
+                    yield port, host, worker
                     assert server.poll() is None
                     reactor.request_json(host, "POST", "/drain", status=202)
                     assert engine.wait(timeout=5) == 0
                     assert reactor.request_json(port, "GET", "/ready", status=503) == {"status": "not_ready"}
+
+
+def run(binary, frontend, tools=False):
+    with stack(binary, frontend, tools) as (port, host, worker):
+        verify(port, host, worker)
+        verify_grpc(port, host, worker)
+        if tools:
+            verify_tools(port, host, worker)
 
 
 if __name__ == "__main__":

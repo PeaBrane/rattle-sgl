@@ -16,6 +16,7 @@ class Namespaced:
         self.worker = worker
         self.link = worker.link
         self.complete = worker.complete
+        self.reply = worker.reply
 
     def batch(self):
         rows = self.worker.batch()
