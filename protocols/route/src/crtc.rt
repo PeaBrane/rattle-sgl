@@ -3,7 +3,7 @@
 //! A frontend owns a single published view. Writers serialize, but neither
 //! reconciliation nor reclamation holds the publication lock during a walk.
 
-use crate::{coherence, live::Plan, peer, policy, radix};
+use crate::{coherence, live::{Costs, Plan, Snapshot}, peer, policy, radix};
 use radix::{Cut, Exports, Forest, Pages};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -13,6 +13,7 @@ struct Worker {
     epoch: u64,
     seq: u64,
     queue: u32,
+    costs: Option<Costs>,
     seen: Option<Instant>,
     // Epoch and first sequence of this exact topology. Pressure-only updates
     // can share it, but even an identical tree must be rebound on restart.
@@ -41,6 +42,23 @@ impl Worker {
         }
         end as u32
     }
+
+    fn quote(
+        &self, adaptive: bool, pages: u32, gpu: u32, cpu: u32, fetch_end: Option<u32>,
+    ) -> Option<(u32, u32, u64)> {
+        let begin = gpu + cpu;
+        if adaptive {
+            let c = self.costs?;
+            return peer::calibrated(
+                pages, gpu, cpu, fetch_end.unwrap_or(begin), fetch_end.is_some(),
+                c.queue_us, c.prefill_us, c.restore_us, c.pull_us, c.setup_us,
+            );
+        }
+        match fetch_end {
+            Some(end) => peer::quote(self.queue, pages, gpu, cpu, end),
+            None => Some((begin, begin, 2 * policy::cost(self.queue, pages, gpu, cpu)?)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -58,13 +76,13 @@ impl View {
             w.pages = Arc::default();
             w.exports = Arc::default();
             w.domain = 0;
+            w.costs = None;
         }
     }
 
-    fn apply(&mut self, slot: usize, frame: Option<(&[u64], Pages, Exports)>, now: Instant) {
+    fn apply(&mut self, slot: usize, frame: Option<Snapshot>, now: Instant) {
         let w = &mut self.workers[slot];
-        if let Some((header, pages, exports)) = frame {
-            let (epoch, seq) = (header[2], header[3]);
+        if let Some(Snapshot { epoch, seq, queue, domain, costs, pages, exports }) = frame {
             match coherence::publish(w.epoch, w.seq, epoch, seq) {
                 1 => return,
                 2 => {
@@ -76,11 +94,12 @@ impl View {
                         w.pages = Arc::new(pages);
                     }
                     // Host copies may disappear without changing the GPU tree.
-                    w.domain = header.get(7).copied().unwrap_or(0);
+                    w.domain = domain;
                     if *w.exports != exports { w.exports = Arc::new(exports); }
                     w.epoch = epoch;
                     w.seq = seq;
-                    w.queue = header[4] as u32;
+                    w.queue = queue;
+                    w.costs = costs;
                     w.seen = Some(now);
                     return;
                 }
@@ -98,18 +117,26 @@ impl View {
         let mut cuts = [Cut::default(); 32];
         let matched = radix::lookup(&self.roots, keys, &mut cuts);
         let pages = keys.len() as u32;
+        // Choose one unit for the entire pinned view. A cold eligible worker
+        // keeps every candidate on the fixed policy until it is calibrated.
+        let mut credits = [None; 32];
+        let mut adaptive = true;
+        for (i, w) in self.workers.iter().enumerate() {
+            let cut = if cuts[i].end == 0 { w.owner } else { cuts[i] };
+            credits[i] = coherence::credit(
+                w.owner.epoch, w.owner.seq, cut.epoch, cut.seq, w.seen.is_some(),
+                w.age(now), pages, matched, cut.gpu, cut.end,
+            );
+            if credits[i].is_some() && w.costs.is_none() { adaptive = false; }
+        }
         let mut winner = None;
         let mut best = 0;
         for offset in 0..self.workers.len() {
             let i = (start + offset) % self.workers.len();
             let w = &self.workers[i];
-            let cut = if cuts[i].end == 0 { w.owner } else { cuts[i] };
-            let Some((gpu, cpu)) = coherence::credit(
-                w.owner.epoch, w.owner.seq, cut.epoch, cut.seq, w.seen.is_some(),
-                w.age(now), pages, matched, cut.gpu, cut.end,
-            ) else { continue; };
+            let Some((gpu, cpu)) = credits[i] else { continue; };
             let local = (i, w.epoch, w.seq, gpu, cpu, w.queue);
-            let price = 2 * policy::cost(w.queue, pages, gpu, cpu).unwrap();
+            let (_, _, price) = w.quote(adaptive, pages, gpu, cpu, None).unwrap();
             if policy::prefer(true, price, winner.is_some(), best) ||
                 (price == best && matches!(winner, Some((_, Some(_))))) {
                 winner = Some((local, None));
@@ -122,7 +149,7 @@ impl View {
                     source.seen.is_some(), source.age(now),
                 ) { continue; }
                 let end = source.export_end(keys, gpu + cpu);
-                let Some((from, to, cost)) = peer::quote(w.queue, pages, gpu, cpu, end)
+                let Some((from, to, cost)) = w.quote(adaptive, pages, gpu, cpu, Some(end))
                     else { continue; };
                 if policy::prefer(true, cost, winner.is_some(), best) {
                     winner = Some((local, Some((j, source.epoch, from, to))));
@@ -147,14 +174,8 @@ impl Index {
         Self { writer: Mutex::new(()), current: RwLock::new(Arc::new(view)) }
     }
 
-    pub fn apply(&self, slot: usize, fields: Option<Vec<u64>>) {
+    pub fn apply(&self, slot: usize, frame: Option<Snapshot>) {
         let now = Instant::now();
-        let frame = fields.as_deref().and_then(|f| {
-            let peer = f[0] == 3;
-            let (header, pairs) = f.split_at(if peer { 8 } else { 7 });
-            let (pages, exports) = radix::decode(f[5] as usize, pairs, peer)?;
-            Some((header, pages, exports))
-        });
         let _writer = self.writer.lock().unwrap();
         let old = Arc::clone(&self.current.read().unwrap());
         let mut next = (*old).clone();

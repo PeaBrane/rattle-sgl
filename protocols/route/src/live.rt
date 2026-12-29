@@ -15,7 +15,26 @@ const MAX_CPU_KEYS: usize = 1024;
 // Each edge is two 20-digit u64s plus delimiters. Leave room for headers and counters.
 const FRAME_BYTES: usize = 2 * 21 * (MAX_GPU_KEYS + MAX_CPU_KEYS) + 1536;
 
-fn parse(bytes: &[u8], version: u64) -> Option<Vec<u64>> {
+#[derive(Clone, Copy)]
+pub struct Costs {
+    pub queue_us: u32,
+    pub prefill_us: u32,
+    pub restore_us: u32,
+    pub pull_us: u32,
+    pub setup_us: u32,
+}
+
+pub struct Snapshot {
+    pub epoch: u64,
+    pub seq: u64,
+    pub queue: u32,
+    pub domain: u64,
+    pub costs: Option<Costs>,
+    pub pages: radix::Pages,
+    pub exports: radix::Exports,
+}
+
+fn parse(bytes: &[u8], version: u64) -> Option<Snapshot> {
     let (head, body) = std::str::from_utf8(bytes).ok()?.split_once("\r\n\r\n")?;
     let mut lines = head.split("\r\n");
     if lines.next()? != "HTTP/1.1 200 OK" { return None; }
@@ -39,24 +58,41 @@ fn parse(bytes: &[u8], version: u64) -> Option<Vec<u64>> {
         *gpu > MAX_GPU_KEYS as u64 || *cpu > MAX_CPU_KEYS as u64 {
         return None;
     }
-    // v3 prepends the transfer domain to the same parent/key encoding.
-    let expected = 2 * (*gpu + *cpu) as usize + usize::from(version == 3);
-    if keys.len() != expected { return None; }
-    Some(fields)
+    let (domain, costs, pairs) = match (version, keys) {
+        (2, pairs) => (0, None, pairs),
+        (3, [domain, pairs @ ..]) => (*domain, None, pairs),
+        // An all-zero profile denotes cold start. Partial profiles are malformed.
+        (4, [domain, 0, 0, 0, 0, 0, pairs @ ..]) => (*domain, None, pairs),
+        (4, [domain, billed, prefill, restore, pull, setup, pairs @ ..]) => {
+            if (*queue == 0) != (*billed == 0) || *prefill == 0 || *restore == 0 || *pull == 0 {
+                return None;
+            }
+            let costs = Costs {
+                queue_us: u32::try_from(*billed).ok()?,
+                prefill_us: u32::try_from(*prefill).ok()?,
+                restore_us: u32::try_from(*restore).ok()?,
+                pull_us: u32::try_from(*pull).ok()?,
+                setup_us: u32::try_from(*setup).ok()?,
+            };
+            (*domain, Some(costs), pairs)
+        }
+        _ => return None,
+    };
+    if pairs.len() != 2 * (*gpu + *cpu) as usize { return None; }
+    let (pages, exports) = radix::decode(*gpu as usize, pairs, version >= 3)?;
+    Some(Snapshot {
+        epoch: *epoch, seq: *seq, queue: *queue as u32, domain, costs, pages, exports,
+    })
 }
 
-fn fetch(port: u16, version: u64) -> Option<Vec<u64>> {
+fn fetch(port: u16, version: u64) -> Option<Snapshot> {
     let deadline = Duration::from_millis(750);
     let start = Instant::now();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut socket = TcpStream::connect_timeout(&addr, deadline).ok()?;
     socket.set_write_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
-    let request: &[u8] = if version == 2 {
-        b"GET /routing/v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    } else {
-        b"GET /routing/v3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    };
-    socket.write_all(request).ok()?;
+    let request = format!("GET /routing/v{version} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    socket.write_all(request.as_bytes()).ok()?;
     let mut bytes = [0u8; FRAME_BYTES];
     let mut n = 0;
     while n < bytes.len() {
@@ -130,7 +166,7 @@ pub fn run(mut args: impl Iterator<Item = String>, version: u64) {
             {
                 serial = next;
                 let id = (u64::from(instance) << 32) | u64::from(serial);
-                if version == 3 {
+                if version >= 3 {
                     let (donor, donor_epoch, from, to) = fetch.unwrap_or_default();
                     println!("{i} {id} {epoch} {seq} {gpu} {cpu} {queue} {donor} {donor_epoch} {from} {to}");
                 } else {

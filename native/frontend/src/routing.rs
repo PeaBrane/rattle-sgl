@@ -47,6 +47,7 @@ impl Hosts {
             .arg(match mode {
                 IndexMode::Crtc => "--crtc",
                 IndexMode::Peer => "--peer",
+                IndexMode::Adaptive => "--adaptive",
             })
             .arg(instance.to_string())
             .arg("250")
@@ -172,8 +173,8 @@ fn parse_lookup(
         return None;
     }
     let peer = match (mode, hint) {
-        (IndexMode::Crtc, []) | (IndexMode::Peer, [0, 0, 0, 0]) => None,
-        (IndexMode::Peer, &[donor, donor_epoch, from_page, to_page]) => {
+        (IndexMode::Crtc, []) | (IndexMode::Peer | IndexMode::Adaptive, [0, 0, 0, 0]) => None,
+        (IndexMode::Peer | IndexMode::Adaptive, &[donor, donor_epoch, from_page, to_page]) => {
             if donor >= ports.len() as u64
                 || donor == slot
                 || donor_epoch == 0
@@ -331,68 +332,60 @@ mod tests {
     }
 
     #[test]
-    fn peer_route_resolves_ports_and_preserves_both_epochs() {
+    fn peer_modes_validate_hints_before_resolving_ports() {
         let prev = 17u64 << 32;
         let id = prev + 1;
         let first_fields = format!("2 {id} 40 3 1 0 0");
-        let parse = |hint: &str| {
+        let parse = |mode, hint: &str| {
             parse_lookup(
                 &format!("{first_fields} {hint}\n"),
                 &[9001, 9002, 9003],
                 17,
                 prev,
                 3,
-                IndexMode::Peer,
+                mode,
             )
         };
-        assert_eq!(
-            parse("0 15 1 3"),
-            Some(Route {
-                port: 9003,
-                id,
-                peer: Some(PeerHint {
-                    target_epoch: 40,
-                    donor_port: 9001,
-                    donor_epoch: 15,
-                    from_page: 1,
-                    to_page: 3,
-                }),
-            })
-        );
-        assert_eq!(
-            parse("0 0 0 0"),
-            Some(Route {
-                port: 9003,
-                id,
-                peer: None
-            })
-        );
-        for hint in [
-            "",
-            "0 15 1",
-            "0 15 1 3 0",
-            "3 15 1 3",
-            "2 15 1 3",
-            "0 0 1 3",
-            "1 0 0 0",
-            "0 15 1 1",
-            "0 15 2 1",
-            "0 15 1 4",
-            "0 +15 1 3",
-            "0 18446744073709551616 1 3",
-        ] {
-            assert!(parse(hint).is_none(), "{hint}");
+        for mode in [IndexMode::Peer, IndexMode::Adaptive] {
+            assert_eq!(
+                parse(mode, "0 15 1 3"),
+                Some(Route {
+                    port: 9003,
+                    id,
+                    peer: Some(PeerHint {
+                        target_epoch: 40,
+                        donor_port: 9001,
+                        donor_epoch: 15,
+                        from_page: 1,
+                        to_page: 3,
+                    }),
+                })
+            );
+            assert_eq!(
+                parse(mode, "0 0 0 0"),
+                Some(Route {
+                    port: 9003,
+                    id,
+                    peer: None,
+                })
+            );
+            for hint in [
+                "",
+                "0 15 1",
+                "0 15 1 3 0",
+                "3 15 1 3",
+                "2 15 1 3",
+                "0 0 1 3",
+                "1 0 0 0",
+                "0 15 1 1",
+                "0 15 2 1",
+                "0 15 1 4",
+                "0 +15 1 3",
+                "0 18446744073709551616 1 3",
+            ] {
+                assert!(parse(mode, hint).is_none(), "{mode:?} {hint}");
+            }
         }
-        assert!(
-            parse_lookup(
-                &format!("{first_fields} 0 15 1 3\n"),
-                &[9001, 9002, 9003],
-                17,
-                prev,
-                3,
-                IndexMode::Crtc,
-            )
-            .is_none()
-        );
+        assert!(parse(IndexMode::Crtc, "0 15 1 3").is_none());
     }
 }

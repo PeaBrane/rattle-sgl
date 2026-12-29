@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
-pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE [--crtc|--peer]] [--qwen3-tools]";
+pub const USAGE: &str = "usage: rattle-dynamo HOST_PORT[,PORT] HTTP_PORT MODEL ASSETS_DIR [INDEX INSTANCE [--crtc|--peer|--adaptive-routing]] [--qwen3-tools]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexMode {
     Crtc,
     Peer,
+    Adaptive,
 }
 
 #[derive(Debug, PartialEq)]
@@ -44,6 +45,7 @@ pub fn parse(args: &[String]) -> Option<Args<'_>> {
             "--qwen3-tools" if !tools => tools = true,
             "--crtc" if mode.is_none() => mode = Some(IndexMode::Crtc),
             "--peer" if mode.is_none() => mode = Some(IndexMode::Peer),
+            "--adaptive-routing" if mode.is_none() => mode = Some(IndexMode::Adaptive),
             _ => return None,
         }
         route = rest;
@@ -176,6 +178,32 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_routing_requires_an_index_and_combines_with_tools() {
+        for (hosts, tail, ports) in [
+            ("9011", "route 11 --adaptive-routing", vec![9011]),
+            (
+                "9011,9012",
+                "--adaptive-routing --qwen3-tools route 11",
+                vec![9011, 9012],
+            ),
+        ] {
+            let argv = args(hosts, tail);
+            let cfg = parse(&argv).unwrap();
+            assert_eq!(
+                cfg.target,
+                Target::Indexed {
+                    binary: "route",
+                    instance: 11,
+                    ports,
+                    mode: IndexMode::Adaptive,
+                }
+            );
+            assert_eq!(cfg.tools, tail.contains("--qwen3-tools"), "{tail}");
+        }
+        assert!(parse(&args("9011", "--adaptive-routing")).is_none());
+    }
+
+    #[test]
     fn no_implicit_fallback_or_repeated_flags() {
         for tail in [
             "",
@@ -191,6 +219,9 @@ mod tests {
             "--peer route 11 --peer",
             "--crtc route 11 --peer",
             "--peer route 11 --crtc",
+            "--adaptive-routing route 11 --adaptive-routing",
+            "--adaptive-routing route 11 --peer",
+            "--crtc route 11 --adaptive-routing",
             "route --crtc 11",
             "route 11 --live",
             "--unknown 1",

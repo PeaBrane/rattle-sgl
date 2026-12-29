@@ -52,3 +52,55 @@ pub fn quote(queue: u32, pages: u32, gpu: u32, cpu: u32, end: u32) -> Option<(u3
     let price = 8 * (queue as u64) + 4 * ((pages - end) as u64) + 2 * (cpu as u64);
     Some((begin, end, price + 3 * (span as u64)))
 }
+
+#[total]
+fn bill(count: u32, rate: u32) -> u64
+    requires bounded { count ≤ 64 }
+    ensures exact { result ≡ count * rate }
+    ensures bound { result ≤ 64 * 4294967295 }
+{
+    (count as u64) * (rate as u64)
+}
+
+/// Microseconds at the destination. The tail (one to sixteen tokens) always
+/// needs a forward pass for logits. Every pulled page also needs a restore.
+/// Queue service is already billed for the full outstanding workload.
+#[total]
+pub fn calibrated(
+    pages: u32, gpu: u32, cpu: u32, end: u32, fetch: bool,
+    queue_us: u32, prefill_us: u32, restore_us: u32, pull_us: u32, setup_us: u32,
+) -> Option<(u32, u32, u64)>
+    ensures eligible {
+        (result ≢ None) ↔ ((gpu + cpu ≤ end) × (end ≤ pages) × (pages ≤ 63) ×
+            ((fetch ≡ true) ↔ (gpu + cpu < end)))
+    }
+    ensures range {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p →
+        (p.0 ≡ gpu + cpu) × (p.1 ≡ end) × (p.1 ≤ pages) × (p.0 ≤ p.1) ×
+        (fetch ≡ true → p.0 < p.1) × (fetch ≡ false → p.0 ≡ p.1)
+    }
+    ensures local {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p → fetch ≡ false →
+        p.2 ≡ queue_us + (pages + 1 - end) * prefill_us + (end - gpu) * restore_us
+    }
+    ensures network {
+        (p : ℕ × ℕ × ℕ) → result ≡ Some p → fetch ≡ true →
+        p.2 ≡ queue_us + (pages + 1 - end) * prefill_us + (end - gpu) * restore_us +
+            (end - (gpu + cpu)) * pull_us + setup_us
+    }
+{
+    if end > pages || pages > 63 || gpu > end || cpu > end - gpu {
+        return None;
+    }
+    let begin = gpu + cpu;
+    if fetch != (begin < end) {
+        return None;
+    }
+    let service = (queue_us as u64) + bill(pages + 1 - end, prefill_us)
+        + bill(end - gpu, restore_us);
+    if !fetch {
+        return Some((begin, end, service));
+    }
+    let price = service + bill(end - begin, pull_us) + (setup_us as u64);
+    Some((begin, end, price))
+}

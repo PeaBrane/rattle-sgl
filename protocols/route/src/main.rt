@@ -99,6 +99,7 @@ fn main() {
         let version = match op.as_str() {
             "--crtc" => 2,
             "--peer" => 3,
+            "--adaptive" => 4,
             _ => panic!("invalid routing mode"),
         };
         live::run(args, version);
