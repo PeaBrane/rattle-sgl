@@ -29,13 +29,9 @@ Replies render a Markdown subset as text nodes and fixed DOM elements.
 Model HTML and links stay inert. Only provider links in the separate
 sources panel are clickable. User messages render as plain text.
 
-## Shared harness in the checkout
+## Shared harness
 
-The live Nemotron release `1a13a1e` includes the thinking controls. The
-shared harness described here is staged in the checkout and awaits hosted
-validation. Lite uses the direct scheduler path.
-
-In the staged Nemotron app, the Gradio gateway starts one `rattle-space`
+In the Nemotron Space, the Gradio gateway starts one `rattle-space`
 harness process per turn. That process shares the turn loop and streaming
 HTTP client with `rattle-agent`, the standalone CLI. It consults a separate
 Rattle controller process and streams generation from the Space inference
@@ -43,7 +39,7 @@ process through a per-turn `127.0.0.1` `/v1/chat/completions` endpoint. The
 endpoint uses a fresh bearer capability passed over the launch pipe. The
 browser uses `/chat` and `/stop`. The inference side retains the visitor's
 ZeroGPU context, scheduler and device worker. An allowlisted tool helper
-receives calls through a private Unix socket.
+receives calls through a private Unix socket. Lite uses the direct scheduler path.
 
 The Space allows one active turn and one optional planning pass followed
 by an answer pass within the same GPU grant. Browser Stop suppresses
@@ -114,7 +110,7 @@ Provider requests have fixed HTTPS destinations, deadlines, cooldowns and
 response limits. They use no credentials. Stop ends the wait and suppresses
 the answer but cannot retract a query already sent. In-flight network threads
 keep their provider slot until they finish. Parsing, retrieval and tool side
-effects are outside the scheduler proof. In the staged harness, the
+effects are outside the scheduler proof. In the harness, the
 [Rattle controller](../protocols/agent/src/turn.rt) checks phase, epoch,
 tool slots and publication permission. The adapters bind real streams and
 tool results to those operations. GPU completion and KV retirement remain
@@ -200,6 +196,27 @@ budget, Stop, late ticket retirement and recovery. Set
 rendering check with Jinja2. Hosted model behavior and Hub quota attribution
 require separate checks.
 
+## Real model replay on an A100
+
+The Linux release from [`36e2398`](https://github.com/PeaBrane/rattle-sgl/tree/36e2398)
+ran five cases against the 52-layer BF16 checkpoint on one A100 80 GB.
+The run used the Space forward pass without the ZeroGPU decorator, the
+private loopback provider, checked scheduler and turn controller. The CLI
+case used a test listener that accepted successive requests.
+
+| Case | Observed result |
+| --- | --- |
+| Explicit calculator | Nemotron requested 77 × 53. The helper returned the result and the answer was `4081`. |
+| Low thinking | The response used 51 output tokens including the reasoning span and delimiter. The visible answer was `43` for 17 + 26. |
+| Stop | The count ended after `1` with a cancelled terminal event. |
+| Recovery | A fresh turn returned `43`. |
+| Interactive CLI | A steer interrupted a count after `1`. The replacement answered `MARIGOLD`, followed by `43` on the next turn. The CLI reported one applied steer. |
+
+All eight scheduler requests ended with zero active, waiting, pinned and
+committed counts. This tests the model and process boundary on a dedicated
+GPU. It does not measure ZeroGPU latency, visitor identity or the accuracy
+of automatic tool selection.
+
 ## Visitor quota and release
 
 The hosted app requires ZeroGPU mode. It has no owner inference API key,
@@ -256,6 +273,14 @@ Each hosted tool mode (`auto`, `web_search`, `read_result`,
 uses the caller's included GPU quota. Run these separately from offline CI.
 
 ## Validation on the public Space
+
+The [shared harness release](https://huggingface.co/spaces/PeaBrane/rattle-sgl/commit/690422d3c40044044d69e97e18e7a396a4502c4e)
+reached `RUNNING` on free ZeroGPU. All 17 release files and the served
+HTML matched the reviewed package. Eight invalid requests returned the
+expected 400 or 413 responses. The available visitor quota was below the
+cost of one xlarge grant, so generation on this hosted revision and
+signed-in browser quota attribution remain unverified. The
+[A100 run](#real-model-replay-on-an-a100) used the same agent executables.
 
 On 2026-12-26 PT, the full 52-layer checkpoint loaded on the free candidate
 (`0f9624ae`) and canonical Space (`2311057e`). Both runs streamed

@@ -10,8 +10,9 @@ connecting their histories across HTTP remains open.
 The [public chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl)
 runs Nemotron 3 Nano 30B on shared ZeroGPU with a single active turn.
 The separate Lite Space serves Qwen3-0.6B. Both use the checked
-single-lane configuration from the original release. The
-[Space adapter](../demo/README.md) handles GPU grants and chat history.
+single-lane scheduler from the original release. Nemotron uses the
+[shared harness](../demo/README.md#shared-harness) in a separate process.
+The Space adapter handles GPU grants and the browser carries chat history.
 The separate L4 benchmarks use a private loopback client and exit after
 each run. Their timings do not describe the public service.
 

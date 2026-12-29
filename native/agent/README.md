@@ -6,6 +6,11 @@ The CLI and Space bridge share [one turn loop](src/turn.rs), the
 The CLI offers a checked-arithmetic calculator over signed 64-bit integers.
 It cannot run a shell or read files as tools.
 
+See the [real Nemotron replay](../../demo/README.md#real-model-replay-on-an-a100)
+for the Space calculator path and a live CLI steering test. The separate
+[standalone controller replay](../../protocols/agent/test_turn.py) exercises
+stale and duplicated events directly.
+
 ## Run
 
 From the repository root on Linux, use the [pinned build setup](../../docs/build.md#local-build)

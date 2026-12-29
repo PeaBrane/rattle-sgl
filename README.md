@@ -45,9 +45,11 @@ Model behavior, transport and GPU kernels remain outside the proofs.
 ## Try it
 
 The [public Spaces](demo/README.md) use a checked scheduler and Transformers
-on shared ZeroGPU. Nemotron offers [Auto tools](demo/README.md#optional-tools-on-nemotron)
-and optional thinking. It rebuilds model state on each pass. Lite can reuse
-Qwen KV pages. Quota and availability vary.
+on shared ZeroGPU. Nemotron uses the [same agent loop as the CLI](demo/README.md#shared-harness)
+for [Auto tools](demo/README.md#optional-tools-on-nemotron) and optional thinking.
+It rebuilds model state on each pass. Lite can reuse Qwen KV pages.
+See [hosted checks](demo/README.md#validation-on-the-public-space) and
+[real-model replay](demo/README.md#real-model-replay-on-an-a100) for coverage.
 
 ### Stream a request on Linux
 
