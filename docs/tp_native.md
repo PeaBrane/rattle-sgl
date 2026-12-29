@@ -1,11 +1,14 @@
-# Native two-rank control
+# Tensor-parallel serving with two ranks
 
-`sgl --serve-tp2 PORT LEADER_PORT FOLLOWER_PORT [--kv-events]` serves the
-same local token HTTP API as `--serve`. Both single-use rank listeners must
-exist before startup. Rank 0 is the fixed leader. The host owns the leader's
-decision state and both launch grants. The model workers never own request
-tickets or send HTTP output. This mode uses one TP2 group per scheduler.
-The TP2 worker does not support disaggregation or HiCache.
+`"$BINARY" --serve-tp2 PORT LEADER_PORT FOLLOWER_PORT [--kv-events]`
+serves the [private token API](reactor.md) with one fixed TP2 group.
+Start both rank listeners before the host. The host owns launch permits,
+request tickets and HTTP publication. Rank 0 is the fixed leader.
+
+Use the [CPU or two-GPU test harness](#tests) to launch compatible rank
+listeners. The tested GPU path is a synthetic Nemotron-H fixture with
+NCCL and two ranks. It has a 131,072-entry token layout. Real checkpoints,
+larger groups, disaggregation and HiCache are outside this mode's coverage.
 
 ## What the controller checks
 
@@ -15,9 +18,10 @@ source and the [specifications](../specs/Ranks.antt) are linked into the
 scheduler source tree. One proposal installs a consecutive batch sequence,
 the first row's unique ticket and the agreed number of collectives. The host
 sends the identical descriptor to both workers, including request IDs, ticket
-numbers, offsets, page tables and input tokens. Workers compare the descriptor
-and exact ordered script with each other before READY. The controller checks
-their announced counts. The ticket tag alone cannot prove script agreement.
+numbers, offsets, page tables and input tokens. Both workers must agree on
+the descriptor and exact ordered script before READY. The controller checks
+the announced counts. The GPU fixture compares the descriptors and scripts
+over Gloo.
 
 A permit authorizes the local computation leading up to exactly one scripted
 collective, including the final sampling step on the last ordinal. The next
@@ -82,26 +86,24 @@ duplicates, mixed incarnations and inconsistent results.
 .venv/bin/python -B -m tests.tp_reactor --binary "$BINARY"
 ```
 
-The separate GPU test needs the two-GPU environment used by
-[the synthetic rank test](../tests/ranks.py). It starts a native host and
-two local rank listeners. Gloo compares descriptors and operands, NCCL runs
-five BF16 all-reduces and a vocabulary gather on each committed batch. The
-fixture issues three cold Stops, before the first permit and after enqueue
-of the second reduction and final gather. It checks synchronized state
-against the reference, logits, launches,
-streamed tokens, a 128-token prefix fork, decode and final drain. Per-rank
-reports land in the selected output directory. This is a shortened seeded
-Nemotron-H architecture exercise. It covers neither real weights nor general
-hybrid checkpoint retention. In particular the fork is chosen at a stored
-128-token checkpoint.
+The [GPU test](../tests/tp_nccl.py) starts the same host with two rank
+listeners on one machine. Use the CUDA dependencies of the
+[synthetic rank test](../tests/ranks.py). Each committed batch executes
+five BF16 all-reduces and a vocabulary gather over NCCL. The fixture
+issues three cold Stops before the first permit, after enqueue of the
+second reduction, and after enqueue of the final gather. It checks
+synchronized state, logits and streamed tokens against the reference,
+as well as launches, decode, reuse at a deliberately retained
+128-token checkpoint and drain. Each rank writes a separate report.
 
 ```sh
 .venv/bin/python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
     --module tests.tp_nccl --binary "$BINARY" --output results
 ```
 
-`modesTP6` recorded 38 NCCL launches on each L4. Both ranks released
-three aborted and five committed plans in the same order. The first
+In the recorded two-L4 run `modesTP6`, each rank launched 38 NCCL
+collectives. Both ranks released three aborted and five committed plans
+in the same order. The first
 three requests published no cache entries. The fifth reused 128 tokens.
 All five requests ended with zero pins and commitments. The CPU run
 `modesCPU6` rejected 25 invalid or stale rank packets, including identical

@@ -1,8 +1,16 @@
-# Integrated token server
+# Rattle token host
 
-The host runs the HTTP/1.1 event loop and scheduler in one Rattle executable.
+One Rattle executable runs the private token HTTP API and the scheduler.
 It admits requests, assigns KV slots, calls `Scheduler::dispatch` directly,
-fences cancellation, queues SSE events and retires pages.
+fences cancellation, queues SSE events and retires pages. Model execution
+runs in a separate [worker](device.md).
+
+The same host can run aggregate compute, [HiCache and peer pulls](hicache.md),
+[two-GPU split serving](disagg.md), [greedy speculation](spec-native.md) or
+[TP2](tp_native.md), each with its own worker contract. For text, chat or
+OpenEngine gRPC, put the [Rust frontend](native.md) in front of one host
+or [route among several](local-index.md). A separate
+[agent client](agents.md) can use the frontend's Chat Completions API.
 
 ## Run on Linux
 
@@ -17,21 +25,21 @@ curl -X POST http://127.0.0.1:9010/drain
 ```
 
 The first decimal word is the output limit (1–128), followed by 1–1,024
-token IDs in the worker's vocabulary with an upper bound of 151,935.
-Use a unique positive u64 request ID. A duplicate receives 409 even after
-completion. Restart the pair after draining at the lifetime cap of
-1,048,576 IDs. Each accepted turn
-streams token IDs and one finish reason followed by `[DONE]`. A broken
-connection can prevent delivery. `DELETE /generate/{id}` stops a live
-attempt. A client write half-close also means Stop. Drain rejects new
-generation, allows pending cancellation and exits when outstanding work
-and buffered responses retire.
+token IDs. The usual Qwen layout accepts IDs 0–151,935. TP2 accepts
+0–131,071. Use a unique positive u64 request ID. Reusing an accepted ID
+returns 409 even after completion. Drain and restart the host and its
+workers at the lifetime limit of 1,048,576 accepted IDs.
+
+An accepted turn streams token IDs and a finish reason followed by
+`[DONE]` if the socket remains usable. `DELETE /generate/{id}` stops a
+live attempt. Closing the socket or its write half also stops it.
+`POST /drain` closes admission and exits after outstanding work and
+buffered responses retire.
 
 The port handles one bounded request per connection without TLS or
 authentication. Keep it on trusted loopback and send input with
-`Content-Length`. Use the [Rust frontend](native.md)
-for text or OpenEngine gRPC. Optional host flags enable private
-[`/cache`](kv-events.md) and [`/routing`](local-index.md) views.
+`Content-Length`. Use `--kv-events` for [`/cache`](kv-events.md) and
+`--route-epoch N` for private [routing snapshots](local-index.md).
 
 `GET /ready` returns 204 while the host accepts new IDs. Drain and
 exhaustion of the lifetime ID budget close admission, set readiness to
@@ -41,13 +49,14 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
 
 ## Decisions and assumptions
 
-- Admission defaults to FIFO. Put [`--backfill`](pressure.md) before the
-  mode to let one fitting successor pass a blocked head once.
-  The host has room for 128 requests, 8 rows per batch, 128
-  tokens per chunk and 256 pages of 16 tokens. A new batch waits for
-  every ticket of the prior batch on that lane. The [split host](disagg.md)
-  can issue other lanes independently. Other sockets continue to make progress
-  during device work. A stalled device can still block all generation.
+- Admission defaults to FIFO. Put an optional [backfill flag](pressure.md)
+  before the host mode to let fitting successors pass a blocked head
+  within its admission budget. The host caps both active plus waiting
+  requests and open generation streams at 128. It uses up to 8 rows
+  per batch and 128 tokens per prefill chunk, with 256 pages of 16
+  tokens. A lane waits for its prior batch to settle. Split and HiCache
+  lanes can issue independently when their dependencies permit it.
+  The HTTP loop continues servicing sockets during device work.
 - An ordinary compute lane can drain up to the scheduler's row limit
   of ready replies per turn. The speculative lane handles one.
   A malformed EOS field or a prediction on a copy acknowledgement
@@ -56,15 +65,14 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
   terminal frame. A full queue stops that request. Partial writes and
   incomplete input have deadlines. Bytes committed before Stop may still
   be delivered. Stop suppresses subsequent output decisions.
-- A worker receives a versioned layout, initializes its own tensors and
-  signals readiness after warmup. The host allows 480 seconds for readiness
-  before listening and 120 seconds for each batch. It uses a fresh pool and never reconnects across
-  a worker failure. Rows carry owned copies of request IDs, tickets, start
-  positions, logical page tables and token IDs. No borrowed buffers or
-  device pointers cross the socket. No pages move between worker incarnations.
+- A worker receives a versioned layout and signals readiness after
+  initializing and warming its pools. The host allows up to 480 seconds
+  for a lane's readiness read before listening and gives an ordinary
+  device batch 120 seconds. Rows carry request IDs, tickets, start
+  positions, logical page tables and token IDs by value.
 - Each [worker reply](device.md#who-owns-a-batch) must attest that all
   physical users of its granted regions have finished. On ambiguous failure,
-  the host stops and the operator retires that worker and its storage.
+  restart the host and workers with fresh pools.
   An idle device failure can surface on the next batch after HTTP 200.
   Clients must treat a missing `[DONE]` as an incomplete response.
 - The [ordinary row history proof](../notes/scheduler.md#a-request-across-scheduler-turns)

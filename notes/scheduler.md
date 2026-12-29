@@ -4,6 +4,13 @@ The Rattle binary uses two dialects. The total functions have contracts
 checked by Rattle and AnTT. The Rust-dialect event loop and cache implement
 the calling protocol. Their composition needs tests and review.
 
+The [token host](../docs/reactor.md) runs the shared scheduler for aggregate,
+split, tiered, peer, speculative and TP2 serving. Each worker mode has its
+own [protocol and integration evidence](protocols.md). The scheduler's
+invariants concern inference requests and KV lifetimes. The optional
+[agent harness](../native/agent/README.md) has its own controller and uses
+the serving frontend over HTTP.
+
 | Checked function | Guarantee | Obligation of its caller |
 | --- | --- | --- |
 | `admit::needed`, `reserve` | Minimal page count, exact capacity test with credit and no overbooking in the arithmetic | Count only distinct pinned pages already covered by the pool |
@@ -11,6 +18,7 @@ the calling protocol. Their composition needs tests and review.
 | `pages::pin`, `release` | Exact reference update and distinct-pin delta. Release rejects unequal tickets without changing references. | Supply a coherent initial count, the actual table and live ticket. Acknowledgement must cover every user. Zero on both sides means the request was idle. |
 | `pages::release_table` | Preflight rejects aliases, invalid pages and unequal tickets without changing any reference. Success decrements each member once, preserves every nonmember and accounts for the last reader. | Pass the complete owning table once. A copied table with a reused ticket could consume another reader. |
 | `ledger::reserve` | Measure overlap on the real reference slice. Pin exactly the distinct prefix members and charge demand less the already pinned overlap, within capacity. | Bind the table to the requested prefix, supply the true demand and install the admitted row. |
+| [`backfill::pick`, `metered`](../src/backfill.rt) | Try the head first. A successful successor reservation consumes the head's single bypass or debits its work budget. Rejection preserves pins, commitments and credit. | Preserve the actual waiting head and next entry across retries. Supply their true demands, page tables and the successor's prompt and output limits. |
 | `ledger::grow` | Append exactly one previously unpinned page to the actual row, keeping commitments fixed. Preserve valid table membership and the remaining demand of peers. | Use the owning row and demand. Detach any old radix entry before allocation. |
 | `ledger::close` | Decide the first Stop once. Retain issued work or immediately retire an idle row. A matching terminal receipt consumes the ticket and releases the table and its unused suffix together. A stopped row makes no second terminal decision. | Select the actual admitted row, authenticate the terminal receipt and physical quiescence, then apply the decision and update the free list. |
 | `row::issue` | Check a live funded extent and bind the next serial to an idle row. | Preserve the global serial frontier, table identity and demand. |
@@ -150,33 +158,40 @@ The retry proof counts active rows because a shared page can remain
 pinned when one reader retires. Given valid prefix membership, a fitting
 head and coherent accounting when the last row retires, a failed retry
 after retirement leaves a strictly smaller, positive active count. The
-caller must retry that head and prevent bypass. With the optional
-[bounded bypass](../docs/pressure.md), the count may rise once. Add one
-potential row while the head still holds its credit. A successful bypass
-turns that credit into one active row. A retiring row then decreases the
-sum even if a new arrival immediately takes the bypass. The host must
-preserve the head's credit across retries. Every active request
-gets a row each round in aggregate mode. Asynchronous modes additionally
-need fair lane dispatch and responses for their outstanding work.
-Once earlier work drains, any accepted request fits
-alone. Identical prompts need no traffic exclusion. This reasoning assumes
-a consistent page forest and counters, no integer exhaustion, finite
-requests, a running event loop, and eventual completion of issued batches.
-An in-flight cancellation retains pins through the matching acknowledgement.
-A hung GPU can therefore block progress. The service has no worker recovery
-protocol. There is no whole-server liveness or numerical correctness proof.
+caller must retry that head on subsequent turns.
+
+The [opt-in policies](../docs/pressure.md) use `--backfill` for one bypass
+or `--backfill-work N` for a fixed positive budget. The latter debits the
+immediate successor's prompt length plus its output limit minus one. A
+successor must fit the remaining work budget as well as its full KV
+reservation. The debit stands after cancellation. The [waiting-history
+lemmas](../proofs/History.antt) bound bypass count and added work over
+finite histories. They bound service already delivered by the initial
+work ahead plus the bypass allowance. The caller must track the same
+waiting head and account for all older work and accepted receipts. The
+[CPU replay](../tests/backfill.py) compares completion rounds under all
+three policies with the same mock worker.
+
+Eventual admission needs consistent page and queue accounting, finite
+valid demands, available tickets, fair retries and lane dispatch, and
+eventual delivery of completion receipts. An in-flight cancellation keeps
+its pins until matching physical quiescence is reported. Work that never
+completes can therefore block progress. The history bounds apply to
+accounted work over finite traces. Whole-server liveness and numerical
+correctness remain open.
 
 ## Validation record
 
 The [Linux verdict step at `987dba0`](https://github.com/PeaBrane/rattle-sgl/actions/runs/52423884485/job/162166413510)
 checked the host and seven protocol binaries at Rattle `3237c1496`.
-The new obligations cover two overlapping tables through grant, private
+That build's obligations cover two overlapping tables through grant, private
 growth and release, leaf selection and pinning, one head's bypass decision,
 split cost comparison and local or peer cost arithmetic. The same step ran
 the full-pool Stop case, FIFO and bypass transcripts, and placement reversals
 on CPU. Clocks, queue identity, polling, the global radix forest and
-physical device quiescence remain caller responsibilities. The subsequent
-finite waiting-history lemma is separate from that verdict.
+physical device quiescence remain caller responsibilities. The later
+finite waiting-history lemmas and metered policy have their own
+[reproduction instructions](../docs/pressure.md#reproducing-the-checks).
 
 The concurrent host at `a2544e5` passed Rattle `3237c1496`. The executable
 and verdict matched at SHA-256

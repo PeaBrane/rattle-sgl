@@ -4,19 +4,20 @@ Run the checked executable from the repository root in the project's Python envi
 The fake worker uses only the standard library. It needs no model weights or GPU.
 
 ```sh
-timeout 120s python -m tests.adversarial --binary "$BINARY"
-timeout 120s python -m tests.adversarial --binary "$BINARY" --seed 17 --seeds 1
-timeout 120s python -m tests.adversarial --binary "$BINARY" --fork-matrix --seeds 0
+timeout 120s .venv/bin/python -B -m tests.adversarial --binary "$BINARY"
+timeout 120s .venv/bin/python -B -m tests.adversarial --binary "$BINARY" --seed 17 --seeds 1
+timeout 120s .venv/bin/python -B -m tests.adversarial --binary "$BINARY" --fork-matrix --seeds 0
 ```
 
-Set `BINARY` to the path of the scheduler executable. The first command runs 24 fixed
-histories and 32 randomized histories (seeds 0 through 31), for 56 histories in total.
+Set `BINARY` to the path of the scheduler executable. The first command runs seven groups
+of fixed cases. It then replays seeds 0 through 31 under both FIFO and
+single-bypass admission.
 The second replays the fixed histories and seed 17. The third adds 432
 bounded histories. They cover all triples from three prompts, two pool
 sizes, two arrival times around first-page publication and four cancellation
 patterns. Each includes a third arrival during a forward and a stale
 completion. The token IDs exercise zero, newline bytes and the largest
-unsigned 32-bit ID. The Modal CPU runner includes this matrix by default.
+unsigned 32-bit ID. The [checked CI job](build.md) includes this matrix.
 Use `--seeds 0` for the fixed cases alone. On a failure, keep stderr with the executable
 revision and command. It includes the case, pool dimensions, submissions, cancellations,
 rows, results and pool snapshots up to the failing check. The outer timeout bounds an
@@ -36,13 +37,18 @@ the context so that running a workload serially and changing the batch or chunk 
 must produce the same output per request. Intermediate prefill results must stay silent.
 
 The progress checks assume the caller keeps planning and returns every batch result.
-On each plan, outstanding work must produce a nonempty FIFO batch. Every continuing
+On each plan, outstanding work must produce a nonempty batch. Every continuing
 request must advance from its previous end. At submission, each request gets a deadline
 in completed rounds. Its allowance is its own prompt length plus output limit minus one,
 plus the remaining input positions of all older requests. The last output needs no
 additional forward pass. Even serial execution at one input per round suffices under
 FIFO. Cancellation, cache hits and parallel execution can only reduce the work ahead.
-Later arrivals never extend the deadline. A request that misses it fails the trial
+Under FIFO, later arrivals never extend the deadline. A permitted bypass
+adds only the admitted successor’s remaining work. The driver checks
+the waiting head’s debit separately. Run
+`.venv/bin/python -B -m tests.backfill --binary "$BINARY"` to compare
+FIFO, single bypass and [metered backfill](pressure.md) on the same
+pressure cases. A request that misses its deadline fails the trial
 even if peers keep completing. Every trial drains and checks for stranded pins,
 unaccounted pages, leftover requests and disagreement about reused token counts.
 

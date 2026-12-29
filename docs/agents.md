@@ -1,44 +1,70 @@
-# OpenAI Agents SDK compatibility
+# Agent clients and tool use
 
-The unmodified OpenAI Agents SDK calls `/v1/chat/completions` through
-the private [Qwen3 tool adapter](native.md#private-qwen3-tool-publication-experiment).
+The inference server and the [optional `rattle-agent` companion](../native/agent/README.md)
+run as independent processes. The companion supplies the CLI and a shared
+turn loop for the Space bridge. Its provider client sends streaming Chat
+Completions over HTTP. Run it against the [Rust frontend](native.md#run-one-model)
+or a compatible provider. The companion guide has the checked controller
+build, interactive commands and CPU replay.
+
+For a first connection to a local Qwen3-0.6B frontend, use the served model
+name and a base URL ending in `/v1`. Set the answer cap to the host's limit.
+`AGENT` and `CONTROLLER` are the CLI and checked controller executables
+from the companion build.
+
+```sh
+"$AGENT" --controller "$CONTROLLER" --base-url http://127.0.0.1:9020/v1 \
+  --model Qwen3-0.6B --max-tokens 128 --no-tools --prompt "Name three colors."
+```
+
+For local tool use, start the frontend with `--qwen3-tools`, remove
+`--no-tools` and add `--plan-tokens 128`. The frontend publishes structured
+calls. The companion authorizes and executes its calculator. The
+[public Nemotron demo](../demo/README.md#optional-tools-on-nemotron) has
+its own offer list and deployment constraints.
+
+## OpenAI Agents SDK compatibility
+
+The unmodified OpenAI Agents SDK is a separate client. The test below
+sends `/v1/chat/completions` through the
+[Qwen3 tool adapter](native.md#private-qwen3-tool-publication-experiment).
 Qwen3-0.6B generates the full tool envelope with automatic selection.
-The SDK owns the agent loop and executes one in-memory fixture. The test
+The SDK owns the loop and executes one in-memory fixture. The client
 offers one non-strict function with `/no_think` and a 128-token limit.
-The harness must authorize calls and validate arguments before execution.
-[Public Nemotron chat](../demo/README.md#optional-tools-on-nemotron) has
-a separate Python adapter. Auto runs up to four independent read-only calls
-in one round. Explicit selection limits the turn to one tool.
+Results here cover that SDK path. See the companion guide for evidence
+from the `rattle-agent` CLI and its controller.
 
 ## Run the real-model smoke test
 
-On a CUDA machine, prepare a [checked host](build.md), the
-[frontend binary](native.md#run-the-cpu-test) and a local Qwen3-0.6B directory.
-The harness starts the reference PyTorch worker, host and private frontend
-with `--qwen3-tools`. The `both` option runs ordinary and speculative
-serving sequentially on one GPU.
+From the repository root on a CUDA machine, prepare a [checked host](build.md),
+the [frontend binary](native.md#run-the-cpu-test) and a local Qwen3-0.6B
+checkpoint with tokenizer assets. Install the [model dependencies](device.md#qwen3-06b-on-linux)
+in the repository Python environment. The launcher starts a reference
+PyTorch worker, the host and the frontend with `--qwen3-tools`. `both`
+runs ordinary and speculative serving sequentially on one GPU.
 
 ```sh
 uv pip install --python .venv/bin/python \
   'openai-agents==0.30.0' 'openai==3.69.1' 'httpx2==2.12.0'
 .venv/bin/python -B -m tests.native_agents --binary "$BINARY" --frontend "$FRONTEND" \
-  --model "$MODEL_DIR" --native both
+  --model "$MODEL" --native both
 ```
 
-Both launchers default to `--native base`. Select `--native spec` for the
-speculative host alone. The [Modal runner](../tools/agent_test.py) requires
-`--frontend`, an adjacent `receipt.json` identifying the compatible frontend
-by SHA-256, a matching host `.verdict` and a fresh output directory. It uses
-a remote L4 and incurs GPU usage.
+`--native base` is the default. Select `--native spec` for the speculative
+host. The optional [Modal runner](../tools/agent_test.py) uses a remote L4
+and incurs GPU usage. It expects an L4-image-compatible frontend with an
+adjacent `receipt.json` containing `compatible` and its `sha256`, a host
+with the matching `.verdict`, and a fresh output directory.
 
 ```sh
 modal run tools/agent_test.py --binary "$BINARY" --frontend "$FRONTEND" \
   --native both --out results/sdk-native
 ```
 
-For an already running, dedicated instance, pass the frontend port and
-the token host port serving `/metrics`. Add `--native-spec` for
-the speculative host. Use `--mode json` or `--mode stream` for one transport.
+To test a running, otherwise idle instance started with `--qwen3-tools`,
+pass the frontend port and the token host port serving `/metrics`.
+Add `--native-spec` for a speculative host. Use `--mode json` or
+`--mode stream` to select one transport.
 
 ```sh
 .venv/bin/python -m tests.agent_client --port 9020 --host-port 9010 --model Qwen3-0.6B
@@ -64,7 +90,8 @@ cannot locate an accepted or rejected draft inside a particular call.
 
 The [scripted frontend checks](native.md#private-qwen3-tool-publication-experiment)
 exercise parallel calls, malformed second calls and cancellation with a
-controlled worker. SDK execution and wire validation stay in the harness.
+controlled worker. Keep tool authorization and argument validation in
+the client before execution.
 
 [Pinned Agents SDK release](https://github.com/openai/openai-agents-python/releases/tag/v0.30.0) ·
 [Chat Completions adapter](https://github.com/openai/openai-agents-python/blob/v0.30.0/src/agents/models/openai_chatcompletions.py)

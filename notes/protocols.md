@@ -8,6 +8,17 @@ supports peer pulls during split serving. Each [Rust frontend](../docs/native.md
 [local Rattle index](../docs/local-index.md). Each mode has its own
 worker contract and integration tests.
 
+## Agent turns
+
+The [companion](../native/agent/README.md) uses a separate
+[turn controller](../protocols/agent/src/turn.rt). The
+[CPU replay](../protocols/agent/test_turn.py) includes three calls, two
+steers, Stop, duplicate results, late publication and a fresh turn.
+The checked gate rejects stale generations and duplicate slot completion.
+Rust owns process isolation, provider parsing and binding a result to its
+invocation. Dropping a provider stream revokes local publication rights.
+The server must still retire its own GPU work.
+
 ## Isolated protocol checks
 
 The standalone controllers below have independent Python drivers and

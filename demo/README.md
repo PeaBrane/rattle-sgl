@@ -1,18 +1,57 @@
-# Live chat
+# Rattle Chat
 
-[Rattle Chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) runs NVIDIA
-Nemotron 3 Nano 30B A3B BF16 at `bf77c3174f68ad409e1c2aa60daeb46e32d1c606`.
-[Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) runs
-Qwen3-0.6B BF16 at `c1899de289a04d12100db370d81485cdf75e47ca`.
-Both use pinned safetensors, native Transformers, greedy decoding and
-thinking disabled. Each Space serves one fixed model. Open the Hub page
-for the visitor ticket handoff. The bare app uses the anonymous pool.
+The public Spaces demonstrate chat with the checked Rattle scheduler. The
+repository also provides an independent [LLM serving stack](../README.md#serving-paths)
+and an optional [agent harness CLI](../native/agent/README.md). The CLI can use
+the Rust frontend or another compatible streaming Chat Completions server.
 
-Assistant replies render a Markdown subset as text nodes and fixed DOM
-elements. Bold, emphasis, headings, lists, tables, rules and code can
-update while streaming. Model HTML and links stay inert. Only provider links
-in the separate sources panel are clickable. History retains the original
-text and user messages remain plain text.
+## Try chat in your browser
+
+- [Rattle Chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl) serves
+  NVIDIA Nemotron 3 Nano 30B A3B BF16 at `bf77c3174f68ad409e1c2aa60daeb46e32d1c606`.
+  It offers tools and configurable thinking.
+- [Rattle Chat Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite)
+  serves Qwen3-0.6B BF16 at `c1899de289a04d12100db370d81485cdf75e47ca`.
+  It offers direct chat and can reuse a recent session's authorized KV prefix.
+
+Open the Space on the Hub for the visitor ticket handoff. The direct app
+URL uses the anonymous pool. Both Spaces use pinned safetensors, native
+Transformers and greedy decoding. Each serves one fixed model.
+
+Send a message to stream the answer. Use **Stop** to interrupt the turn or
+open **Engine** to see the current request's measurements. Nemotron's
+**Thinking** selector starts at **Off**. When reasoning text arrives, a
+collapsed **Thinking…** row appears. Expand it during or after generation.
+Waiting for the model or selecting tools has its own status. Only the
+answer enters the next turn's history.
+
+Replies render a Markdown subset as text nodes and fixed DOM elements.
+Model HTML and links stay inert. Only provider links in the separate
+sources panel are clickable. User messages render as plain text.
+
+## Shared harness in the checkout
+
+The live Nemotron release `1a13a1e` includes the thinking controls. The
+shared harness described here is staged in the checkout and awaits hosted
+validation. Lite uses the direct scheduler path.
+
+In the staged Nemotron app, the Gradio gateway starts one `rattle-space`
+harness process per turn. That process shares the turn loop and streaming
+HTTP client with `rattle-agent`, the standalone CLI. It consults a separate
+Rattle controller process and streams generation from the Space inference
+process through a per-turn `127.0.0.1` `/v1/chat/completions` endpoint. The
+endpoint uses a fresh bearer capability passed over the launch pipe. The
+browser uses `/chat` and `/stop`. The inference side retains the visitor's
+ZeroGPU context, scheduler and device worker. An allowlisted tool helper
+receives calls through a private Unix socket.
+
+The Space allows one active turn and one optional planning pass followed
+by an answer pass within the same GPU grant. Browser Stop suppresses
+further updates and asks the harness to cancel. A lookup already authorized
+can still reach its provider. Stop cannot undo a remote action.
+Steering, queued follow-ups and conversation forks are CLI features. See
+the [harness usage and limits](../native/agent/README.md#run) for running
+the CLI independently of the Space.
 
 ## Optional tools on Nemotron
 
@@ -24,7 +63,7 @@ Off survives New chat on the same page. Reloading restores Auto.
 
 1. Nemotron sees the latest question and plans zero to four independent calls
    as a JSON array of string pairs. The Space buffers the plan through EOS.
-2. Python validates the complete list, allowed names, shapes, inputs and
+2. The app validates the complete list, allowed names, shapes, inputs and
    duplicates before any external call. At most one web search or page read
    is allowed. Independent providers run concurrently. Calls for the same
    city share geocoding, and conversions share a dated exchange-rate table.
@@ -65,25 +104,42 @@ are for this [noncommercial demo](https://open-meteo.com/en/terms). Summaries
 adapt Open-Meteo data and [GeoNames](https://www.geonames.org/) locations under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-A malformed or truncated plan cannot start a lookup. The adapter restarts the
-worker at most once in a 35-second grant with fresh model state. The private
-socket carries the new prefill plan. Auto screens some common sensitive
-patterns before web and city lookups. This filter can miss private information.
-Never send secrets. Verify citations, city matches and estimates against the
-separate results panel.
+A malformed or truncated plan cannot start a lookup. The answer gets a
+fresh prefill in the same 35-second grant. Tool validation screens some
+common sensitive patterns before lookups. This filter can miss private
+information. Never send secrets. Verify citations, city matches and
+estimates against the separate results panel.
 
 Provider requests have fixed HTTPS destinations, deadlines, cooldowns and
 response limits. They use no credentials. Stop ends the wait and suppresses
 the answer but cannot retract a query already sent. In-flight network threads
-keep their provider slot until they finish. The parser, tool dispatch, retrieval
-and two-step lifecycle are tested Python code outside the scheduler proof.
+keep their provider slot until they finish. Parsing, retrieval and tool side
+effects are outside the scheduler proof. In the staged harness, the
+[Rattle controller](../protocols/agent/src/turn.rt) checks phase, epoch,
+tool slots and publication permission. The adapters bind real streams and
+tool results to those operations. GPU completion and KV retirement remain
+the inference process's responsibility.
 
 ## Request and trust boundaries
 
 The Gradio Server application accepts one active turn and rejects overlap
 with HTTP 429. The body limit is 32 KiB (288 KiB for file search including
 JSON escaping), the conversation limit is six turns and 4,096 characters,
-and the token limits per model pass are 1,024 in and 128 out.
+and each pass accepts at most 1,024 prompt tokens. Lite allows 128 output
+tokens. Nemotron allows 384 answer tokens and a separate 128-token planner.
+
+Thinking is off by default. Low, Medium and High reserve another 48, 96 or
+192 tokens plus the closing delimiter. The [pinned template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/chat_template.jinja)
+opens the reasoning span. The demo forces token 13 through a scheduler ticket
+at the cap or on early EOS. The actual answer keeps its own cap even if the
+model closes early. The cold scheduler grows to at most 101 logical pages.
+Lite keeps its 80-page backing. The token splitter and limits are application
+code outside the scheduler proof. Only answer text enters browser history.
+
+Both passes share a soft cutoff 28 seconds after the first model token.
+The demo ends reasoning with 10 seconds left on that clock and marks
+time-limited answers. GPU startup, prefill and slow steps can still exhaust
+the 35-second grant. The caps are upper bounds.
 A visitor sends the whole conversation on each request. Random IDs are
 in-memory capabilities for Stop and session continuity. Avoid sensitive
 content. This public demo provides no user authentication or durable history.
@@ -92,7 +148,7 @@ The [checked Rattle scheduler](../notes/scheduler.md) from the original
 serving release (SHA-256 prefix `89d67925`) issues a ticket, token chunk
 and page IDs before each forward. The GPU worker streams output through
 the Spaces SDK and receives plans over a private Unix socket. Only the
-parent communicates with Rattle. Stop can win through the final device
+inference process communicates with the scheduler. Stop can win through the final device
 acknowledgment and export. A finished request rejects late Stop.
 
 Nemotron processes the entire prompt on the first ticket. A single
@@ -111,12 +167,38 @@ return. These integration behaviors are tested. The Rattle proofs cover
 selected scheduler transitions, excluding Python, IPC, GPU kernels and
 platform availability. There is no cross-worker cache service.
 
-The Engine panel shows a snapshot for this turn, including the latest
-scheduler counts and cache reuse at admission. First text is timed in the
-client from submit through visible text, including the visitor handoff and
-GPU wait. The rate uses the server's emitted tokens after the first divided
-by elapsed time between the first and latest emission. Neither measurement
-is a comparison against another engine.
+The Engine panel shows the latest scheduler counts and, on Lite, cache
+reuse at admission. First answer is measured in the browser from submit
+through visible answer text, including visitor handoff, GPU wait, tool
+work and any reasoning. The server rate divides output tokens after the
+first by the time between the first and latest emissions. The output
+count includes enabled reasoning and its delimiter and excludes tool
+planning.
+
+## CPU replay
+
+Run from the repository root. Use the project `.venv` and existing binaries
+from the [scheduler build](../docs/build.md#local-build) and
+[agent controller build](../native/agent/README.md#run). Build the Space
+bridge from `native/agent/Cargo.toml` with `--bin rattle-space`.
+
+```sh
+node --test demo/*.test.mjs
+.venv/bin/python -B -m unittest discover -s demo -p 'test_*.py'
+RATTLE_SPACE_TEST_BINARY="$SPACE_BRIDGE" \
+  RATTLE_AGENT_TEST_BINARY="$CONTROLLER" \
+  RATTLE_CHAT_TEST_BINARY="$BINARY" \
+  .venv/bin/python -B -m unittest demo.test_agent_e2e demo.test_webtool
+```
+
+`SPACE_BRIDGE`, `CONTROLLER` and `BINARY` point to `rattle-space`, the
+Rattle `agent` controller and the `sgl` scheduler, respectively. Replay
+uses real subprocesses and loopback HTTP with a scripted model and a
+simulated visitor grant. It exercises tool result binding, reasoning
+budget, Stop, late ticket retirement and recovery. Set
+`RATTLE_NEMOTRON_TEMPLATE` to the pinned Jinja template for an optional
+rendering check with Jinja2. Hosted model behavior and Hub quota attribution
+require separate checks.
 
 ## Visitor quota and release
 
@@ -144,18 +226,24 @@ Run the release commands from the project root with an already
 authenticated Hub client. Review the allowlisted files from
 `demo.publish.release`, including the model-specific card, and
 verify the current Space head before publishing. The allowlist excludes
-the publisher, tests, logs, server sources and binary. The checked
-release is installed separately through private Space configuration.
+the publisher, tests, logs, inference server sources and scheduler binary.
+The checked scheduler is installed through private Space configuration.
 Verify its digest against the compiler verdict before changing the pin.
 The installation command fills missing parts of this particular release.
 A binary upgrade requires a separately reviewed rotation. Pass
 `--binary` only with a reviewed empty Space and its exact revision.
 
+Nemotron also requires the reviewed Linux x86-64 companion package. Set
+`AGENT_BUNDLE` to its local path. The [release pins](space/artifacts.py)
+cover the entire ZIP and each executable inside it. It contains only the
+`rattle-space` Rust bridge, the checked `agent` turn controller and
+third-party notices. The publisher rejects an unknown package before
+modifying the Space. The runtime checks it again before installation.
+The CLI, server, weights and credentials stay out of this package.
+Lite has no agent dependency.
+
 ```sh
-node --test demo/*.test.mjs
-.venv/bin/python -m unittest discover -s demo -p 'test_*.py'
-RATTLE_CHAT_TEST_BINARY="$BINARY" .venv/bin/python -m unittest demo.test_webtool
-.venv/bin/python demo/publish.py --model nemotron --publish "$REVIEWED_SPACE_SHA"
+.venv/bin/python demo/publish.py --model nemotron --agent-bundle "$AGENT_BUNDLE" --publish "$REVIEWED_SPACE_SHA"
 .venv/bin/python demo/publish.py --space PeaBrane/rattle-sgl-lite --model qwen --publish "$REVIEWED_LITE_SHA"
 .venv/bin/python demo/smoke.py --hf nemotron
 .venv/bin/python demo/smoke.py --hf auto
@@ -163,9 +251,7 @@ RATTLE_CHAT_TEST_BINARY="$BINARY" .venv/bin/python -m unittest demo.test_webtool
 .venv/bin/python demo/smoke.py --lite --hf all
 ```
 
-The scheduler test uses scripted model output and an injected provider.
-Set `RATTLE_NEMOTRON_TEMPLATE` to the pinned Jinja template for an optional
-rendering check with Jinja2. Each hosted tool mode (`auto`, `web_search`, `read_result`,
+Each hosted tool mode (`auto`, `web_search`, `read_result`,
 `calculate`, `search_document`, `weather`, `local_time`) sends one request and
 uses the caller's included GPU quota. Run these separately from offline CI.
 

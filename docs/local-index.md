@@ -1,13 +1,22 @@
 # Native per-frontend routing
 
-Each indexed [native frontend](native.md#run-the-cpu-test) starts its own
-Rattle route process to score GPU and CPU snapshots from its token hosts.
-The concurrent compressed radix tree (CRTC) is the live index in all
-three modes. It charges for queued work, missing pages and CPU restores.
-The optional frontend `--crtc` selects the default snapshot mode. Use
-`--peer` for fixed-cost peer hints or [`--adaptive-routing`](pressure.md)
-for v4 snapshots with measured service costs and optional peer hints.
-[Stock Dynamo](dynamo.md) runs its own router.
+Each indexed [Rust frontend](native.md) starts its own Rattle route process.
+Its concurrent compressed radix tree (CRTC) scores GPU hits, CPU hits and
+queue pressure across a static set of token hosts. A route is a placement
+hint. The selected host revalidates cache use against the full prompt.
+[Stock Dynamo](dynamo.md) uses its own router.
+
+| Frontend mode | Polls | Placement |
+| --- | --- | --- |
+| Default indexed mode or `--crtc` | `/routing/v2` | Local GPU and CPU credit with fixed costs |
+| `--peer` | `/routing/v3` | Local credit and optional peer pulls with fixed costs |
+| `--adaptive-routing` | `/routing/v4` | Measured service costs when all eligible hosts are warm, with optional peer pulls |
+
+Pass `--route-epoch N` to every token host. Use the
+[`--adaptive-routing` host flag](pressure.md#learning-when-to-reuse) to
+collect service samples for v4. To use v3 or enable peer pulls in v4,
+run compatible [peer hosts](hicache.md#peer-kv-pulls) with matching
+nonzero domains.
 
 Start two [device workers](device.md) with the same model, tokenizer,
 page width and KV semantics. Build `ROUTE` with the
@@ -25,22 +34,22 @@ Give a replacement host a strictly larger positive u64 epoch at the same
 port. Assign a unique positive u32 instance to each frontend launch for
 the lifetime of these hosts. The private worker ID combines that instance
 with a checked u32 per-lookup counter. Abandon unused IDs after cancellation.
-Send any public abort to the original frontend. It posts the full token
-array once and closes the generation socket on Stop. The host rechecks
-radix lineage at admission and matches CPU images by exact token vector.
+Send a client abort to the frontend handling that stream. It posts the
+full token array once and closes the token socket on Stop.
 
 ## Snapshot contract
 
-`GET /routing` is the legacy diagnostic endpoint. All snapshot endpoints
-are private and require `--route-epoch`. An enabled host samples active
-plus waiting requests, acknowledged GPU edges and retained CPU images
-in one reactor turn. Its v1 JSON array is
+`GET /routing` is the legacy v1 diagnostic endpoint. An enabled host
+samples active plus waiting requests, acknowledged GPU edges and retained
+CPU images in one reactor turn. Its v1 JSON array is
 `[1,16,epoch,sequence,pressure,gpu_count,cpu_count,...gpu_keys,...cpu_keys]`.
 
 The default CRTC mode polls `GET /routing/v2`. It returns
 `[2,16,epoch,sequence,pressure,gpu_count,cpu_count,...pairs]`, one
 `parent_key,key` pair per page with the GPU group first. Order within
-each group is arbitrary. All versions use the same sequence counter.
+each group is arbitrary. [V3](#peer-routing) adds a domain. V4 keeps
+that field and adds five [service estimates](pressure.md#learning-when-to-reuse)
+in microseconds before the pairs. All versions use the same sequence counter.
 Every sample increments the sequence. Drain, request-ID exhaustion and
 snapshot sequence exhaustion return 503. HiCache hashes each CPU prefix
 once on publication and removes it on eviction. GPU credit takes
@@ -129,6 +138,7 @@ closed and requires a fresh frontend instance.
 ```sh
 .venv/bin/python -B -m protocols.route.test_index "$ROUTE"
 .venv/bin/python -B -m tests.crtc "$ROUTE"
+.venv/bin/python -B -m tests.adaptive_route "$ROUTE"
 .venv/bin/python -B -m tests.local_index "$BINARY" "$ROUTE"
 .venv/bin/python -B -m tests.local_index "$BINARY" "$ROUTE" --frontend "$FRONTEND"
 ```
@@ -148,8 +158,7 @@ and recovery, and suppression of retry after a midstream device failure.
 `modesNative6` passed the native fixture and indexed tool-call test.
 `modesRoute6` used an independent incremental-event replay with 2,048
 routing choices, 534 dropped updates and 667 detected gaps. The live
-snapshot poller reconciles by replacing a whole snapshot. These records
-cover controlled routing workloads from before peer pulls. The
+snapshot poller reconciles by replacing a whole snapshot. The
 [peer fixture](../tests/peer_cache.py) checks routing hints with static
 workers, bounded imports, and local fallback. A three-worker case
 checks that a cold replica fetching 63 remote pages cannot outrank an

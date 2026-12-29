@@ -1,24 +1,26 @@
-# Greedy speculative decoding in the native reactor
+# Greedy n-gram speculative decoding
 
-The opt-in `--serve-spec` mode uses the same HTTP loop, FIFO admission,
-prefix cache, page reservations and request IDs as `--serve`. A single
-packed device can verify up to eight live requests together. The native
-host owns proposals, page tables, launch tickets, cleanup, stop decisions
-and SSE publication. The [Rust worker](device.md) packs the target
-positions, launches the PyTorch model and fences CUDA suffix clearing.
-The [standalone verifier](../protocols/spec/) remains a differential oracle.
+`--serve-spec` uses repeated token sequences in the request itself as
+drafts. It verifies them with the target model on one GPU and can batch
+up to eight rows. The host owns proposals, launch tickets, cleanup grants
+and SSE publication. The [Rust executor](device.md) packs target positions,
+runs the model and fences CUDA suffix clearing on one forward/cleanup
+socket. The served layout is greedy Qwen3-0.6B. Split serving, HiCache,
+TP, grammar constraints, draft models and DFlash are outside this mode.
 
 ## Run and check
 
-Build the [checked host](build.md) as `./sgl`. There is no second
-scheduler subprocess. Build [`DEVICE`](device.md) and run from the project root.
+Set `BINARY` to the [checked host](build.md#local-build) and build
+[`DEVICE`](device.md#cpu-quick-start). Run from the project root.
+The regression starts its own test workers. Start the second command
+for the interactive request below.
 
 ```bash
-.venv/bin/python -B -m tests.spec_reactor --binary ./sgl
+.venv/bin/python -B -m tests.spec_reactor --binary "$BINARY"
 "$DEVICE" --mode spec --model mock --port 9101
 ```
 
-In another terminal run `./sgl --serve-spec 9100 9101`. Both sockets bind
+In another terminal run `"$BINARY" --serve-spec 9100 9101`. Both sockets bind
 to loopback. The device port must be trusted and dedicated to one host.
 For example, submit a repeated prompt through the private token API.
 
@@ -34,23 +36,28 @@ After the first speculative grant, metrics include `spec_rounds` and
 `spec_proposed` for granted proposals including cancelled requests,
 `spec_accepted` for committed drafts and `spec_rescrubs` for late stops.
 
-The [CPU test](../tests/spec_reactor.py) holds device replies across
-cancellation, injects stale and mixed receipts, inspects mock page
-contents, scripts target predictions and exercises actual loopback SSE.
-A separate mock-worker run compares complete causal checksums on cold,
-warm and concurrent requests. For a separate real GPU check use a local
-BF16 Qwen3-0.6B checkpoint and the GPU test environment.
+The [CPU test](../tests/spec_reactor.py) holds replies across cancellation,
+injects stale and mixed receipts, inspects mock page contents and drives
+loopback SSE. Its mock-worker runs compare complete causal checksums on
+cold, warm and concurrent requests. The
+[standalone verifier](../protocols/spec/) is a separate differential oracle.
+For the GPU check, use a local BF16 Qwen3-0.6B checkpoint and the
+[model test dependencies](device.md#qwen3-06b-on-linux).
 
 ```bash
-.venv/bin/python -B -m tests.spec_reactor --binary ./sgl --model "$MODEL_DIR"
+.venv/bin/python -B -m tests.spec_reactor --binary "$BINARY" --model "$MODEL"
 ```
 
-That option compares cold and warm greedy sequences with Transformers.
-The worker warms prefill, decode and multi-position predictions before
-signalling readiness. The test holds a synchronized cleanup receipt on a
-mixed batch, sends Stop, inspects the GPU tensors after both cleanup grants
-and repeats the original request. The CPU worker separately exercises
-malformed replies. Neither test measures throughput.
+The GPU trace uses the [Python reference adapter](../serving/spec_device.py)
+and compares cold and warm sequences with Transformers. The adapter warms
+prefill, decode and multi-position predictions before readiness. The test
+holds a synchronized cleanup receipt on a mixed batch, sends Stop,
+inspects the GPU tensors after both cleanup grants and repeats the
+request. To compare the Rust executor and reference adapter, use
+[device parity](device.md#reproduce-the-checks) with `--mode spec`.
+These are correctness checks.
+
+### Recorded one-L4 result
 
 On one L4, `modesSpec6` matched all 12 greedy Qwen3-0.6B IDs from eager
 Transformers on a repetitive prompt, cold, warm and after recovery. The
@@ -124,6 +131,3 @@ completion. The worker, transport, PyTorch and GPU kernels are trusted.
 Progress assumes fair service and timely, correct device responses.
 A stalled or broken link fails the instance closed. Start a fresh host
 and pool after failure. A timeout never grants permission to reuse KV.
-
-This mode is single-device, greedy and specific to the Qwen3-0.6B token
-layout. It has no PD, HiCache, TP, grammar, draft-model or DFlash integration.

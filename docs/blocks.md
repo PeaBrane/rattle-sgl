@@ -1,15 +1,23 @@
 # GPU architecture tests
 
 These tests run individual layers with seeded weights at the listed widths.
-They pass proxy token IDs back to the checked scheduler. They do not load
-checkpoints or measure chat quality, throughput or full-model memory use.
+They pass proxy token IDs back to the checked scheduler. The records cover
+the listed shapes and workloads. Full checkpoint loading, chat quality,
+throughput and full-model memory use require separate evidence.
 The Python driver binds tensors and reports quiescence after synchronization.
 Rattle checks local decisions on tickets and ownership. The bindings, model
 configuration, CUDA code and numerical references are trusted.
 
+See the [hybrid TP2 test](hybrid-lab.md) for an integrated seeded slice with
+Mamba2, GQA and MoE on two GPUs, and [native TP2](tp_native.md) for the
+two-rank serving path that uses this fixture. The [Qwen3-0.6B worker](device.md#qwen3-06b-on-linux)
+and [split serving tests](disagg.md) have separate real-checkpoint results.
+
 Use a fresh output directory and the checked Linux binaries alongside their
-matching verdicts. The one-GPU modes use one L4. The MoE and EP modes need two L4s
-and the separate [rank controller](ranks.md). All use SGLang 0.5.6.post2,
+matching verdicts. Build `ranks`, `delta` and `dsa` with the [protocol build](build.md#local-build)
+and set `RANKS`, `DELTA` and `DSA` to their executable paths. The MoE and EP
+modes use the [rank controller](ranks.md). Those two modes and `mla-split`
+use two L4s. The other commands use one. All use SGLang 0.5.6.post2,
 Torch 2.9.1 and FlashInfer 0.5.3 on the worker.
 
 ```sh
@@ -24,8 +32,9 @@ modal run tools/validate.py --mode delta --binary "$BINARY" --controller "$DELTA
 modal run tools/validate.py --mode dsa --binary "$BINARY" --controller "$DSA" --out results/dsa
 ```
 
-Build the `delta` and `dsa` executables with the [protocol build](build.md).
-The split MLA test also uses two L4s.
+Keep `inputs.json`, `receipt.json` and the test reports together. A kernel
+claim needs the matching launch checks in the fixture's report. The reports
+below identify which operators and shapes each run observed.
 
 ## Projected MLA
 

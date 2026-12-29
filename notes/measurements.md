@@ -1,4 +1,12 @@
-# Qwen3-0.6B measurements on a single L4
+# Qwen3-0.6B measurements and CPU diagnostics
+
+The current [single-L4 benchmark procedures](../docs/benchmark.md) cover
+warm-prefix HTTP completions in aggregate serving mode. The controlled
+[eight-token extraction](#eight-token-support-ticket-extraction)
+used the Python device worker behind the checked host and Rust frontend.
+The Rust executor pilot below has a separate build and workload. For
+multi-GPU and multi-process reuse and cancellation checks, see the
+[serving evidence](protocols.md#peer-and-split-reuse-checks).
 
 ## Native executor concurrency pilot
 
@@ -60,9 +68,10 @@ between-request checks. Ratios are medians of paired ratios. The intervals
 invert two-sided sign tests across pairs on this machine. The eight
 SGLang/SGLang control pairs had median rate ratio 1.001. Comparison
 medians were 1.298 with SGLang first and 1.292 with Rattle first.
-All pairs counted. This measures short structured output with a warm
-prefix. It does not establish performance for free-form chat, streaming,
-concurrent clients or the split server.
+All pairs counted. The [benchmark procedure](../docs/benchmark.md#native-warm-prefix-completions)
+describes the output, cache and control checks for this warm structured
+workload. Free-form chat, streaming, concurrent clients and split serving
+require their own measurements.
 
 The first extraction run (`retireExtract1`) stopped on a lost connection
 at the first baseline request of pair `ab-05`. The connection had been

@@ -26,7 +26,7 @@ the full prompt over the private token wire. The Rattle hosts retain the
 cache grants and request lifecycle. See [peer routing](local-index.md#peer-routing).
 The legacy cache-flush endpoint and cancellation fence header are retired.
 See the [host's Stop and retirement contract](reactor.md#decisions-and-assumptions)
-and the [Agents SDK example](agents.md) for private tool use.
+and the [agent guide](agents.md) for the independent CLI and Agents SDK examples.
 
 For remote validation use [the build guide](build.md) and a new output
 directory per run. The split case uses two GPUs. Each other GPU check

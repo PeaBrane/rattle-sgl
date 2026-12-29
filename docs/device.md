@@ -1,46 +1,54 @@
 # Native device worker
 
-The [Rattle host](reactor.md) grants work and controls each request.
-`sgl-executor` accepts one host on loopback and owns the device protocol,
-physical batch layouts, stream completion and KV movement. The device
-links use trusted loopback. [Peer KV](hicache.md#peer-kv-pulls) adds a
-separate TCP listener for raw KV on an isolated private network.
+The [Rattle token host](reactor.md) schedules requests and grants access to
+logical KV pages. `sgl-executor` is its Rust device process. It packs batches,
+runs the model, moves KV and acknowledges completion only after the
+required device fence. The real-model path embeds a
+[PyTorch Qwen3-0.6B plugin](../serving/qwen.py).
+
+Choose a worker topology below. Each executor session pairs with one
+host over trusted loopback. Peer modes also expose a separate private TCP
+listener for raw KV.
 
 ## CPU quick start
 
-Build from the repository root with Rust 1.90 or later. Set `BINARY` to the
-[checked host](build.md). The default executor has a causal checksum model
-and no Python, CUDA or NIXL dependency.
+From the repository root, build with Rust 1.90 or later and set `BINARY` to
+the [checked host](build.md#local-build). The checksum worker needs no
+Python, CUDA or NIXL. The optional regression uses the project's Python
+environment to start the host and worker itself.
 
 ```sh
 cargo build --release --locked --manifest-path native/executor/Cargo.toml
 DEVICE=native/executor/target/release/sgl-executor
 .venv/bin/python -B -m tests.native_device "$BINARY" "$DEVICE"
-"$DEVICE" --mode compute --model mock --port 9011
 ```
 
-In another terminal start `"$BINARY" --serve 9010 9011`. Pass the host-facing
-ports after the HTTP port in the order below. Restart the host and all
-paired processes after drain or failure.
+Run `"$DEVICE" --mode compute --model mock --port 9011` in one terminal,
+then `"$BINARY" --serve 9010 9011` in another. Send a request with the
+[token API quick start](reactor.md#run-on-linux). For other modes,
+pass the host-facing ports from the `DEVICE` banner after the token
+HTTP port, in the order below. Restart the pair or group with fresh pools
+after drain or failure.
 
 | Mode | Host flag | Port order | Real model |
 | --- | --- | --- | --- |
 | compute | `--serve` | forward | One GPU |
 | [tier](hicache.md) | `--serve-hicache` | forward, spill, restore | One GPU and pinned host memory |
-| [spec](spec-native.md) | `--serve-spec` | forward and scrub | One GPU |
+| [spec](spec-native.md) | `--serve-spec` | One shared forward and scrub port | One GPU |
 | [pd](disagg.md) | `--serve-pd` (lazy), `--serve-pd-eager` (eager) | prefill, decode, forward copy, reverse copy | Two GPUs in one process with NIXL |
 | [peer](hicache.md#peer-kv-pulls) | `--serve-peer` with `--route-epoch` and `--peer-domain` | forward, spill, restore, pull, export | One GPU and pinned host memory per replica |
-| [prefill + decode](disagg.md#cross-process-peer-hicache) | `--serve-split-peer` with `--route-epoch` and `--peer-domain` | seven prefill ports, then decode forward, spill and restore | Separate single-GPU processes on one host, each with HiCache |
+| [prefill + decode](disagg.md#cross-process-peer-hicache) | `--serve-split-peer` with `--route-epoch` and `--peer-domain` | Seven prefill ports, then decode forward, spill and restore | Two GPUs in separate processes on one host, each with HiCache |
 
-Peer mode also requires `--peer-listen IP:PORT` on the executor.
-Configure donors with `--peer HOSTPORT=IP:PORT`.
-[TP2](tp_native.md) uses its own rank worker.
+Both `peer` and `prefill` require `--peer-listen IP:PORT`. Configure any
+donors with `--peer HOSTPORT=IP:PORT`. The split worker's private transfer
+port goes to `prefill --decode-port`, outside the host port list.
+[TP2](tp_native.md) uses a separate rank fixture.
 
 ## Qwen3-0.6B on Linux
 
-Use a local BF16 checkpoint and the same Python environment for building
-and running. The [model](../serving/qwen.py) needs PyTorch, FlashInfer and
-safetensors. Tests also need Transformers. An embedded interpreter must
+Set `MODEL` to a local BF16 Qwen3-0.6B checkpoint. Build and run with the
+same Python environment containing PyTorch, FlashInfer and safetensors.
+Model parity tests also need Transformers. The embedded interpreter must
 find both the project and its packages. Use only trusted import directories.
 
 ```sh
@@ -54,10 +62,11 @@ DEVICE=native/executor/target/release/sgl-executor
 The build needs a shared libpython matching that interpreter. If its
 reported library path points to a build machine, pass the real directory
 with `RUSTFLAGS="-L native=/path/to/lib"` and include it on the dynamic
-loader path at runtime. For PD, replace `--features gpu` with
-`--features nixl` and use the [NIXL setup](../native/transfer/README.md).
-After the executor prints its port, start the host as in the CPU quick start.
-The Python reference workers remain available for migration tests.
+loader path at runtime. For single-process PD, build with `--features nixl`
+and follow the [NIXL setup](../native/transfer/README.md). The two-process
+split worker uses the GPU feature and [host-staged TCP](disagg.md#cross-process-peer-hicache).
+Start the host after the executor prints its port. The host listens for
+generation once the device reports ready.
 
 ## Who owns a batch
 

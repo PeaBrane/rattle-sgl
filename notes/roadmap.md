@@ -1,4 +1,11 @@
-# Roadmap for verified online serving
+# Roadmap for the server and agent harness
+
+The [serving stack](../README.md#serving-paths) and [agent CLI](../native/agent/README.md)
+can run separately. They connect through streaming Chat Completions.
+The server owns the lifetime of each request and its KV pages. The agent
+owns the conversation, tool calls and which attempt may publish. Each
+component has its own checked transitions and integration tests. A proof
+connecting their histories across HTTP remains open.
 
 The [public chat](https://huggingface.co/spaces/PeaBrane/rattle-sgl)
 runs Nemotron 3 Nano 30B on shared ZeroGPU with a single active turn.
@@ -14,7 +21,7 @@ The Rust dialect connects the formal decisions to the registry and pool.
 The [Dynamo Rust frontend](../docs/native.md) adds HTTP, tokenization and
 OpenEngine gRPC to that executable. Torch and FlashInfer own the GPU kernels and
 device buffers. The [scheduler contracts](scheduler.md) and
-[five protocol controllers](protocols.md) cover specific transitions.
+[protocol controllers](protocols.md) cover specific transitions.
 The [upstream review](upstream.md) records design choices and potential
 native transport libraries.
 
@@ -64,7 +71,7 @@ expert layers on two GPUs.
 These configurations have separate evidence. Combining them safely and
 moving more of the service into checked Rattle remain open.
 
-The following are longer-term targets.
+The sections below distinguish demonstrated configurations from open extensions.
 
 ## 1. Single-device serving and hybrid state
 

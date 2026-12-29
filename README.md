@@ -1,9 +1,25 @@
 # rattle-sgl
 
-We're building a high-performance LLM inference engine with a serving
-control plane formally verified in Rattle and AnTT. We choose what to
-verify by asking which decisions can break another request. The goal
-is for the running server to make those decisions through checked code.
+**A full-stack LLM server and an independent agent harness.** Run either
+on its own, or connect them over streaming OpenAI Chat Completions.
+
+[Chat with Nemotron 3 Nano 30B](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
+[Qwen3-0.6B Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite) ·
+[Documentation](docs/README.md) · [Build on Linux](docs/build.md) · [Run the CLI](native/agent/README.md)
+
+| Start here | What you can do |
+| --- | --- |
+| [Serve a model](docs/native.md#run-one-model) | Put an HTTP/SSE or OpenEngine gRPC frontend in front of a Rattle scheduler and a separate model worker. Start with the [CPU walkthrough](#stream-a-request-on-linux) or [Qwen3 on a GPU](docs/device.md). |
+| [Use the agent](native/agent/README.md) | Point `rattle-agent` at this server or another compatible endpoint. Stream answers, run calculator calls, steer a turn, queue a follow-up or fork a conversation. [Other agent clients](docs/agents.md) can use the same server. |
+| [Split the work](docs/disagg.md#cross-process-peer-hicache) | Run prefill and decode in separate GPU processes. Reuse local and peer CPU caches, transfer the missing pages and compute the remaining suffix. |
+| [Route across replicas](docs/local-index.md) | Give each frontend its own KV index, or [register a worker with Dynamo](docs/dynamo.md). Workers revalidate cached prefixes. |
+
+## Why verify serving decisions?
+
+Our goal is a high-performance inference server with a formally verified
+control plane. We use Rattle and AnTT where a decision can affect another
+request. The same principle applies to an agent deciding whether a tool
+result still belongs to the active turn.
 
 Consider a user pressing **Stop** while the GPU is writing a KV page.
 The server must stop committing output immediately. The outstanding
@@ -11,55 +27,27 @@ kernel or transfer still owns the page. Giving it to another request
 before the last write completes can corrupt that request's answer.
 Cancellation and physical retirement need separate transitions.
 
-**Our central verification goal is to connect those transitions.** Follow
-one request from admission through scheduling and issue, then cancel it
-and let the worker report completion late. Each step in the actual server
-should establish the next step's preconditions while preserving the same
-ownership invariant. A stale completion must leave a successor untouched.
-Once all users of the allocation finish, the matching completion should
-retire the request exactly once, assuming fair service and eventual delivery.
+We want each step in the running server to establish the next step's
+preconditions, from admission to the last page release. A late receipt
+must leave a successor untouched. In the agent, a correction must prevent
+the old stream from publishing new text, even if the provider keeps sending it.
 
-The running server uses [checked dispatch](src/row.rt) and a
-[shared Stop and completion path](src/stream_gate.rt). An
-[AnTT proof](proofs/History.antt) composes those decisions over a single
-request's history. Once stopped, it cannot commit new output. A
-[second proof](src/peer_trace.rt) covers a peer that pins the same prefix
-and writes its own page while cancellation is in flight. A duplicate
-receipt cannot spend that peer's ticket.
+| Boundary | What is checked | What still depends on the caller |
+| --- | --- | --- |
+| [Server](notes/scheduler.md) | [Dispatch](src/row.rt), [Stop and completion](src/stream_gate.rt), [single-request histories](proofs/History.antt) and [selected overlapping page owners](proofs/Shared.antt). | Correct row and page identity, truthful completion fences and bookkeeping across arbitrary interleavings. |
+| [Agent](protocols/agent/src/turn.rt) | Turn phase, generation, pending tool slots and permission to publish or dispatch. | Rust binds HTTP streams and tool replies to the right turn, parses untrusted data and enforces deadlines. A local Stop cannot undo an external action. |
 
-The [shared ownership contracts](proofs/Shared.antt) connect prefix grants,
-growth and late release for two overlapping tables. See [admission and
-routing under pressure](docs/pressure.md) for the assumptions, the opt-in
-one-request bypass and the adaptive local, peer and split policies.
-
-The [caller obligations](notes/scheduler.md) still matter. The event loop
-must select the right row, supply truthful completion fences, apply each
-decision once and maintain the cache. The full concurrent server remains
-an open proof target.
-
-That distinction shapes our work on admission and scheduling, asynchronous
-request lifetimes, KV ownership, distributed handoffs, speculative commit
-and routing. Keeping models in Python and PyTorch lets us reuse the model
-ecosystem, GPU kernels, communication libraries and profiling tools.
-
-| Evidence | Scope today |
-| --- | --- |
-| [Proved transitions](notes/scheduler.md) | Admission and pin accounting on real page tables, ticket resolution, chunk progress and selected [protocol decisions](notes/protocols.md). |
-| [Tested integration](docs/reactor.md) | HTTP/SSE scheduling, cancellation, stale replies and drain. Other serving modes have separate tests. |
-| Assumptions | The caller supplies coherent state and truthful completion fences. Progress needs fair service and terminating device work. |
-| Open goals | Composition over the whole control plane and competitive [end-to-end performance](notes/measurements.md). Model quality, foreign code, transports and GPU kernels are outside the proof. |
+The proofs cover each component separately. End-to-end progress
+requires fair service and eventual completion or confirmed safe failure.
+[CPU replays](docs/build.md#continuous-integration) test the integration.
+Model behavior, transport and GPU kernels remain outside the proofs.
 
 ## Try it
 
-[Chat with Nemotron 3 Nano 30B](https://huggingface.co/spaces/PeaBrane/rattle-sgl) ·
-[Qwen3-0.6B Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite)
-
-The [Spaces](demo/README.md) use a separate chat adapter, a checked scheduler
-and Transformers on shared ZeroGPU. Nemotron starts with [Auto tools](demo/README.md#optional-tools-on-nemotron)
-for search, reading a result, calculations, exchange rates, weather and local time.
-File questions require explicit selection.
-It rebuilds model state on each pass. Lite can reuse Qwen KV pages. Quota
-and availability vary.
+The [public Spaces](demo/README.md) use a checked scheduler and Transformers
+on shared ZeroGPU. Nemotron offers [Auto tools](demo/README.md#optional-tools-on-nemotron)
+and optional thinking. It rebuilds model state on each pass. Lite can reuse
+Qwen KV pages. Quota and availability vary.
 
 ### Stream a request on Linux
 
@@ -84,13 +72,33 @@ has no authentication. For real chat, use the [Qwen3-0.6B device worker](docs/de
 and add the [Rust frontend](docs/native.md). See [migration notes](docs/http.md)
 for changes from the retired Python server.
 
+### Connect the companion to an existing model
+
+With the [pinned Rattle toolchain](docs/build.md#prepare-the-toolchain),
+set `RATTLE` to its checkout, `BASE_URL` to a streaming Chat Completions
+base URL ending in `/v1`, and `MODEL` to the served name. For the
+[local frontend](docs/native.md#run-one-model), these are
+`http://127.0.0.1:9020/v1` and `Qwen3-0.6B`.
+
+```sh
+out=$(mktemp -d)
+tools/build_protocols.sh "$RATTLE" "$out/controller" agent
+cargo run --locked --manifest-path native/agent/Cargo.toml --bin rattle-agent -- \
+  --controller "$out/controller/agent" --base-url "$BASE_URL" --model "$MODEL" \
+  --max-tokens 128 --no-tools
+```
+
+Send a prompt. While it streams, try `/steer Answer in one sentence` or
+`/stop`. Once idle, use `/fork short` to try a different follow-up.
+See the [CLI guide](native/agent/README.md) for calculator calls and authentication.
+
 ## Serving paths
 
 | Path | What runs |
 | --- | --- |
 | [Token host](docs/reactor.md) | One Rattle executable owns the HTTP event loop, admission, batching, dispatch, cancellation and KV page lifetimes. |
 | [Device worker](docs/device.md) | Rust handles the device protocol, packed batches, stream fences, host copies, speculative cleanup and optional NIXL transfers. |
-| [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through an external agent harness. |
+| [Rust frontend](docs/native.md) | Dynamo libraries provide HTTP, SSE, OpenEngine gRPC, templates and tokenization. Optional [Qwen tool calls](docs/agents.md) run through the companion or a third-party harness. |
 | [Dynamo worker](docs/dynamo.md) | Native Rust registration and [KV publication](docs/kv-events.md) use the same [token transport](native/host/client.rs). |
 | [Mini-Dynamo](docs/local-index.md) | Each indexed frontend uses one concurrent compressed radix tree to score GPU and CPU hits against queue pressure. Workers revalidate the prefix. |
 | [Split serving](docs/disagg.md) | Decode keeps completed pages by default. A short append can run locally. A longer extension pulls missing history to prefill and sends back the new KV. |
@@ -98,13 +106,14 @@ for changes from the retired Python server.
 | [Speculation](docs/spec-native.md) | Batched n-gram proposals with rollback and cleanup before publication. |
 | [Two ranks](docs/tp_native.md) | Coordinated launch and retirement on a synthetic hybrid fixture. |
 
-The [checked dispatch function](src/schedule.rt) selects the next action for
-each row in the shared request loop. With [`--serve-split-peer`](docs/disagg.md#cross-process-peer-hicache),
-one scheduler coordinates separate prefill and decode processes. Each
-has a host cache. Decode can restore its own pages and handle short appends.
-For longer prompts, prefill can reuse local or peer pages, compute the
-suffix and hand the new KV to decode. Optional writebacks can finish after
-the response while the scheduler retains their page pins.
+See [admission under pressure](docs/pressure.md) for FIFO and the optional
+work limit on requests that can bypass a blocked head.
+
+For example, in [split mode with peer caches](docs/disagg.md#cross-process-peer-hicache),
+the [scheduler](src/schedule.rt) can finish a response while optional
+writebacks are still running. It keeps the relevant page pins until
+the copies complete.
+
 The native worker embeds a Python/PyTorch
 model for weights, tensors, CUDA graphs and forward execution. Python device
 adapters remain as comparison implementations. The [hybrid TP2](docs/hybrid-lab.md),
@@ -120,7 +129,7 @@ generating 16 or 32 tokens. All 800 responses matched the expected text.
 The largest throughput difference coincided with noisy baseline repeats.
 We need more pairs to establish a speedup.
 
-On one L4, an earlier build served **1.29× the request rate of SGLang
+On one L4, an earlier build with the Python device worker served **1.29× the request rate of SGLang
 0.5.6.post2** for a single client extracting eight-digit order numbers.
 Both engines produced the correct eight tokens for all 768 synthetic
 messages. Each non-streaming request sent token IDs and reused a 384-token

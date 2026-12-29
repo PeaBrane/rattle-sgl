@@ -1,4 +1,8 @@
-# Build and check the scheduler
+# Build the server and agent controllers
+
+Use the [local build](#local-build) for the server. The [agent CLI](../native/agent/README.md)
+needs only the `agent` controller and a streaming Chat Completions endpoint.
+You can build it without the server, CUDA or model weights.
 
 ## Continuous integration
 
@@ -14,8 +18,10 @@ in the Actions log.
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated
   visitor handshake, disconnects, recovery and the release allowlist.
   They cannot establish live visitor quota attribution.
-* The end-to-end job verifies the host and all seven standalone protocol
-  binaries against their Rattle verdicts. It checks speculative batch
+* The end-to-end job verifies the host and all eight standalone protocol
+  binaries against their Rattle verdicts. It also runs the agent CLI and
+  Space bridge against loopback providers, including Stop, steering,
+  late replies and tool failures. It checks speculative batch
   settlement and joint KV/recurrent checkpoint recovery on CPU.
   It exercises the scheduler and loopback HTTP server, holds real CPU
   worker replies across Stop, compares four executor modes against their
@@ -41,8 +47,9 @@ Nightly at 09:23 UTC and on manual dispatch, the same workflow adds
 96 seeds starting at 96 times the workflow run number, an independent
 prefill/decode diagnostic replay, and the [stock Dynamo test](dynamo.md#build-and-verify-on-linux)
 with a mock device. A parallel job runs all [scheduler mutations](#replay-negative-controls)
-and rechecks the restored binary. The routing cleanup mutation runs on
-every build.
+and rechecks the restored binary. The checked job also breaks routing cleanup and the
+agent generation check on each run. Both changes must fail their
+specific proof goals.
 
 On a fresh Ubuntu 24.04 x86-64 runner with AVX2, Git, curl, rustup, uv,
 Python 3.12, musl-tools and zstd, reproduce the scheduler and mock tests
@@ -74,7 +81,7 @@ files beside the executables for validation.
 RATTLE=/path/to/rattle-checkout
 run=$(mktemp -d)
 CONTROLLERS="$run/controllers"
-tools/build_protocols.sh "$RATTLE" "$CONTROLLERS" pd hicache spec route ranks delta dsa
+tools/build_protocols.sh "$RATTLE" "$CONTROLLERS" pd hicache spec route ranks delta dsa agent
 (cd "$CONTROLLERS" && sha256sum -c protocols.sha256)
 ```
 
@@ -185,6 +192,8 @@ syntax error, wrong goal or unexpected success fails the run.
 
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
+| Leave single-bypass credit available | `backfill-pick` | `returns-clause-spent` |
+| Undercharge a bypass by the decode work | `backfill-metered` | `returns-clause-debit` |
 | Ignore the detached spill row identity | `tier_gate-writeback` | `returns-clause-fenced` |
 | Restore through the last token on decode | `tier_gate-onboard` | `returns-clause-accepted` |
 | Allow short local append after a P chunk | `schedule-plan` | `returns-clause-append` |

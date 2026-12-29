@@ -1,39 +1,45 @@
-# Two-GPU Qwen prefill and decode
+# Disaggregated prefill and decode
+
+One [Rattle host](reactor.md) coordinates prefill and decode on two GPUs
+on the same machine. In the lazy modes, decode owns the published GPU
+prefix. Short warm appends can run on decode. Longer appends bring the
+missing history to prefill and transfer new KV back to decode.
+
+| Host mode | Worker topology | KV transfer and cache |
+| --- | --- | --- |
+| `--serve-pd` | One two-GPU executor | NIXL with on-demand reverse copies |
+| `--serve-pd-eager` | One two-GPU executor | NIXL with eager reverse mirroring |
+| [`--serve-split-peer`](#cross-process-peer-hicache) | Separate prefill and decode executors, one GPU each | Host-staged loopback TCP, a CPU cache per executor and optional peer imports |
+
+The CPU checksum worker can exercise either topology. Recorded GPU
+checks used BF16 Qwen3-0.6B on two L4s.
 
 ## Integrated host
 
-Run [the checked Linux binary](build.md) and one replaceable
-[native device worker](device.md) on an isolated machine.
-The Rattle process owns the same HTTP registry, admission queue, reservations,
-radix tree, streaming limits and cancellation decisions as the
-[aggregate server](reactor.md). The plugin prints four loopback ports.
-Pass them in order. Use `mock` instead of a local Qwen3-0.6B model
-directory for two separate checksum stores.
+For the single-executor mode, start the [device worker](device.md) first.
+Pass the four ports from its `DEVICE` banner to the
+[checked Linux host](build.md#local-build) in the printed order. Set
+`MODEL=mock` for two independent checksum stores.
 
 ```sh
 "$DEVICE" --mode pd --model "$MODEL"
 "$BINARY" --serve-pd 9010 "$P" "$D" "$PD" "$DP"
 ```
 
-The four independent links serve prefill on GPU 0, decode on GPU 1,
+The four links serve prefill on visible GPU 0, decode on visible GPU 1,
 copies to GPU 1 and copies to GPU 0. Each can have one outstanding
-batch. The host can admit a new request while another lane is busy.
-The default `--serve-pd` copies decode history back to prefill on demand.
-Use `--serve-pd-eager` with the same ports to mirror every completed decode
-page before publishing it.
-Build `DEVICE` with [NIXL](../native/transfer/README.md) for real inference.
-A Rust adapter registers both GPU pools with one UCX agent. It coalesces
-adjacent physical slots and copies every KV plane for the requested
-intervals. One mutex orders the two transfer directions. Independent
-forward lanes can run during a copy. Decode graphs are captured before
-concurrent service. A device fault requires restarting the entire
-instance with fresh pools.
+batch. For real inference, build `DEVICE` with
+[`--features nixl`](../native/transfer/README.md) and set `MODEL` to a
+local BF16 Qwen3-0.6B checkpoint. A Rust adapter registers both GPU
+pools with one UCX agent, coalesces adjacent physical slots and copies
+all KV planes for each granted interval. One mutex orders transfers in
+both directions. Independent forward lanes can issue during a copy.
+The worker captures decode graphs before service.
 
-Use a matching host and plugin. In the current private wire version
-each lane returns `RDY3` and the same 16-byte worker incarnation.
+Each lane returns `RDY3` and the same 16-byte worker incarnation.
 Different identities fail startup before the HTTP listener opens.
-This catches accidental mixing of worker ports. It provides no peer
-authentication. Run all processes on trusted loopback.
+Keep the links on trusted loopback. After a device fault, restart the
+host and worker with fresh pools.
 
 | Acknowledged operation | Next step in lazy split serving |
 | --- | --- |
@@ -42,13 +48,12 @@ authentication. Run all processes on trusted loopback.
 | Decode step | Commit the prediction. Publish full pages with decode residency. A partial page stays private to the request. |
 | On-demand reverse copy | Mark the pinned full history page resident on prefill so a later prompt chunk can read it. |
 
-Decode is authoritative for published radix edges. With no other admitted
-or waiting request, a warm request can run a whole prompt suffix of at most
-16 tokens on decode if its prefix ends at a page boundary and its own
-prefill has yet to start. Under pressure, or for a longer suffix, the host
-first pulls any missing pinned history pages from decode to prefill. This
-gives a D→P→D path for an extension, with the final P→D copy acknowledging
-the newly computed slots before publication. In eager mode, a decode step
+For a short append in lazy mode, the host can run the whole new suffix
+of at most 16 tokens on decode if the warm prefix ends at a page boundary,
+prefill has yet to start and no other request is admitted or waiting.
+Under pressure or for a longer suffix, it first pulls any missing pinned
+history pages from decode to prefill. Then it copies the newly computed
+slots back to decode before publication. In eager mode, a decode step
 that completes a page holds its prediction through the reverse copy.
 With [`--adaptive-routing`](pressure.md) the host can also choose D→P→D
 for a short, uncontended append if measured rates favor the split.
@@ -79,11 +84,11 @@ whole-server liveness are outside the transition proofs.
 modal run tools/validate.py --mode split --binary "$BINARY" --out results/split
 ```
 
-These commands check eager mode. The real-model trace and Modal split
-check use the [Python reference worker](../serving/pd_device.py) with
-pinned host staging. Use the
-[device parity test](device.md#reproduce-the-checks) for eager NIXL parity.
-The lazy policy has a separate checksum test for the matching host.
+These commands exercise the eager host. The Modal hardware check runs
+the [Python reference worker](../serving/pd_device.py) with pinned host
+staging. For eager NIXL parity, use the
+[Rust device check](device.md#reproduce-the-checks). The lazy policy
+has a separate checksum test.
 
 ```sh
 .venv/bin/python -B -m tests.pd_lazy --binary "$BINARY"
@@ -103,11 +108,10 @@ or a throughput advantage.
 
 ## Cross-process peer HiCache
 
-Use `--serve-split-peer` for a replica with separate prefill (P) and decode
-(D) executors on one machine. The [frontend](local-index.md#peer-routing)
-routes to one token host. P and D each own a 512-page CPU arena. For
-BF16 Qwen3-0.6B that costs 896 MiB of pinned host memory per arena plus
-staging. D owns the published GPU prefix. One Rattle scheduler grants
+The [frontend](local-index.md#peer-routing) routes to one token host for
+the separate prefill (P) and decode (D) executors. Each owns a
+512-page CPU arena, using 896 MiB of pinned host memory plus staging
+with BF16 Qwen3-0.6B. One Rattle scheduler grants
 the same logical page numbers in both GPU pools. Upgrade the host and
 both workers together. The private handshake uses `SPKV0002` between
 workers and a new lane magic starting at `0x53500201` on the host.
@@ -184,11 +188,11 @@ supplies the exact prefix, table and arena. Private links assume ordered,
 reliable frames. Progress requires fair polling and terminating copies.
 
 Run the [split probe](../tests/split_peer.py) with the CPU mock
-or append `--model "$MODEL"` for real inference on two GPUs. The donor
-shares P's GPU. A fresh receiver replaces that donor for a final check
-of a D-only host export. The probe checks token IDs, which spans ran on
-each lane, Stop during a held P→D acknowledgment, stale fallback and
-CPU recovery.
+or append `--model "$MODEL"` for Qwen3-0.6B on two GPUs.
+It checks token IDs, which spans run on each lane, Stop during a held
+P→D acknowledgment, stale fallback and CPU recovery. In the GPU run
+the donor shares P's GPU. A fresh receiver replaces that donor for
+the final D-only host export check.
 See the [Qwen3-0.6B results](../notes/protocols.md#peer-hicache-through-separate-prefill-and-decode-processes).
 
 ```sh

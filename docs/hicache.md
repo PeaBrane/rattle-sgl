@@ -1,44 +1,50 @@
 # Asynchronous GPU and CPU KV pages
 
+HiCache keeps full KV pages in pinned host memory for later GPU restores.
+Compute, spill and restore use independent lanes. Choose standalone
+`--serve-hicache`, [`--serve-peer`](#peer-kv-pulls) to fetch CPU images
+from other replicas, or [`--serve-split-peer`](disagg.md#cross-process-peer-hicache)
+for separate prefill and decode CPU caches. An outstanding copy holds
+its pages until the matching completion fence, even after Stop.
+
 ## Integrated host
 
-The [native host](../src/main.rt) uses the same HTTP registry, admission,
-radix pool and cancellation path as the aggregate server. A [native GPU
-worker](device.md) exposes three private loopback ports
-for compute, spill and restore, in that order. Start it on an isolated
-Linux machine and pass its ports to a matching checked binary. Use
-`--model mock` for checksum storage. The public chat runs separately.
+Start the [Rust executor](device.md), then pass its three advertised
+loopback ports to the [checked host](build.md#local-build) in compute,
+spill and restore order. Set `MODEL=mock` for checksum storage, or use
+a local Qwen3-0.6B checkpoint and a GPU build of `DEVICE`.
 
 ```sh
 "$DEVICE" --mode tier --model "$MODEL"
 "$BINARY" --serve-hicache 9010 "$COMPUTE" "$SPILL" "$RESTORE"
 ```
 
-Build `DEVICE` with the [GPU feature](device.md) for real inference.
 The [Rust copy adapter](../native/cuda/src/tier.rs) owns the pinned host
-pool and two independent CUDA streams. A lane replies only after the
-event for all planes in its batch. An interrupted enqueue must drain its
-stream or fail the process. The three lanes share a startup identity,
-as in [split serving](disagg.md).
+pool and two independent copy streams on one GPU. A lane acknowledges
+its batch only after the completion event for all KV planes. An
+interrupted enqueue must drain its stream or fail the process. The
+three lanes share a startup identity.
 Each lane can hold one batch of up to eight rows. A request can own one
 issued operation at a time. Compute stops at the next 16-token page
 boundary. A newly computed full page waits for its spill acknowledgement
 before either the prediction or page becomes visible, unless an exact
 CPU image already exists. An unrelated request can compute during a copy.
-Restore requires one more prompt token beyond the full page so the last
-logit can be recomputed. The 512 host slots give no admission credit
-against the 256 device pages. Eviction selects an idle slot by ticket age.
+To restore a full page, the prompt must include at least one more token
+to recompute its final prediction. Admission funds the request from the
+256 device pages. The CPU cache holds up to 512 images and evicts idle
+images by ticket age.
 
-Each CPU slot stores the complete token prefix within one immutable
-model, layout and worker lifetime. Matching only the last page would let
-two forks reuse incompatible KV. A retained child can be restored after
-its parent was recomputed. Reuse assumes the same model semantics across
-batch shapes. BF16 rounding may change the result near a logit tie.
+Each CPU slot holds the KV for one page. Its identity includes every
+preceding token in the prefix within one model, layout and worker
+lifetime. A retained child can be restored after its parent is
+recomputed. Reuse assumes compatible model semantics across batch
+shapes. BF16 rounding may change the result near a logit tie.
 The optional `--kv-events` view includes GPU-resident prefixes only.
 Keep it private because it contains raw token IDs. An idle
 `POST /drop_gpu` clears GPU metadata while preserving CPU images and
-hit counters. Active or waiting requests return 409. The metrics endpoint
-adds `cpu_cached`, `dma`, `spills` and `restores`.
+hit counters. It returns 409 while requests or split writebacks are
+outstanding. The metrics endpoint adds
+`cpu_cached`, `dma`, `spills` and `restores`.
 
 The [shared scheduler decision](../src/schedule.rt) selects among compute,
 spill, restore and eligible peer pulls. The [checked lane decisions](../src/tier_gate.rt)
@@ -52,8 +58,13 @@ quiescent reply arrives. On ambiguous failure, discard the entire
 incarnation. Progress depends on fair dispatch, delivery and terminating
 device work. No timeout authorizes page reuse.
 
+Run the [controlled tier test](../tests/tier_reactor.py) on CPU to hold
+copy receipts across Stop. The Modal command runs the Python reference
+worker on an L4. For Rust executor parity use the
+[device test](device.md#reproduce-the-checks) with `--mode tier`.
+
 ```sh
-modal run tools/validate.py --mode cpu --binary "$BINARY" --out results/cpu
+.venv/bin/python -B -m tests.tier_reactor --binary "$BINARY"
 modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/tier
 ```
 
@@ -62,12 +73,10 @@ modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/
 Peer mode runs independent aggregate replicas with HiCache. Each replica
 runs the full request and can pull a retained CPU image from another
 replica. A [split replica](disagg.md#cross-process-peer-hicache) participates
-in the same protocol through its prefill process. It can export a complete
-page from either host arena, including one generated solely by decode.
-The paired mode [detaches optional spills](disagg.md#cross-process-peer-hicache)
-from the request. The frontend still routes
-to one token host per replica. Peer TCP sends raw tokens and KV in plaintext and relies
-on network isolation and static trusted workers for access control.
+through its prefill process and can export full pages from either CPU arena,
+including pages generated solely by decode. The frontend routes to one
+token host per replica. Peer TCP sends raw tokens and KV in plaintext.
+Use network isolation and static trusted workers for access control.
 Configure the same nonzero
 `--peer-domain` only for replicas with identical weights and tokenizer
 and compatible page layout and KV semantics. Set `--route-epoch` on each
