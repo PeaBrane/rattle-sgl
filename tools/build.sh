@@ -116,11 +116,14 @@ check_rejection() {
         propagated && $1 == "goal" && $2 == extra "," { also = 1 }
         END { exit !(theorem && found && (caller == "" ? errors == 1 : errors == 2 && also)) }
     ' "$out/$label.log" || {
-        tail -n 80 "$out/$label.log" >&2
-        die "$label expected $function_name $goal, see $out/$label.log"
+        # A long caller context can push the primary failure out of the tail.
+        awk '/^error:|^ *-->/ { print } $1 == "goal" { print "    goal " $2, $3, $4 }' \
+            "$out/$label.log" >&2
+        tail -n 20 "$out/$label.log" >&2
+        die "$label expected $function_name $goal${7:+ and $7 $8}, see $out/$label.log"
     }
     cp -- "$scratch/$label.orig" "$file"
-    printf 'Rejected %s at %s %s\n' "$label" "$function_name" "$goal"
+    printf 'Rejected %s at %s %s%s\n' "$label" "$function_name" "$goal" "${7:+ and $7 $8}"
 }
 
 check_positive() {

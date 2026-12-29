@@ -6,6 +6,11 @@ prepare "$@"
 check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
+# A false eviction postcondition also invalidates the allocator's caller proof.
+check_rejection false_contract pages \
+    '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 0) × (get_elem? children.now p ≡ Some 0)' \
+    '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 1) × (get_elem? children.now p ≡ Some 0)' \
+    pages-victim returns-clause-safe victim-claim returns-then-not-grow-clause-complete
 check_rejection replay_busy graph_gate \
     '    if drained1 {' \
     '    if !drained1 {' \
@@ -166,10 +171,6 @@ check_rejection shared_release pages \
     '    if count == 1 {' \
     '    if count >= 1 {' \
     pages-release returns-clause-accepted
-check_rejection false_contract pages \
-    '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 0) × (get_elem? children.now p ≡ Some 0)' \
-    '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 1) × (get_elem? children.now p ≡ Some 0)' \
-    pages-victim returns-clause-safe
 
 check_rejection mixed_copy_lane tier_gate \
     '    if ticket == 0 || ticket != received || lane != received_lane || lane < 5 || lane > 7 {' \

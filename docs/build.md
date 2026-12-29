@@ -241,7 +241,7 @@ syntax error, wrong goal or unexpected success fails the run.
 | Leave a pin count unchanged on success | `pages-pin` | `returns-clause-accepted` |
 | Release without matching the outstanding ticket | `pages-release` | `returns-clause-fence` |
 | Subtract a distinct pin while another reader holds the page | `pages-release` | `returns-clause-accepted` |
-| Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` | `returns-clause-safe` |
+| Claim the selected victim has one pin, leaving the code unchanged | `pages-victim` and its caller `victim-claim` | `returns-clause-safe` and `returns-then-not-grow-clause-complete` respectively |
 | Accept a reply from a different HiCache lane | `tier_gate-ack` | `returns-clause-fence` |
 | Settle speculative output without quiescence | `spec_batch-settle` | `returns-clause-consume` |
 | Claim an extra pin on table release | `pages-release_table` and its caller `ledger-retire` | `returns-clause-effect` and `returns-clause-charge` respectively |
