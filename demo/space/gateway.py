@@ -8,11 +8,11 @@ from time import monotonic
 
 if __package__:
     from .chat import MAX_GENERATION
-    from .provider import Provider
+    from .provider import Provider, answer_text
     from .webtool import InvalidTurn
 else:
     from chat import MAX_GENERATION
-    from provider import Provider
+    from provider import Provider, answer_text
     from webtool import InvalidTurn
 
 
@@ -70,6 +70,8 @@ class Stream:
             self.visible = dict(text=self.text[:n], completion_tokens=meta["completion_tokens"])
             if "thinking" in meta:
                 self.visible.update(reasoning=self.reasoning[:r], thinking=meta["thinking"])
+                if "reasoning_end" in meta:
+                    self.visible["reasoning_end"] = meta["reasoning_end"]
             self.emit(dict(type="update", **self.visible, rate=meta["rate"], stats=meta["stats"]))
 
     def finish(self, cancelled, reason=None):
@@ -85,8 +87,12 @@ class Stream:
                     or self.final["completion_tokens"] != frame["completion_tokens"]
                     or self.final["text_length"] != len(self.text)
                     or self.final["reasoning_length"] != len(self.reasoning)
-                    or frame["text"] != self.text or frame.get("reasoning", "") != self.reasoning):
+                    or (frame["text"] != self.text and frame["text"] != answer_text(self.text, final=False))
+                    or frame.get("reasoning", "") != self.reasoning):
                 raise RuntimeError("Incomplete agent reply")
+            # A literal comparison can become unambiguous only on the final
+            # frame. It still requires the agent's committed delta and length.
+            frame["text"] = self.text
             frame["reason"] = self.final["reason"]
         self.emit(frame)
 
@@ -167,8 +173,12 @@ def run(lane, tokenizer, body, stop, emit, binaries, socket_path, model, *, abor
         if terminal["type"] == "error":
             if terminal.get("message") == TOOL_ERROR:
                 raise InvalidTurn(TOOL_ERROR)
-            if stream.final and stream.final["reason"] == "time" and not stream.final["text_length"]:
-                raise InvalidTurn("GPU time ran out before an answer. Try a shorter question or less thinking.")
+            if stream.final and stream.final["text_length"] == len(stream.text) and not stream.text.strip():
+                if stream.final["reason"] == "time":
+                    raise InvalidTurn("GPU time ran out before an answer. Try a shorter question or less thinking.")
+                # The pinned bridge predates the dedicated empty-answer error.
+                if terminal.get("message") in ("empty_answer", "Model request failed. Please try again."):
+                    raise InvalidTurn("The model returned no answer. Try rephrasing or reducing thinking.")
             raise RuntimeError("Agent failed")
         stream.thinking = False
         stream.flush()

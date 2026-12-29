@@ -142,17 +142,31 @@ class Completion:
         self.tokens = []
         self.answer_start = None if self.budget else 0
         self.fields = {"text": ""}
+        self.reasoning_end = None
+        self.at_boundary = False
+
+    @property
+    def answer_full(self):
+        return self.answer_start is not None and len(self.tokens) - self.answer_start >= self.limit
 
     def select(self, token, eos, remaining):
         if remaining <= 0:
             return token, "time"
-        if self.answer_start is None:
-            # Commit the delimiter through the scheduler so the next forward sees it.
-            if len(self.tokens) >= self.budget or token in eos or remaining <= 10:
-                token = CLOSE_THINK
-        elif len(self.tokens) - self.answer_start >= self.limit:
-            return token, "length"
-        return token, None
+        if self.answer_start is not None or token == CLOSE_THINK:
+            return token, None
+        # Prefer a sentence or line break within the last eight tokens. Never
+        # borrow from the answer or extend the grant to wait for a boundary.
+        left = self.budget - len(self.tokens)
+        if token in eos:
+            self.reasoning_end = "eos"
+        elif remaining <= 10:
+            self.reasoning_end = "time"
+        elif left <= 0 or (left <= 8 and self.at_boundary):
+            self.reasoning_end = "budget"
+        else:
+            return token, None
+        # Commit the delimiter through the scheduler so the next forward sees it.
+        return CLOSE_THINK, None
 
     def append(self, token):
         self.tokens.append(token)
@@ -163,12 +177,17 @@ class Completion:
         thought, closed, answer = text.partition("</think>")
         if closed and self.answer_start is None:
             self.answer_start = len(self.tokens) - int(bool(answer))
+            self.reasoning_end = self.reasoning_end or "natural"
+        if not closed:
+            self.at_boundary = thought.rstrip(" \t").endswith(("\n", ".", "!", "?", "。", "！", "？"))
         # Withhold partial delimiters, including when forcing a close mid-tag.
         thought = thought.removeprefix("<think>")
         tail = thought.rfind("<")
         if tail >= 0 and any(tag.startswith(thought[tail:]) for tag in ("<think>", "</think>")):
             thought = thought[:tail]
         self.fields = dict(text=answer.lstrip(), reasoning=thought.strip(), thinking=not closed)
+        if closed:
+            self.fields["reasoning_end"] = self.reasoning_end
 
 
 class Lane:
@@ -313,19 +332,22 @@ class Lane:
                     emit(dict(type="start", prompt_tokens=len(prompt), cached_tokens=prefix,
                               stats=self.live_stats(self.stats())))
                     stream = (worker or self.worker)(None if cold else str(self.file), row)
-                token = 0  # A cancelled ticket can be acknowledged without publishing the worker result.
-                if not stop.is_set():
+                # An early reasoning close can leave unused reservation. Retire
+                # the ticket without launching a forward past the answer limit.
+                boundary = "length" if cold and completion.answer_full else None
+                token = 0
+                if not boundary and not stop.is_set():
                     try:
                         token = next(stream) if starting else stream.send(row)
                     except RuntimeError as exc:
                         if not stop.is_set() or not str(exc).startswith("Connection closed by visitor"):
                             raise
                 cancelled = stop.is_set()
-                boundary = None
                 if cancelled:
+                    boundary = None
                     if self.rpc(f"C {rid}") != [1]:
                         raise RuntimeError("Missing in-flight cancellation")
-                elif cold:
+                elif cold and not boundary:
                     token, boundary = completion.select(token, self.eos, stop.remaining())
                 terminal = boundary is not None or token in self.eos
                 code, = self.rpc(f"D {rid} {ticket} {token} {int(terminal)}")

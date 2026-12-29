@@ -256,6 +256,7 @@ class SpaceAgent(IsolatedAsyncioTestCase):
         self.assertIn("4081", result["content"])
         self.assertEqual(frames[-1]["text"], "4081")
         self.assertEqual(frames[-1]["reasoning"], "count")
+        self.assertEqual(frames[-1]["reasoning_end"], "natural")
         self.assertTrue(any(f.get("thinking") and f.get("reasoning") for f in frames))
         self.assertTrue(any(f.get("text") == "40" for f in frames))
         self.assertTrue(all("4081".startswith(f.get("text", "")) for f in frames))
@@ -310,9 +311,37 @@ class SpaceAgent(IsolatedAsyncioTestCase):
         response = await self.begin(thought + "!" + answer, thinking="high")
         frames = await self.finish(response, "length")
         self.assertEqual(frames[-1]["reasoning"], thought)
+        self.assertEqual(frames[-1]["reasoning_end"], "budget")
         self.assertEqual(frames[-1]["text"], answer)
         self.assertEqual(frames[-1]["completion_tokens"], len(thought) + 1 + len(answer))
         self.assertFalse(any(f.get("text") and f.get("thinking") for f in frames))
+
+    async def test_low_prefers_a_late_line_break_without_truncating_the_answer(self):
+        thought = "short.\n" + "x" * 34 + "\n"
+        self.force_close = len(thought)
+        frames = await self.finish(await self.begin(thought + "!answer", thinking="low"))
+        self.assertEqual(frames[-1]["reasoning"], thought.strip())
+        self.assertEqual(frames[-1]["reasoning_end"], "budget")
+        self.assertEqual(frames[-1]["text"], "answer")
+
+    async def test_unexpected_reasoning_is_fenced_on_direct_auto_and_tool_turns(self):
+        for tool, plan, level, before in [(None, [], "off", ""), ("auto", ["]"], "off", "ok"),
+                                          ("calculate", ["77*53</parameter></function></tool_call>"],
+                                           "low", "first</think>ok")]:
+            with self.subTest(tool=tool):
+                response = await self.begin(*plan, before + "<think>hidden</think>tail",
+                                            tool=tool, thinking=level)
+                frames = await self.finish(response, "error")
+                self.assertIn("unexpected reasoning tag", frames[-1]["message"])
+                self.assertTrue(all("ok".startswith(f.get("text", "")) for f in frames))
+                self.assertNotIn("hidden", str(frames))
+
+    async def test_reasoning_without_answer_is_actionable_and_recovers(self):
+        frames = await self.finish(await self.begin("idea</think>", thinking="low"), "error")
+        self.assertIn("no answer", frames[-1]["message"])
+        self.assertFalse(any(f.get("text") for f in frames))
+        frames = await self.finish(await self.begin("a < b and x < t"))
+        self.assertEqual(frames[-1]["text"], "a < b and x < t")
 
     async def test_missing_controller_cannot_bypass_harness(self):
         self.app.AGENT = (self.bridge, Path(self.app.ROOT.name) / "missing")

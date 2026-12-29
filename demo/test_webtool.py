@@ -86,8 +86,8 @@ class Envelope(TestCase):
             self.assertEqual(turn.fields["text"], "")
             self.assertEqual(turn.fields["reasoning"], "x" if i >= 3 else "")
         turn.append(len(pieces) - 1)
-        self.assertEqual(turn.fields, dict(thinking=False, reasoning="x", text="yes"))
-        self.assertEqual(turn.select(55, {0}, 20)[1], "length")
+        self.assertEqual(turn.fields, dict(thinking=False, reasoning="x", text="yes", reasoning_end="natural"))
+        self.assertTrue(turn.answer_full)
 
     def test_opt_in_and_history_isolation(self):
         body = request()
@@ -217,26 +217,27 @@ class RealLane(TestCase):
         last = self.frames[-1]
         self.assertEqual(last["reason"], "length")
         self.assertEqual(last["reasoning"], "x" * 192)
+        self.assertEqual(last["reasoning_end"], "budget")
         self.assertEqual(last["text"], "a" * 384)
         self.assertEqual(last["completion_tokens"], 577)
         self.assertFalse(any(last["stats"].values()))
 
     def test_early_close_eos_or_short_clock_preserves_answer_limit(self):
-        for sampled, remaining in [(13, 28), (0, 28), (99, 9)]:
+        for sampled, remaining, end in [(13, 28, "natural"), (0, 28, "eos"), (99, 9, "time")]:
             def forward(filename, row):
                 yield ord("x")
                 row = yield sampled
                 self.assertEqual(row[2], [13])
-                yield ord("y")
-                self.assertIsNone((yield ord("z")))
+                self.assertIsNone((yield ord("y")), "unnecessary forward after last answer token")
 
             stop = chat.StopSignal()
-            with patch.object(stop, "remaining", side_effect=[28, remaining, 8, 7]):
+            with patch.object(stop, "remaining", side_effect=[28, remaining, 8]):
                 self.lane.generate("session", [8], 1, stop, self.frames.append,
                                    worker=forward, thinking="low")
             self.assertEqual(self.frames[-1]["reason"], "length")
             self.assertEqual(self.frames[-1]["text"], "y")
             self.assertEqual(self.frames[-1]["reasoning"], "x")
+            self.assertEqual(self.frames[-1]["reasoning_end"], end)
 
     def test_cancellation_or_timeout_mid_thought_retires_the_ticket(self):
         for cancel in (True, False):

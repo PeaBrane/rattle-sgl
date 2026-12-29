@@ -132,6 +132,22 @@ send("done", reason="stop")
             self.invoke('send("reasoning", delta="idea")\nsend("error", message=request["key"])')
         self.assertNotIn("done", [e["type"] for e in self.events])
 
+    def test_pinned_bridge_empty_answer_requires_an_empty_provider_receipt(self):
+        self.body["thinking"] = "low"
+        self.measurements([("", "idea", True), ("", "idea", False)])
+        self.frames[-1]["reason"] = "stop"
+        script = """
+send("reasoning", delta="idea")
+send("reasoning_done")
+send("error", message="Model request failed. Please try again.")
+"""
+        with self.assertRaisesRegex(gateway.InvalidTurn, "no answer"):
+            self.invoke(script)
+        self.frames[-1]["text_length"] = 1
+        self.stop = StopSignal()
+        with self.assertRaisesRegex(RuntimeError, "Agent failed"):
+            self.invoke(script)
+
     def test_malformed_incomplete_or_duplicate_terminal_is_not_public_success(self):
         for response in ('send("error", message=request["key"])', 'print("x" * 65537)',
                          'send("done", reason="stop")', 'send("delta", delta="A")',

@@ -296,6 +296,7 @@ async fn serve(mut turn: Turn, socket: PathBuf) -> Result<&'static str, &'static
         Ok(Some(_)) => Ok(reason),
         Ok(None) => Ok("cancelled"),
         Err(Error::Tools) => Err(TOOL_ERROR),
+        Err(Error::Empty) => Err("empty_answer"),
         Err(_) => Err(MODEL_ERROR),
     }
 }

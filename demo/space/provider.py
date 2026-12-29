@@ -2,6 +2,7 @@
 from contextvars import copy_context
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import re
 import secrets
 from select import POLLIN, poll
 from threading import Event, Thread
@@ -13,6 +14,24 @@ else:
     import chat
     import toolplan
     import webtool
+
+
+THINK_MARKER = re.compile(r"<\s*/?\s*think(?=[/>]|\s+\S)", re.I)
+
+
+def answer_text(text, final):
+    """Reserve Nemotron's delimiters even with thinking off or after a close."""
+    if THINK_MARKER.search(text):
+        raise webtool.InvalidTurn("The model sent an unexpected reasoning tag. Please retry.")
+    # Decode is cumulative. Hold a possible marker until disambiguated, even
+    # when the opening bracket and every subsequent letter arrive separately.
+    start = text.rfind("<")
+    if start >= 0:
+        tail = text[start + 1:].strip().removeprefix("/").lstrip().lower()
+        # At EOF a short prefix may be a literal comparison such as x < t.
+        if "think".startswith(tail) and (not final or tail == "think"):
+            return text[:start]
+    return text
 
 
 class RequestStop:
@@ -224,6 +243,8 @@ class Provider(HTTPServer):
             if frame["type"] == "start":
                 self.emit(frame)
                 return
+            if self.lane.kv_bytes is None:
+                frame = dict(frame, text=answer_text(frame["text"], frame["type"] == "done"))
             if self.plan and self.plan[2] and webtool.MARKER.search(frame["text"]):
                 raise webtool.InvalidTurn("The answer cannot start a second round of tool calls.")
             delta = {}
@@ -246,8 +267,19 @@ class Provider(HTTPServer):
             if frame["type"] == "done":
                 reason = frame["reason"]
 
+        def checked_publish(frame):
+            if self.error is not None:
+                return
+            try:
+                publish(frame)
+            except webtool.InvalidTurn as exc:
+                # Fence the private stream and let the lane retire its request
+                # before surfacing the validation error to the visitor.
+                self.error = exc
+                self.closed.set()
+
         worker = self.grant.steps if self.plan else None
-        self.lane.generate(session, prompt, limit, stop, publish, worker=worker, thinking=level)
+        self.lane.generate(session, prompt, limit, stop, checked_publish, worker=worker, thinking=level)
         self.finished = True
         if stop.is_set():
             return None

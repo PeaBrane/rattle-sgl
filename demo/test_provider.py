@@ -41,6 +41,15 @@ def answer_messages(calls, *results):
 
 
 class Endpoint(TestCase):
+    def test_reserved_reasoning_markers_are_withheld_across_every_split(self):
+        for marker in ("<think>", "</think>", "< THINK >", "< / think>"):
+            for split in range(1, len(marker)):
+                self.assertEqual(provider.answer_text("ok" + marker[:split], False), "ok")
+            with self.assertRaises(webtool.InvalidTurn):
+                provider.answer_text("ok" + marker + "hidden", True)
+        for literal in ("2 < 3", "<thread>", "<thinker>", "<", "x </", "x < t"):
+            self.assertEqual(provider.answer_text(literal, True), literal)
+
     def test_per_turn_capability_no_logs_and_bounded_input(self):
         log, lane = StringIO(), Mock()
         with provider.Provider(lane, Tokenizer(), chat.StopSignal(), None) as previous:
