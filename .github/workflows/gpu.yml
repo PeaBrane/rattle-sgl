@@ -1,0 +1,41 @@
+name: Manual L4 parity
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Run on my provisioned disposable L4 runner
+        type: boolean
+        required: true
+        default: false
+      stress:
+        description: Also run the strict stress probe with known BF16 drift
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    if: >-
+      inputs.confirm && github.repository == 'PeaBrane/rattle-sgl' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: [self-hosted, linux, x64, rattle-sgl-l4]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compare real native and PyTorch workers with Transformers
+        shell: bash
+        env:
+          STRESS: ${{ inputs.stress }}
+        run: |
+          test "$(nvidia-smi --query-gpu=name --format=csv,noheader)" = 'NVIDIA L4'
+          flags=()
+          if [[ $STRESS == true ]]; then flags+=(--stress); fi
+          scratch=$(mktemp -d "$RUNNER_TEMP/qwen.XXXXXXXX")
+          trap 'rm -rf -- "${scratch:?}"' EXIT
+          tools/ci_gpu.sh "$scratch/check" "${flags[@]}"

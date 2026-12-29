@@ -67,6 +67,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
       - name: Prepare the Rust and native toolchains
         run: |
           sudo apt-get update
@@ -89,6 +93,7 @@ jobs:
           PYO3_PYTHON: /usr/bin/python3
         run: |
           cargo build --locked --manifest-path native/executor/Cargo.toml --features gpu
+          "$PYO3_PYTHON" -B tests/device_abi/check.py native/executor/target/debug/sgl-executor
           cargo test --locked --manifest-path native/executor/Cargo.toml --features gpu,native-gpu
           cargo build --locked --manifest-path native/executor/Cargo.toml --features native-gpu
           deps=$(ldd native/executor/target/debug/sgl-executor)
@@ -97,6 +102,17 @@ jobs:
             exit 1
           fi
           cargo build --locked --manifest-path native/executor/Cargo.toml --features nixl
+      - name: Compile Qwen kernels to PTX for SM80, SM89 and SM90 on CPU
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.90.0
+        run: |
+          echo 'nvidia-cuda-nvrtc-cu12==12.8.93 --hash=sha256:a7756528852ef889772a84c6cd89d41dfa74667e24cca16bb31f8f061e3e9994' |
+            uv pip install --target "$RUNNER_TEMP/nvrtc" --require-hashes -r -
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/nvrtc/nvidia/cuda_nvrtc/lib"
+          cargo test --locked --manifest-path native/executor/Cargo.toml --features native-gpu \
+            compile_qwen_ptx -- --ignored --nocapture | tee "$RUNNER_TEMP/ptx.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/ptx.log"
 
   checked:
     name: Rattle verdict and CPU end-to-end

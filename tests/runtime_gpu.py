@@ -1,8 +1,9 @@
-"""Compare real Qwen3 SGL3 and SGL2 to HF. Use --chat for native chat replay."""
+"""Compare Qwen3 SGL3 and SGL2 to HF. --chat also accepts a PyTorch worker."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 import json
 from pathlib import Path
 import re
@@ -106,14 +107,18 @@ def chat_request(port, rid, prompt):
     raise AssertionError("missing chat terminal")
 
 
-def chat_replay(port, prompts):
+def chat_replay(port, prompts, *, check_stop=False):
     tokens = []
     for wave, width in enumerate([1, 8, 8]):
         with ThreadPoolExecutor(width) as pool:
             jobs = [pool.submit(chat_request, port, wave * 100 + i, prompt)
                     for i, prompt in enumerate(prompts, 1)]
             tokens.extend(job.result() for job in jobs)
-    metrics = reactor.wait_metrics(port, **reactor.IDLE, terminals=24, cancelled=0, stale=0)
+        if check_stop and wave == 0:
+            interrupt(port, prompts[0])
+            reactor.wait_metrics(port, **reactor.IDLE, terminals=len(prompts) + 1, cancelled=1)
+    metrics = reactor.wait_metrics(port, **reactor.IDLE, terminals=len(tokens) + int(check_stop),
+                                   cancelled=int(check_stop), stale=0)
     assert metrics["hits"] > 0 and metrics["max_batch"] > 1
     reactor.request_json(port, "POST", "/drain", status=202)
     return {"tokens": tokens, "metrics": metrics}
@@ -152,14 +157,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
-    suite = parser.add_mutually_exclusive_group(required=True)
-    suite.add_argument("--executor", type=Path, help="PyTorch worker for the strict stress probe")
-    suite.add_argument("--chat", action="store_true", help="native serial and pipeline chat replay")
+    parser.add_argument("--executor", type=Path, help="also check PyTorch (required for stress)")
+    parser.add_argument("--chat", action="store_true", help="chat replay instead of the stress probe")
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
         parser.error("this probe requires assertions")
+    if not args.chat and not args.executor:
+        parser.error("the stress probe needs --executor")
     model = str(args.model.resolve(strict=True))
     reactor.TIMEOUT = 30
     if args.chat:
@@ -169,7 +175,8 @@ def main():
             _, oracle = reference(model, attention=attention)
             report[attention] = [oracle(p, 16, eos=(151643, 151645)) for p in prompts]
             del oracle
-        run(args, model, prompts, report, report["eager"] * 3, chat_replay)
+        workload = partial(chat_replay, check_stop=args.executor is not None)
+        run(args, model, prompts, report, report["eager"] * 3, workload)
         return
     a, oracle = reference(model)
     assert len(a) > 128
@@ -185,7 +192,9 @@ def main():
 
 
 def run(args, model, prompts, report, expected, workload):
-    names = ("native_serial", "native") if args.chat else ("native", "serial", "pipeline")
+    names = ("native_serial", "native") if args.chat else ("native",)
+    if args.executor:
+        names += ("serial", "pipeline")
     pipelines = {"native", "pipeline"}
     for name in names:
         print("Starting", name, flush=True)

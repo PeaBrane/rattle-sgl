@@ -197,6 +197,9 @@ PyTorch, CUDA, UCX, NIXL and their bindings remain outside the proofs.
 
 Exercise SGL3 cancellation, a blocked third batch, late receipts, slot
 validation and a queued fork on CPU with the checked host and mock worker.
+The same suite runs 46 seeded requests per mode through SGL2 and SGL3.
+Forks span page and chunk boundaries, including a page completed in decode.
+Each wave checks streamed IDs, tokens, prefix hits and resource retirement.
 
 ```sh
 .venv/bin/python -B -m tests.pipeline --binary "$BINARY" --executor "$DEVICE"
@@ -229,6 +232,26 @@ requests and recovery after Stop. It checks that every submission has a
 fence and that both pipelines reached two outstanding replies. The native
 worker also reports logical operations, captures and replays. These
 counters are software receipts, separate from a CUDA profiler trace.
+
+### Manual L4 probe
+
+[Manual L4 parity](../.github/workflows/gpu.yml) only runs on a confirmed
+owner dispatch from `main`. It has no Modal credentials, provisioning step
+or scheduled trigger. It requires an isolated, disposable Linux x64 runner
+labelled `rattle-sgl-l4` with one L4. Keep untrusted jobs off that runner.
+Without a runner, use the same script directly on a trusted GPU machine.
+
+Prepare the [pinned Rattle build environment](build.md#prepare-the-toolchain)
+and the [Qwen environment](#qwen3-06b-on-linux). Export absolute paths
+`RATTLE`, `PYO3_PYTHON` and `MODEL` outside the checkout. Make the CUDA
+libraries available on the loader path. From the repository root run
+`tools/ci_gpu.sh /path/to/new-output`. It checks the host verdict, builds
+both workers, and uses the local snapshot offline. The chat probe with
+`--executor` runs 24 requests plus one Stop per worker and mode, checking
+recovery, graph replay on native, submission and fence counts, and exact
+token parity against both references. The script keeps the JSON reports
+locally. Actions prints the results and removes the temporary directory.
+Add `--stress` to include the separate strict probe with known drift below.
 
 ### L4 results and limits
 

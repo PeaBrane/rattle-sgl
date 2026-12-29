@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+from random import Random
 import select
 import struct
 
@@ -189,12 +190,49 @@ def run(binary):
     return stats
 
 
-def run_executor(binary, executor):
-    with child(executor, "--model", "mock", "--mode", "pipeline") as device:
+def fork_waves(seed):
+    rng = Random(seed)
+    root = [rng.randrange(2000, 30000) for _ in range(129)]
+    # First publish a page finished by decode. Later forks cross the page
+    # and chunk boundaries, some following the generated history exactly.
+    history = root + reactor.expected_tokens(root, 15)
+    yield [(root, 16)]
+    for width in (2, 8, 4, 8):
+        cuts = [15, 16, 17, 127, 128, 129, 143, 144]
+        rng.shuffle(cuts)
+        yield [(history[:cut] + [rng.randrange(30000, 40000)], rng.choice((1, 8, 16, 17)))
+               for cut in cuts[:width]]
+
+
+def differential(port, mode, stats):
+    rid = stats["terminals"]
+    for seed in (13, 191):
+        for wave, requests in enumerate(fork_waves(seed)):
+            before = stats["hits"]
+            try:
+                with ExitStack() as stack:
+                    pending = []
+                    for prompt, limit in requests:
+                        rid += 1
+                        stream = stack.enter_context(reactor.generate(port, rid, prompt, limit))
+                        pending.append((stream, rid, reactor.expected_tokens(prompt, limit)))
+                    for stream, request, expected in reversed(pending):
+                        reactor.check_events(stream, request, expected)
+                stats = reactor.wait_metrics(port, **reactor.IDLE, terminals=rid, cancelled=0, stale=0)
+                if wave:
+                    assert stats["hits"] - before >= sum((len(p) - 1) // 16 * 16 for p, _ in requests)
+            except Exception as error:
+                raise AssertionError(f"{mode} seed={seed} wave={wave} rid={rid}") from error
+    return stats
+
+
+def run_executor(binary, executor, mode):
+    flag = "--serve-pipeline" if mode == "pipeline" else "--serve"
+    with child(executor, "--model", "mock", "--mode", mode) as device:
         target = reactor.listen_port(device.stdout, b"DEVICE")
-        with child(binary, "--serve-pipeline", "0", str(target), "--kv-events") as host:
+        with child(binary, flag, "0", str(target), "--kv-events") as host:
             port = reactor.listen_port(host.stdout)
-            stats = native_device.check_prefix(port, "pipeline")
+            stats = differential(port, mode, native_device.check_prefix(port, mode))
             reactor.request_json(port, "POST", "/drain", status=202)
     return stats
 
@@ -207,7 +245,8 @@ def main():
     host = args.binary.resolve()
     report = {"faults": run(host)}
     if args.executor:
-        report["executor"] = run_executor(host, args.executor.resolve())
+        for mode in ("compute", "pipeline"):
+            report[mode] = run_executor(host, args.executor.resolve(), mode)
     print(json.dumps(report, sort_keys=True))
 
 

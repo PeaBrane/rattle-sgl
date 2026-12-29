@@ -21,13 +21,13 @@ fn library(name: &CStr) -> Option<Handle> {
 }
 
 macro_rules! bindings {
-    ($($lib:ident { $($field:ident: $symbol:ident($($arg:ty),*)),* $(,)? })+) => {
-        pub(super) struct Api {
+    ($api:ident, $resolve:ident, $($lib:ident { $($field:ident: $symbol:ident($($arg:ty),*)),* $(,)? })+) => {
+        pub(super) struct $api {
             $($(pub $field: unsafe extern "C" fn($($arg),*) -> i32,)*)+
         }
 
-        fn resolve($($lib: Handle),+) -> Result<Api> {
-            Ok(Api {
+        fn $resolve($($lib: Handle),+) -> Result<$api> {
+            Ok($api {
                 $($($field: {
                     let name = concat!(stringify!($symbol), "\0");
                     let ptr = unsafe { dlsym($lib, name.as_ptr().cast()) };
@@ -43,6 +43,7 @@ macro_rules! bindings {
 }
 
 bindings! {
+    Api, resolve,
     cuda {
         device: cuDeviceGet(*mut i32, i32),
         attr: cuDeviceGetAttribute(*mut i32, i32, i32),
@@ -73,6 +74,10 @@ bindings! {
         set_math: cublasSetMathMode(Handle, i32),
         gemm: cublasGemmEx(Handle, i32, i32, i32, i32, i32, Input, Input, i32, i32, Input, i32, i32, Input, Handle, i32, i32, i32, i32),
     }
+}
+
+bindings! {
+    Compiler, compiler,
     rtc {
         program: nvrtcCreateProgram(*mut Handle, *const c_char, *const c_char, i32, *const *const c_char, *const *const c_char),
         compile: nvrtcCompileProgram(Handle, i32, *const *const c_char),
@@ -84,8 +89,8 @@ bindings! {
     }
 }
 
-pub(super) fn api() -> Result<&'static Api> {
-    static API: OnceLock<Result<Api>> = OnceLock::new();
+pub(super) fn api() -> Result<&'static (Api, Compiler)> {
+    static API: OnceLock<Result<(Api, Compiler)>> = OnceLock::new();
     API.get_or_init(|| {
         let cuda = library(c"libcuda.so.1").ok_or("missing libcuda.so.1")?;
         for (blas, rtc) in [
@@ -93,7 +98,7 @@ pub(super) fn api() -> Result<&'static Api> {
             (c"libcublas.so.13", c"libnvrtc.so.13"),
         ] {
             if let (Some(blas), Some(rtc)) = (library(blas), library(rtc)) {
-                return resolve(cuda, blas, rtc);
+                return Ok((resolve(cuda, blas)?, compiler(rtc)?));
             }
         }
         Err("missing matching libcublas and libnvrtc (CUDA 12 or 13)".into())
@@ -110,7 +115,7 @@ pub(super) fn check(name: &str, rc: i32) -> Result<()> {
     }
 }
 
-struct Program<'a>(&'a Api, Handle);
+struct Program<'a>(&'a Compiler, Handle);
 
 impl Drop for Program<'_> {
     fn drop(&mut self) {
@@ -119,7 +124,7 @@ impl Drop for Program<'_> {
 }
 
 impl Api {
-    pub fn compile(&self, ordinal: i32, source: &str) -> Result<Vec<u8>> {
+    pub fn capability(&self, ordinal: i32) -> Result<(i32, i32)> {
         let mut device = 0;
         let (mut major, mut minor) = (0, 0);
         unsafe {
@@ -128,6 +133,12 @@ impl Api {
             check("cuDeviceGetAttribute", (self.attr)(&mut major, 75, device))?;
             check("cuDeviceGetAttribute", (self.attr)(&mut minor, 76, device))?;
         }
+        Ok((major, minor))
+    }
+}
+
+impl Compiler {
+    pub fn compile(&self, (major, minor): (i32, i32), source: &str) -> Result<Vec<u8>> {
         if major < 8 {
             return Err(format!("BF16 requires SM80+, found SM{major}{minor}"));
         }
@@ -179,4 +190,43 @@ impl Api {
             Ok(ptx)
         }
     }
+}
+
+#[test]
+#[ignore = "needs libnvrtc.so.12, no CUDA driver or GPU"]
+fn compile_qwen_ptx() -> Result<()> {
+    let rtc = compiler(library(c"libnvrtc.so.12").ok_or("missing libnvrtc.so.12")?)?;
+    for capability in [(8, 0), (8, 9), (9, 0)] {
+        let bytes = rtc.compile(capability, super::super::SOURCE)?;
+        let ptx = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        // Pointer and scalar widths at the unsafe launch sites in Model::run.
+        for (name, pointers, floats, integers) in [
+            ("embed", 3, 0, 0),
+            ("add_norm", 3, 1, 1),
+            ("qk_rope_store", 7, 2, 0),
+            ("paged_attention", 8, 0, 2),
+            ("silu_mul", 2, 0, 1),
+            ("gather", 3, 0, 0),
+            ("greedy", 2, 0, 1),
+        ] {
+            let params = ptx
+                .split_once(&format!(".entry {name}("))
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .ok_or_else(|| format!("missing entry {name} for SM{capability:?}"))?
+                .0;
+            let actual: Vec<_> = params
+                .split(',')
+                .map(|s| s.split_whitespace().nth(1))
+                .collect();
+            let mut expected = vec![Some(".u64"); pointers];
+            expected.extend(vec![Some(".f32"); floats]);
+            expected.extend(vec![Some(".u32"); integers]);
+            assert_eq!(actual, expected, "{name} on SM{capability:?}");
+        }
+        println!(
+            "compiled and checked seven entries on SM{}{}",
+            capability.0, capability.1
+        );
+    }
+    Ok(())
 }

@@ -14,9 +14,14 @@ Build products and reports stay on the disposable runner. Test output is
 in the Actions log.
 
 * The device job runs the CUDA driver double, transfer and protocol tests.
-  It exercises native Qwen weight and graph layout checks alongside the
-  PyTorch adapter, verifies that the native-only build does not link Python,
-  and links the NIXL variant. Actual GPU launches require a [separate probe](device.md#reproduce-the-checks).
+  A [PyO3 integration test](../tests/device_abi/check.py) loads the real Qwen
+  launch code with simulated tensors and CUDA events. It holds the first
+  fence through a second submission and checks ABI and graph rejection.
+  The production NVRTC compiler path builds all seven Qwen kernels for
+  SM80, SM89 and SM90 and checks the PTX parameter layouts. The job also
+  checks native weights, graph layouts, Python-free linkage and the NIXL
+  build. Only the separate [manual L4 probe](device.md#manual-l4-probe)
+  executes kernels on hardware.
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated
   visitor handshake, disconnects, recovery and the release allowlist.
   They cannot establish live visitor quota attribution.
@@ -30,7 +35,8 @@ in the Actions log.
   settlement and joint KV/recurrent checkpoint recovery on CPU.
   It exercises the scheduler and loopback HTTP server, holds real CPU
   worker replies across Stop, [queues a fork](../tests/pipeline.py) behind two
-  outstanding batches, compares the original four executor modes against their
+  outstanding batches, checks two seeded sets of serial and pipelined
+  prefix forks against full token histories, compares the original four executor modes against their
   checksum references, rejects five replay corruptions, checks peer and
   lane interleavings, and drives the Rust frontend with and without
   tool parsing. It exercises local and remote CPU hits, a stalled CRTC

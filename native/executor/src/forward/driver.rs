@@ -247,7 +247,7 @@ impl Buffer {
 impl Device {
     pub fn new(ordinal: usize, source: &str) -> Result<Self> {
         let index = i32::try_from(ordinal).map_err(|_| "invalid GPU ordinal")?;
-        let api = ffi::api()?;
+        let (api, compiler) = ffi::api()?;
         let mut rt = Runtime {
             api,
             context: Cuda::new(ordinal).map_err(|e| e.to_string())?,
@@ -256,7 +256,7 @@ impl Device {
             blas: null_mut(),
         };
         rt.context.with_current(|| -> Result<()> {
-            let ptx = api.compile(index, source)?;
+            let ptx = compiler.compile(api.capability(index)?, source)?;
             const CU_STREAM_NON_BLOCKING: u32 = 1;
             // Preserve FP32 accumulation across split-K reductions too.
             const CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION: i32 = 16;
