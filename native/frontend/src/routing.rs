@@ -255,7 +255,21 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{client::Output, guarded};
+    use dynamo_server::EngineErrorCode;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
     use tokio::io::{duplex, split};
+    use tokio::net::TcpListener;
+
+    fn assert_pending(future: Pin<&mut impl Future>) {
+        assert!(
+            future
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_lookup_is_drained_and_bad_ids_close_the_pipe() {
@@ -303,6 +317,105 @@ mod tests {
         assert!(rejected.await.is_err());
         task.await.unwrap();
         assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn crtc_stalled_lookup_bounds_queue_and_recovers_after_unavailable() {
+        timeout(Duration::from_secs(5), async {
+            let worker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = worker.local_addr().unwrap().port();
+            let (pipe, peer) = duplex(256);
+            let (output, input) = split(pipe);
+            let (source, mut sink) = split(peer);
+            let mut queries = BufReader::new(source).lines();
+            let (tx, rx) = mpsc::channel(2);
+            let hosts = Hosts::Indexed(tx);
+            let task = tokio::spawn(async move {
+                pump(
+                    rx,
+                    input,
+                    BufReader::new(output),
+                    &[port],
+                    17,
+                    IndexMode::Crtc,
+                )
+                .await;
+            });
+
+            let written_stop = CancellationToken::new();
+            let queued_stop = CancellationToken::new();
+            let keep = CancellationToken::new();
+            let mut written = Box::pin(guarded(
+                &written_stop,
+                5,
+                hosts.start(&[11], 1, &written_stop),
+            ));
+            assert_pending(written.as_mut());
+            assert_eq!(queries.next_line().await.unwrap().as_deref(), Some("11 "));
+
+            // Withhold the first reply while both queue slots fill.
+            let mut queued = Box::pin(guarded(
+                &queued_stop,
+                5,
+                hosts.start(&[22], 1, &queued_stop),
+            ));
+            let mut unavailable = Box::pin(hosts.start(&[33], 1, &keep));
+            assert_pending(queued.as_mut());
+            assert_pending(unavailable.as_mut());
+            assert!(matches!(
+                hosts.start(&[44], 1, &keep).await,
+                Err(Error::Overloaded)
+            ));
+
+            written_stop.cancel();
+            queued_stop.cancel();
+            for result in [written.await, queued.await] {
+                assert!(matches!(result, Err(e) if e.code == EngineErrorCode::Cancelled));
+            }
+            let base = 17u64 << 32;
+            sink.write_all(format!("0 {} 4 7 0 0 0\n", base + 1).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(queries.next_line().await.unwrap().as_deref(), Some("33 "));
+            sink.write_all(b"unavailable\n").await.unwrap();
+            assert!(matches!(unavailable.await, Err(Error::Unavailable)));
+
+            // The next snapshot represents the replacement worker at the same slot.
+            let id = base + 2;
+            let replacement = async {
+                assert_eq!(queries.next_line().await.unwrap().as_deref(), Some("55 "));
+                sink.write_all(format!("0 {id} 5 1 0 0 0\n").as_bytes())
+                    .await
+                    .unwrap();
+                let (socket, _) = worker.accept().await.unwrap();
+                let mut request = BufReader::new(socket);
+                {
+                    let mut head = (&mut request).lines();
+                    assert_eq!(
+                        head.next_line().await.unwrap().unwrap(),
+                        format!("POST /generate/{id} HTTP/1.1")
+                    );
+                    while !head.next_line().await.unwrap().unwrap().is_empty() {}
+                }
+                let mut body = [0; 4];
+                request.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"1 55");
+                request.get_mut().write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n\
+                     data: {{\"id\":{id},\"token\":65}}\n\n\
+                     data: {{\"id\":{id},\"finish_reason\":\"length\"}}\n\ndata: [DONE]\n\n"
+                ).as_bytes()).await.unwrap();
+            };
+            let (generation, ()) = tokio::join!(hosts.start(&[55], 1, &keep), replacement);
+            let mut generation = generation.unwrap();
+            assert!(matches!(generation.next().await, Ok(Output::Token(65))));
+            assert!(matches!(generation.next().await, Ok(Output::Length)));
+            drop(hosts);
+            task.await.unwrap();
+            assert_pending(std::pin::pin!(worker.accept()));
+        })
+        .await
+        .expect("CRTC lookup replay stalled");
     }
 
     #[test]
