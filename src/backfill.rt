@@ -1,0 +1,90 @@
+#![dialect(Rattle)]
+
+//! One bypass per waiting head. The credit belongs to the queue entry,
+//! independent of request ID, active count and the lifetime of its successor.
+//! Only removal of the head exposes a fresh entry with a fresh credit.
+
+use crate::ledger;
+
+/// Call with an available batch slot and the two oldest prefixes. A zero
+/// next_need means no successor. Only the chosen table may be installed.
+/// The scratch index may change even when neither reservation succeeds.
+#[total]
+pub fn pick(
+    refs: &mut [usize], ranks: &mut [usize], pinned: &mut usize, committed: &mut usize,
+    credit: &mut bool, first: &[usize], first_need: usize, next: &[usize], next_need: usize,
+) -> Option<usize>
+    ensures choice { (i : ℕ) → result ≡ Some i → (i ≡ 0) ⊎ (i ≡ 1) }
+    ensures priority {
+        (result ≡ Some 0) ↔ ((length ranks.old ≡ length refs.old) ×
+        specs.eligible refs.old first.now types.pages-MAX_REFS ×
+        (length first.now ≤ first_need) × (specs.overlap refs.old first.now ≤ pinned.old) ×
+        (pinned.old ≤ committed.old) ×
+        (committed.old + (first_need - specs.overlap refs.old first.now) ≤ length refs.old))
+    }
+    ensures successor {
+        result ≢ Some 0 →
+        ((result ≡ Some 1) ↔ ((credit.old ≡ true) × (0 < next_need) ×
+        (length ranks.old ≡ length refs.old) × specs.eligible refs.old next.now types.pages-MAX_REFS ×
+        (length next.now ≤ next_need) × (specs.overlap refs.old next.now ≤ pinned.old) ×
+        (pinned.old ≤ committed.old) ×
+        (committed.old + (next_need - specs.overlap refs.old next.now) ≤ length refs.old)))
+    }
+    ensures spent {
+        (result ≡ Some 1 → (credit.old ≡ true) × (credit.new ≡ false)) ×
+        (result ≢ Some 1 → credit.new ≡ credit.old)
+    }
+    ensures retry {
+        result ≡ None → (refs.new ≡ refs.old) × (pinned.new ≡ pinned.old) ×
+        (committed.new ≡ committed.old) × (credit.new ≡ credit.old)
+    }
+    ensures first_pins {
+        result ≡ Some 0 →
+        specs.granted refs.old refs.new first.now (length first.now) ×
+        specs.releasable refs.new first.now ×
+        specs.funded (length refs.new) pinned.new committed.new (length first.now) first_need ×
+        (committed.new + specs.overlap refs.old first.now ≡ committed.old + first_need) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old + (first_need - length first.now))
+    }
+    ensures next_pins {
+        result ≡ Some 1 →
+        specs.granted refs.old refs.new next.now (length next.now) ×
+        specs.releasable refs.new next.now ×
+        specs.funded (length refs.new) pinned.new committed.new (length next.now) next_need ×
+        (committed.new + specs.overlap refs.old next.now ≡ committed.old + next_need) ×
+        (committed.new - pinned.new ≡ committed.old - pinned.old + (next_need - length next.now))
+    }
+    ensures balance {
+        (specs.occupied refs.new + pinned.old ≡ specs.occupied refs.old + pinned.new) ×
+        (pinned.old ≤ pinned.new) × (committed.old ≤ committed.new)
+    }
+    ensures survivor {
+        (peer : List ℕ) → specs.releasable refs.old peer →
+        (result ≡ Some 0 → specs.copinned refs.new first.now peer) ×
+        (result ≡ Some 1 → specs.copinned refs.new next.now peer)
+    }
+    ensures peers {
+        (used budget : ℕ) →
+        specs.funded (length refs.old) pinned.old committed.old used budget →
+        specs.funded (length refs.new) pinned.new committed.new used budget
+    }
+    // W is aggregate remaining work ahead of the blocked head. Take bound
+    // = capacity * width by admit::candidate.work. Each accepted ordinary
+    // receipt reduces W by at least one (stream_gate::stream_step.history).
+    ensures work {
+        result ≡ Some 1 → (ahead added bound : ℕ) → added ≤ bound →
+        ahead + added + cond credit.new bound 0 ≤ ahead + cond credit.old bound 0
+    }
+{
+    if ledger::reserve(refs, first, ranks, pinned, committed, first_need) {
+        return Some(0);
+    }
+    if !*credit || next_need == 0 {
+        return None;
+    }
+    if !ledger::reserve(refs, next, ranks, pinned, committed, next_need) {
+        return None;
+    }
+    *credit = false;
+    Some(1)
+}

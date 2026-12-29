@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+//! One batch in flight per lane. Every accepted row measures wall time
+//! from that batch's submission, including worker and reactor delays.
+//! The caller authenticates the receipt and excludes cancelled rows.
+
+use crate::{peer, schedule, tier};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Default)]
+struct Lane {
+    start: Option<Instant>,
+    page: u32,
+    decode: u32,
+}
+
+pub struct Costs {
+    pub enabled: bool,
+    lanes: [Lane; 14],
+}
+
+impl Costs {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, lanes: [Lane::default(); 14] }
+    }
+
+    pub fn start(&mut self, lane: u8) {
+        if !self.enabled { return; }
+        if let Some(link) = self.lanes.get_mut(lane as usize) {
+            link.start = Some(Instant::now());
+        }
+    }
+
+    pub fn finish(&mut self, lane: u8, prefill: bool, units: usize) {
+        if !self.enabled { return; }
+        let Some(start) = self.lanes.get(lane as usize).and_then(|l| l.start) else { return; };
+        let elapsed = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.observe(lane, prefill, units, elapsed);
+    }
+
+    /// Replay uses the same update without consulting a clock. A forward
+    /// or P→D receipt counts tokens, a D→P, DMA or peer receipt counts pages.
+    /// Keep D-local prefill separate from single-token decode on the same link.
+    pub fn observe(&mut self, lane: u8, prefill: bool, units: usize, elapsed_us: u64) {
+        if !self.enabled || units == 0 { return; }
+        let Some(link) = self.lanes.get_mut(lane as usize) else { return; };
+        let (estimate, scale) = match lane {
+            0 | 2 | tier::COMPUTE if !prefill => (&mut link.decode, 1),
+            0..=3 | tier::COMPUTE => (&mut link.page, 16),
+            4 | tier::RESTORE | tier::D_RESTORE | peer::IMPORT => (&mut link.page, 1),
+            _ => return,
+        };
+        let sample = elapsed_us.saturating_mul(scale).div_ceil(units as u64);
+        *estimate = schedule::smooth(*estimate, sample.clamp(1, u32::MAX as u64) as u32);
+    }
+
+    pub fn veto(&self, tier: bool, suffix: usize, missing_pages: usize) -> bool {
+        if !self.enabled { return false; }
+        let p = if tier { tier::COMPUTE as usize } else { 1 };
+        schedule::faster_split(
+            suffix, missing_pages, self.lanes[2].page, self.lanes[p].page,
+            self.lanes[3].page, self.lanes[4].page,
+        )
+    }
+
+    /// v4 queue, prefill, restore, incremental peer import and setup.
+    /// Peer receipts already include link setup for each one-page request.
+    pub fn quote(&self, tier: bool, split: bool, pressure: usize) -> [u32; 5] {
+        let p = if tier { tier::COMPUTE as usize } else if split { 1 } else { 0 };
+        let d = if split { 2 } else { p };
+        let pd = if split { self.lanes[3].page } else { 0 };
+        let restore = if tier { self.lanes[tier::RESTORE as usize].page } else { 0 };
+        let onboard = if split && tier { self.lanes[tier::D_RESTORE as usize].page } else { 0 };
+        let pull = if tier { self.lanes[peer::IMPORT as usize].page } else { 0 };
+        let (wait, page, cpu, peer) = schedule::prices(
+            pressure, self.lanes[p].page, self.lanes[d].decode, pd, restore, onboard, pull,
+        );
+        [wait, page, cpu, peer, 0]
+    }
+}

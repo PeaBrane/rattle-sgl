@@ -1,0 +1,190 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Shared ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_set_same, at_set_other, at_bound, at_front, at_end
+from Rattle.sgl.crate.needs use
+    ledger-reserve-returns-clause-survivor-goal, ledger-grow-returns-clause-survivor-goal,
+    ledger-close-returns-clause-survivor-goal, ledger-close-returns-clause-survivor_funded-goal
+from Rattle.sgl.specs use occupied, live, releasable, copinned, granted, released
+from RattleGenerated.Prelude use
+    List, Some, [], length, refl, inl, inr, ℕ, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set, length-append
+from std.Path use ap, sym, ◌∙◌
+
+pub occupancy_write : (xs : List ℕ) (p old new : ℕ) → get_elem? xs p ≡ Some old →
+    occupied (set xs p new) + live old ≡ occupied xs + live new
+occupancy_write [] zero old new present = grind
+occupancy_write [] (suc p) old new present = grind
+occupancy_write (n ∷ xs) zero old new present = grind
+occupancy_write (n ∷ xs) (suc p) old new present = omega (occupancy_write xs p old new present)
+
+-- A fresh page is absent from the old row. In the extended row it occurs
+-- at exactly the new last index, and no old member moves.
+location : (refs row : List ℕ) (p : ℕ) → get_elem? refs p ≡ Some 0 →
+    releasable refs row → (i q : ℕ) → i < length (row ++ [ p ]) →
+    get_elem? (row ++ [ p ]) i ≡ Some q →
+    ((i < length row) × (get_elem? row i ≡ Some q) × (q ≢ p)) ⊎ ((i ≡ length row) × (q ≡ p))
+location refs row p fresh ok i q bound found =
+    let ways : (i < length row) ⊎ (i ≡ length row) = omega (length-append row [ p ]) in
+    elim ways [
+        inl earlier ↦
+            let here = sym (at_front row [ p ] i earlier) ∙ found in
+            let prior = ok i q earlier here in
+            inl (earlier, here, λ same. prior.1 (ap (get_elem? refs) same ∙ fresh))
+      | inr last ↦ inr (last, grind (at_end row p))
+    ]
+
+pub extend : (refs row : List ℕ) (p : ℕ) → get_elem? refs p ≡ Some 0 →
+    releasable refs row → releasable (set refs p 1) (row ++ [ p ])
+extend refs row p fresh ok i q bound found =
+    let place = location refs row p fresh ok in
+    let size = length-set refs p 1 in
+    elim (place i q bound found) [
+        inl earlier ↦
+            let prior = ok i q earlier.0 earlier.1 in
+            (omega prior.0,
+             λ absent. prior.1 (sym (at_set_other refs p q 1 earlier.2) ∙ absent),
+             λ j lim at_j. elim (place j q lim at_j) [
+                 inl old ↦ prior.2 j old.0 old.1
+               | inr new ↦ absurd (earlier.2 new.1)
+             ])
+      | inr last ↦
+            let valid = at_bound refs p fresh in
+            (grind, grind (at_set_same refs p 1 valid),
+             λ j lim at_j. elim (place j q lim at_j) [
+                 inl old ↦ absurd (old.2 last.1)
+               | inr new ↦ last.0 ∙ sym new.0
+             ])
+    ]
+
+pub exchange : (refs row peer : List ℕ) → copinned refs row peer → copinned refs peer row
+exchange refs row peer both =
+    (both.1, both.0, λ i j p bound here limit there. both.2 j i p limit there bound here)
+
+-- If a peer pin became zero, it cannot have been in the acquired row,
+-- so the off-row frame would force it to have been zero beforehand.
+pub after_grant : (before after row peer : List ℕ) →
+    length after ≡ length before → granted before after row (length row) →
+    releasable after row → releasable before peer → copinned after row peer
+after_grant before after row peer size delta held prior =
+    (held,
+     λ j p bound here.
+        let old = prior j p bound here in
+        (omega old.0,
+         λ dead. old.1 (sym (delta.1 p (λ i limit there. (held i p limit there).1 dead)) ∙ dead),
+         old.2),
+     λ i j p limit there bound here.
+        let old = prior j p bound here in
+        let present = get_elem?-eq-get_or before 0 old.0 in
+        let more = delta.0 i p (get_or before p 0) limit there present in
+        grind (old.1))
+
+-- The appended private page cannot be a peer pin. Every existing
+-- intersection is still at its original row index and retains its count.
+pub after_growth : (refs row peer : List ℕ) (p : ℕ) → get_elem? refs p ≡ Some 0 →
+    copinned refs row peer → copinned (set refs p 1) (row ++ [ p ]) peer
+after_growth refs row peer p fresh both =
+    let size = length-set refs p 1 in
+    (extend refs row p fresh both.0,
+     λ j q bound here.
+        let old = both.1 j q bound here in
+        let apart : q ≢ p = λ same. old.1 (ap (get_elem? refs) same ∙ fresh) in
+        (omega old.0, λ dead. old.1 (sym (at_set_other refs p q 1 apart) ∙ dead), old.2),
+     λ i j q limit there bound here.
+        let old = both.1 j q bound here in
+        let apart : q ≢ p = λ same. old.1 (ap (get_elem? refs) same ∙ fresh) in
+        elim (location refs row p fresh both.0 i q limit there) [
+            inl earlier ↦ λ single. both.2 i j q earlier.0 earlier.1 bound here
+                (sym (at_set_other refs p q 1 apart) ∙ single)
+          | inr last ↦ absurd (apart last.1)
+        ])
+
+-- A zero after release rules out membership of the closed row: a
+-- common pin had at least two readers and lost exactly one. The frame
+-- then contradicts the peer's original pin, even on a disjoint page.
+pub after_release : (before after row peer : List ℕ) →
+    length after ≡ length before → released before after row (length row) →
+    copinned before row peer → releasable after peer
+after_release before after row peer size delta both j p bound here =
+    let old = both.1 j p bound here in
+    let present = get_elem?-eq-get_or before 0 old.0 in
+    let shared : (i : ℕ) → i < length row → get_elem? row i ≡ Some p →
+            get_elem? after p ≢ Some 0 =
+        λ i limit there.
+            let multiple = both.2 i j p limit there bound here in
+            let left = delta.0 i p (get_or before p 0) limit there present in
+            grind (old.1) in
+    (omega old.0,
+     λ dead. old.1 (sym (delta.1 p (λ i limit there. shared i limit there dead)) ∙ dead),
+     old.2)
+
+-- Count distinct occupied slots by clearing the head in the proof only.
+-- Uniqueness ensures the remaining row still witnesses all its pins.
+without_head : (refs row : List ℕ) (p : ℕ) → releasable refs (p ∷ row) →
+    releasable (set refs p 0) row
+without_head refs row p ok i q bound here =
+    let old = ok (suc i) q omega here in
+    let apart : q ≢ p = λ same.
+        let at_head : get_elem? (p ∷ row) 0 ≡ Some q = grind in
+        let collision = old.2 0 omega at_head in
+        omega in
+    (omega (old.0, length-set refs p 0),
+     λ dead. old.1 (sym (at_set_other refs p q 0 apart) ∙ dead),
+     λ j limit there. omega (old.2 (suc j) omega there))
+
+pub fits : (refs row : List ℕ) → releasable refs row → length row ≤ occupied refs
+fits refs [] ok = omega
+fits refs (p ∷ row) ok =
+    let head = ok 0 p omega refl in
+    let present = get_elem?-eq-get_or refs 0 head.0 in
+    let counted : live (get_or refs p 0) ≡ 1 = grind (head.1) in
+    let paid = occupancy_write refs p (get_or refs p 0) 0 present in
+    omega (fits (set refs p 0) row (without_head refs row p ok))
+
+-- Compose reserve.ownership, grow.ownership and close.charge. The first
+-- row can be awaiting a late receipt throughout the peer's admission and
+-- private allocation. The caller identifies the rows and authenticates
+-- the receipt. Neither the page order nor an overlap count is assumed.
+pub fork_close : (before admitted after first peer : List ℕ) (p : ℕ) →
+    releasable before first → length admitted ≡ length before →
+    granted before admitted peer (length peer) → releasable admitted peer →
+    get_elem? admitted p ≡ Some 0 → length after ≡ length (set admitted p 1) →
+    released (set admitted p 1) after first (length first) →
+    releasable after (peer ++ [ p ]) × (length (peer ++ [ p ]) ≤ occupied after)
+fork_close before admitted after first peer p active same grant held fresh size delta =
+    let both = after_grant before admitted peer first same grant held active in
+    let grown = after_growth admitted peer first p fresh both in
+    let flipped = exchange (set admitted p 1) (peer ++ [ p ]) first grown in
+    let kept = after_release (set admitted p 1) after first (peer ++ [ p ]) size delta flipped in
+    (kept, fits after (peer ++ [ p ]) kept)
+
+pub ledger-reserve-returns-clause-survivor {𝓁} : ledger-reserve-returns-clause-survivor-goal {𝓁}
+ledger-reserve-returns-clause-survivor known accepted peer prior =
+    let a = known.args in
+    after_grant a.refs.old a.refs.new a.table.now peer
+        (grind (auto)) (grind (auto)) (grind (auto)) prior
+
+pub ledger-grow-returns-clause-survivor {𝓁} : ledger-grow-returns-clause-survivor-goal {𝓁}
+ledger-grow-returns-clause-survivor known accepted peer both =
+    let a = known.args in
+    let write : a.refs.new ≡ set a.refs.old a.page 1 = grind (auto) in
+    let append : a.table.new ≡ a.table.old ++ [ a.page ] = grind (auto) in
+    let free : get_elem? a.refs.old a.page ≡ Some 0 = grind in
+    rw (write, append) (after_growth a.refs.old a.table.old peer a.page free both)
+
+pub ledger-close-returns-clause-survivor {𝓁} : ledger-close-returns-clause-survivor-goal {𝓁}
+ledger-close-returns-clause-survivor known peer both =
+    let a = known.args in
+    after_release a.refs.old a.refs.new a.table.now peer (grind (auto)) (grind (auto)) both
+
+pub ledger-close-returns-clause-survivor_funded {𝓁} :
+    ledger-close-returns-clause-survivor_funded-goal {𝓁}
+ledger-close-returns-clause-survivor_funded known peer budget exact both prior joint =
+    let a = known.args in
+    let size : length a.refs.new ≡ length a.refs.old = grind (auto) in
+    let retained = after_release a.refs.old a.refs.new a.table.now peer size (grind (auto)) both in
+    let enough = fits a.refs.new peer retained in
+    grind (auto)

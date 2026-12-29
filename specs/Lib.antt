@@ -24,6 +24,14 @@ eligible refs table blocked =
 abbrev pub releasable : List ℕ → List ℕ → Type 0
 releasable refs table = eligible refs table 0
 
+-- Distinct rows may share any pages. Per-row validity rules out zero
+-- readers, and every intersection must account for at least two pins.
+abbrev pub copinned : List ℕ → List ℕ → List ℕ → Type 0
+copinned refs row peer =
+    releasable refs row × releasable refs peer ×
+    ((i j p : ℕ) → i < length row → get_elem? row i ≡ Some p →
+        j < length peer → get_elem? peer j ≡ Some p → get_elem? refs p ≢ Some 1)
+
 -- Every existing page is covered by a physical pin. Capacity for the
 -- unallocated suffix comes from committed slots not yet pinned.
 abbrev pub funded : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0

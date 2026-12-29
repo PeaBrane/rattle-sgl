@@ -61,9 +61,16 @@ if [[ $suite_option == --mutations ]]; then
     exit 0
 fi
 
+# One contract can produce a long context. Keep the first diagnostic and
+# every failed goal visible even when the final context fills the tail.
+proof_failure() {
+    awk 'NR <= 25 || /^(error:|goal | *goal | *-->)/ { print }' "$1" >&2
+    tail -n 80 "$1" >&2
+}
+
 if ! tools/build.sh "$upstream" "$out/checked"; then
     if [[ -f $out/checked/build.log ]]; then
-        tail -n 80 "$out/checked/build.log" >&2
+        proof_failure "$out/checked/build.log"
     fi
     exit 1
 fi
@@ -73,7 +80,7 @@ binary=$out/checked/sgl
 if ! RATTLE_ROUTE_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" \
     route pd hicache spec ranks delta dsa; then
     for log in "$out/protocols/"*.log; do
-        if [[ -f $log ]]; then tail -n 80 "$log" >&2; fi
+        if [[ -f $log ]]; then proof_failure "$log"; fi
     done
     exit 1
 fi
@@ -103,6 +110,9 @@ run_case route-index -m protocols.route.test_index "$route"
 run_case spec-batch -m tests.spec_batch "$binary" "$out/protocols/spec"
 run_case delta-guard -m tests.delta_guard_smoke "$out/protocols/delta"
 run_case crtc -m tests.crtc "$route"
+run_case adaptive-route -m tests.adaptive_route "$route"
+run_case backfill -m tests.backfill --binary "$binary"
+run_case survivor -m tests.survivor "$binary"
 run_case adversarial -m tests.adversarial --binary "$binary" --fork-matrix
 for suite in peer_interleave reactor reactor_worker pd_reactor tier_reactor tier_pressure tp_reactor modes_ledger; do
     run_case "$suite" -m "tests.$suite" --binary "$binary"
@@ -114,6 +124,7 @@ done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
 run_case pd-lazy -m tests.pd_lazy --binary "$binary"
+run_case adaptive-split -m tests.adaptive_split "$binary"
 # The --frontend variants include all base cases as well as HTTP clients.
 if [[ $suite_option != --frontend-follows ]]; then
     run_case local-index -m tests.local_index "$binary" "$route"

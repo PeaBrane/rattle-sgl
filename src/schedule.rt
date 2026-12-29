@@ -5,6 +5,95 @@
 //! A hint only authorizes a fetch attempt, never a restore.
 use crate::{handoff, residency, tier_gate};
 
+/// Zero means unobserved. Seed on the first receipt, then give each new
+/// sample a quarter of the weight, rounded to the nearest microsecond.
+#[total]
+pub fn smooth(old: u32, sample: u32) -> u32
+    ensures first { old ≡ 0 → result ≡ sample }
+    ensures next { 0 < old → result ≡ (3 * old + sample + 2) / 4 }
+{
+    if old == 0 { return sample; }
+    ((3 * (old as u64) + (sample as u64) + 2) / 4) as u32
+}
+
+/// One host has at most 256 pages, 128 rows and 16 tokens per local append.
+#[total]
+fn charge(count: usize, rate: u32) -> u64
+    ensures exact { count ≤ 256 → result ≡ count * rate }
+    ensures invalid { 256 < count → result ≡ 0 }
+    ensures bound { result ≤ 256 * 4294967295 }
+{
+    if count > 256 { return 0; }
+    (count as u64) * (rate as u64)
+}
+
+/// Rates are microseconds per 16-token page. Compare in sixteenths of
+/// a microsecond so a short append pays for every complete D→P image.
+/// This veto can only *remove* the local option in plan().
+#[total]
+pub fn faster_split(
+    suffix: usize, missing: usize, local: u32, prefill: u32, pd: u32, dp: u32,
+) -> bool
+    ensures exact {
+        (result ≡ true) ↔ ((0 < suffix) × (suffix ≤ 16) × (missing ≤ 256) ×
+            (0 < local) × (0 < prefill) × (0 < pd) × ((missing ≡ 0) ⊎ (0 < dp)) ×
+            (suffix * prefill + suffix * pd + 16 * (missing * dp) < suffix * local))
+    }
+{
+    if suffix == 0 || suffix > 16 || missing > 256 || local == 0 || prefill == 0 ||
+        pd == 0 || (missing != 0 && dp == 0) {
+        return false;
+    }
+    charge(suffix, prefill) + charge(suffix, pd) + 16 * charge(missing, dp) < charge(suffix, local)
+}
+
+/// Wire prices saturate rather than wrap under a long stall.
+#[total]
+fn micros(value: u64) -> u32
+    ensures exact { result ≡ min value 4294967295 }
+{
+    if value > 4294967295 { return 4294967295; }
+    value as u32
+}
+
+/// Estimate a queued row as one prefill page and one decode step. Missing
+/// decode, restore and peer samples use the fixed router's relative costs.
+#[total]
+pub fn prices(
+    pressure: usize, prefill: u32, decode: u32, pd: u32, restore: u32, onboard: u32, pull: u32,
+) -> (u32, u32, u32, u32)
+    ensures cold { (prefill ≡ 0) ⊎ (128 < pressure) → result ≡ (0, 0, 0, 0) }
+    ensures page {
+        0 < prefill → pressure ≤ 128 → result.1 ≡ min (prefill + pd) 4294967295
+    }
+    ensures wait {
+        0 < prefill → pressure ≤ 128 →
+        result.0 ≡ min (pressure * result.1 + pressure * (cond (eqb decode 0) result.1 decode)) 4294967295
+    }
+    ensures cpu {
+        0 < prefill → pressure ≤ 128 →
+        result.2 ≡ cond (eqb restore 0) (cond (eqb onboard 0) ((result.1 + 1) / 2) onboard)
+                         (min (restore + pd) 4294967295)
+    }
+    ensures peer {
+        0 < prefill → pressure ≤ 128 → result.3 ≡ cond (eqb pull 0) ((result.1 + 3) / 4) pull
+    }
+{
+    if prefill == 0 || pressure > 128 { return (0, 0, 0, 0); }
+    let page = micros((prefill as u64) + (pd as u64));
+    let step = if decode == 0 { page } else { decode };
+    let wait = micros(charge(pressure, page) + charge(pressure, step));
+    let cpu = if restore != 0 {
+        micros((restore as u64) + (pd as u64))
+    } else if onboard != 0 {
+        onboard
+    } else {
+        (((page as u64) + 1) / 2) as u32
+    };
+    let peer = if pull == 0 { (((page as u64) + 3) / 4) as u32 } else { pull };
+    (wait, page, cpu, peer)
+}
+
 /// D can restore consecutive pages without mirroring their ancestors to P.
 /// If P later needs the prefix, next() walks the holes. Only D onboarding
 /// can reopen the short local append after admission.

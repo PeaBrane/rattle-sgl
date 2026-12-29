@@ -2,6 +2,7 @@
 #![targets("x86_64-linux")]
 
 mod admit;
+mod backfill;
 mod cache;
 mod device;
 mod drain;
@@ -29,6 +30,8 @@ mod spec_pipe;
 mod stream_gate;
 mod tier;
 mod tier_gate;
+mod timing;
+mod victim;
 mod wire;
 
 use std::fmt::Write as FmtWrite;
@@ -43,6 +46,7 @@ struct Request {
     prediction: (u32, bool),
     left: usize,
     demand: usize,
+    credit: bool,
     table: Vec<usize>,
     ready: usize,
     issued: usize,
@@ -63,6 +67,8 @@ struct Scheduler {
     limit: usize,
     chunk: usize,
     serial: u64,
+    backfill: bool,
+    timing: timing::Costs,
 }
 
 impl Request {
@@ -94,15 +100,12 @@ impl Scheduler {
                 return false;
             }
         }
-        let Some(demand) = admit::needed(tokens.len(), left, self.pool.width) else {
-            return false;
-        };
-        if demand > self.pool.refs.len() {
-            return false;
-        }
+        let Some((demand, credit)) = admit::candidate(
+            tokens.len(), left, self.pool.width, self.pool.refs.len(), self.backfill,
+        ) else { return false; };
         self.waiting.push(Request {
             prompt: tokens.len(), lane: 0, pending: 0, prediction: (0, false),
-            id, tokens, left, demand, table: Vec::new(), ready: 0, issued: 0,
+            id, tokens, left, demand, credit, table: Vec::new(), ready: 0, issued: 0,
             ticket: 0, cancelled: false,
             hint: None, pull: None, checked_pages: 0,
         });
@@ -146,13 +149,29 @@ impl Scheduler {
         }
     }
 
-    fn admit_fifo(&mut self) {
+    fn admit_waiting(&mut self) {
         while let Some(i) = admit::head(self.waiting.len(), self.active.len(), self.limit) {
-            let table = self.pool.lookup(&self.waiting[i].tokens);
-            if !self.pool.reserve(&table, self.waiting[i].demand) {
+            let pool = &mut self.pool;
+            let (first, tail) = self.waiting[i..].split_first_mut().unwrap();
+            let mut table = pool.lookup(&first.tokens);
+            // Skip the second walk when even a cold head fits. A shared hit
+            // can still give the head priority inside pick.
+            let mut selected = i;
+            if first.credit && !tail.is_empty() && first.demand > pool.refs.len() - pool.committed {
+                let second = pool.lookup(&tail[0].tokens);
+                let Some(offset) = backfill::pick(
+                    &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
+                    &mut first.credit, &table, first.demand, &second, tail[0].demand,
+                ) else { break; };
+                if offset == 1 {
+                    selected += 1;
+                    table = second;
+                }
+                for &p in &table { pool.touch(p); }
+            } else if !pool.reserve(&table, first.demand) {
                 break;
             }
-            let mut r = self.waiting.remove(i);
+            let mut r = self.waiting.remove(selected);
             r.ready = table.len() * self.pool.width;
             self.pool.hits += r.ready;
             r.table = table;
@@ -163,7 +182,7 @@ impl Scheduler {
 
     fn issue(&mut self) {
         assert!(self.active.iter().all(|r| r.ticket == 0));
-        self.admit_fifo();
+        self.admit_waiting();
         self.dispatch(0, None);
     }
 
@@ -186,17 +205,27 @@ impl Scheduler {
             }
             let cpu = self.tier.as_ref().and_then(|t| t.hit(r, width));
             let decode = self.decode.as_ref().and_then(|t| t.hit(r, width));
+            let veto = self.timing.enabled && !pressure && r.ticket == 0 && r.ready < r.prompt &&
+                r.prompt - r.ready <= width && self.lazy.as_ref().is_some_and(|slots| {
+                    // A missing P page can precede other pages already on P.
+                    let missing = r.table[r.checked_pages..full].iter()
+                        .filter(|&&p| !residency::present(&slots[p])).count();
+                    self.timing.veto(self.tier.is_some(), r.prompt - r.ready, missing)
+                });
             let next = schedule::plan(
                 self.lazy.is_some() || (1..=4).contains(&lane), self.lazy.is_some(), self.tier.is_some(),
                 r.ticket, r.cancelled, r.pending, r.prompt, r.ready, r.tokens.len(), width,
-                self.chunk, r.checked_pages < full, pressure, r.issued, r.lane,
+                self.chunk, r.checked_pages < full, pressure || veto, r.issued, r.lane,
                 cpu.is_some(), peers.is_some() && r.hint.is_some(), decode.is_some(),
             );
             if next != lane { continue; }
             if lane == peer::IMPORT {
                 if peers.as_deref_mut().unwrap().attempt(
                     r, self.tier.as_mut().unwrap(), &mut self.serial, width,
-                ) { count += 1; }
+                ) {
+                    self.timing.start(peer::IMPORT);
+                    count += 1;
+                }
                 continue;
             }
             let old = r.table.len();
@@ -264,6 +293,9 @@ impl Scheduler {
         let start = r.ready;
         let (code, publish, terminal, recycle) =
             self.pool.step(r, ticket, token, eos, false, queued, limit);
+        if r.lane == 0 && r.ready > start {
+            self.timing.finish(0, start < r.prompt, r.ready - start);
+        }
         // Only the side completing a full page needs to write it back.
         // Never detach a private, partial or cancelled span.
         if self.decode.is_some() && r.ready > start && r.ready % self.pool.width == 0 {
@@ -285,7 +317,8 @@ impl Scheduler {
 
 // Trusted private pipe. Binary payloads immediately follow their header newline.
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let backfill = args.next_if(|arg| arg == "--backfill").is_some();
     if let Some(mode) = args.next() {
         let unified = mode == "--serve-split-peer";
         let lazy = mode == "--serve-pd" || unified;
@@ -305,11 +338,13 @@ fn main() {
             ports.push(worker);
         }
         let mut events = false;
+        let mut adaptive = false;
         let mut epoch = 0u64;
         let mut domain = 0u64;
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--kv-events" if !events => events = true,
+                "--adaptive-routing" if !adaptive && !tp2 && !speculative => adaptive = true,
                 "--peer-domain" if peer && domain == 0 => {
                     domain = args.next().unwrap().parse().unwrap();
                     assert!(domain > 0);
@@ -327,7 +362,7 @@ fn main() {
             tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
             decode: unified.then(|| tier::HiCache::new(256, 512, true)),
             lazy: lazy.then(|| vec![residency::empty(); 256]),
-            limit: 8, chunk: 128, serial: 0,
+            limit: 8, chunk: 128, serial: 0, backfill, timing: timing::Costs::new(adaptive),
         };
         let mut devices = Vec::new();
         let mut incarnation = None;
@@ -361,6 +396,7 @@ fn main() {
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
         tier: None, decode: None, lazy: None,
+        backfill, timing: timing::Costs::new(false),
         waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
     };
     let mut out = String::new();

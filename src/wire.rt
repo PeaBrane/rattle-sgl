@@ -64,6 +64,7 @@ fn parse_route(line: &str) -> Option<Route> {
         ("GET", "/routing") => Some(Route::Routing(1)),
         ("GET", "/routing/v2") => Some(Route::Routing(2)),
         ("GET", "/routing/v3") => Some(Route::Routing(3)),
+        ("GET", "/routing/v4") => Some(Route::Routing(4)),
         ("GET", "/cache") => Some(Route::Cache),
         ("POST", "/drop_gpu") => Some(Route::DropGpu),
         ("POST", "/drain") => Some(Route::Drain),

@@ -77,6 +77,13 @@ pub fn reserve(
         result ≡ true → specs.granted refs.old refs.new table.now (length table.now) ×
         specs.releasable refs.new table.now
     }
+    ensures overlap_bound {
+        result ≡ true → specs.overlap refs.old table.now ≤ length table.now
+    }
+    ensures survivor {
+        result ≡ true → (peer : List ℕ) → specs.releasable refs.old peer →
+        specs.copinned refs.new table.now peer
+    }
     ensures funded {
         result ≡ true →
         specs.funded (length refs.new) pinned.new committed.new (length table.now) demand
@@ -132,6 +139,10 @@ pub fn grow(
     }
     ensures live {
         (p : ℕ) → get_elem? refs.old p ≢ Some 0 → get_elem? refs.new p ≡ get_elem? refs.old p
+    }
+    ensures survivor {
+        result ≡ true → (peer : List ℕ) → specs.copinned refs.old table.old peer →
+        specs.copinned refs.new table.new peer
     }
     ensures funded {
         result ≡ true → specs.funded (length refs.old) pinned.old committed (length table.old) demand →
@@ -215,8 +226,9 @@ fn retire(
 /// Return (accepted, decide terminal, recycle row). An in-flight Stop decides
 /// the terminal now, but only its matching receipt can discharge the ledger.
 /// (closed, ticket) = (true, 0) is spent, even if peers still pin every page.
-/// The peer funding bound budgets for every page being a last reader.
-/// When pages are shared, the exact refund uses the smaller occupancy drop.
+/// The aggregate peer bound budgets for every page being a last reader.
+/// A concrete peer needs only its own pins and the joint suffix budget,
+/// even if both rows share the entire pool.
 #[total]
 pub fn close(
     refs: &mut [usize], table: &[usize], ranks: &mut [usize],
@@ -282,6 +294,17 @@ pub fn close(
     ensures shared {
         (i p n : ℕ) → i < length table.now → get_elem? table.now i ≡ Some p →
         get_elem? refs.old p ≡ Some n → 1 < n → get_elem? refs.new p ≢ Some 0
+    }
+    ensures survivor {
+        (peer : List ℕ) → specs.copinned refs.old table.now peer →
+        specs.releasable refs.new peer
+    }
+    ensures survivor_funded {
+        (peer : List ℕ) (budget : ℕ) → specs.occupied refs.old ≡ pinned.old →
+        specs.copinned refs.old table.now peer →
+        specs.funded (length refs.old) pinned.old committed.old (length peer) budget →
+        budget - length peer + (demand - length table.now) ≤ committed.old - pinned.old →
+        specs.funded (length refs.new) pinned.new committed.new (length peer) budget
     }
 {
     let (decide, outstanding) = crate::stream_gate::stop(!*closed, *ticket);

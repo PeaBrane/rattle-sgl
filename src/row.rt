@@ -163,6 +163,17 @@ pub fn complete(
         result.3 ≡ false → (refs.new ≡ refs.old) ×
         (pinned.new ≡ pinned.old) × (committed.new ≡ committed.old)
     }
+    ensures survivor {
+        (peer : List ℕ) → specs.copinned refs.old table.now peer →
+        specs.releasable refs.new peer
+    }
+    ensures survivor_funded {
+        (peer : List ℕ) (budget : ℕ) → specs.occupied refs.old ≡ pinned.old →
+        specs.copinned refs.old table.now peer →
+        specs.funded (length refs.old) pinned.old committed.old (length peer) budget →
+        budget - length peer + (demand - length table.now) ≤ committed.old - pinned.old →
+        specs.funded (length refs.new) pinned.new committed.new (length peer) budget
+    }
     ensures charge {
         result.3 ≡ true → (pinned.new ≤ pinned.old) × (pinned.new ≤ committed.new) ×
         (committed.new ≤ committed.old) ×

@@ -1,0 +1,90 @@
+#![dialect(Rattle)]
+
+//! Claim storage before the caller unlinks its old identity. Free-list
+//! membership and the correspondence between child counts and radix edges
+//! belong to the pool. Neither can override an outstanding pin.
+
+use crate::{ledger, pages};
+
+ghost { from native.List use get_elem?, set };
+
+/// A free-list entry takes precedence. Only an empty list permits an LRU
+/// scan. Every existing reader, including a detached writeback, keeps its
+/// pins while this row spends one slot of its own reservation.
+#[total]
+pub fn claim(
+    refs: &mut [usize], table: &mut Vec<usize>, pinned: &mut usize,
+    committed: usize, demand: usize, free: Option<usize>, children: &[usize], stamp: &[u64],
+) -> Option<usize>
+    ensures unchanged {
+        result ≡ None → (refs.new ≡ refs.old) × (table.new ≡ table.old) ×
+        (pinned.new ≡ pinned.old)
+    }
+    ensures leaf {
+        (p : ℕ) → result ≡ Some p →
+        (p < length refs.old) × (get_elem? refs.old p ≡ Some 0) ×
+        (get_elem? children.now p ≡ Some 0) × (free ≢ None → free ≡ Some p)
+    }
+    ensures oldest {
+        (p j : ℕ) → free ≡ None → result ≡ Some p → j < length refs.old →
+        get_elem? refs.old j ≡ Some 0 → get_elem? children.now j ≡ Some 0 →
+        (a b : ℕ) → get_elem? stamp.now p ≡ Some a → get_elem? stamp.now j ≡ Some b →
+        (a ≤ b) × (a ≡ b → p ≤ j)
+    }
+    ensures complete {
+        specs.funded (length refs.old) pinned.old committed (length table.old) demand →
+        length table.old < demand → length children.now ≡ length refs.old →
+        length stamp.now ≡ length refs.old → (j : ℕ) → j < length refs.old →
+        get_elem? refs.old j ≡ Some 0 → get_elem? children.now j ≡ Some 0 →
+        (free ≡ None) ⊎ (free ≡ Some j) → result ≢ None
+    }
+    ensures ownership {
+        (p : ℕ) → result ≡ Some p → (refs.new ≡ set refs.old p 1) ×
+        (get_elem? refs.new p ≡ Some 1) × (table.new ≡ table.old ++ [ p ]) ×
+        (specs.releasable refs.old table.old → specs.releasable refs.new table.new)
+    }
+    ensures charge {
+        result ≢ None → (pinned.new ≡ pinned.old + 1) × (pinned.new ≤ committed) ×
+        (specs.occupied refs.new ≡ specs.occupied refs.old + 1) ×
+        (length table.new ≡ length table.old + 1) ×
+        (committed - pinned.new - (demand - length table.new) ≡
+         committed - pinned.old - (demand - length table.old))
+    }
+    ensures funded {
+        specs.funded (length refs.old) pinned.old committed (length table.old) demand →
+        specs.funded (length refs.new) pinned.new committed (length table.new) demand
+    }
+    ensures live {
+        (p : ℕ) → get_elem? refs.old p ≢ Some 0 → get_elem? refs.new p ≡ get_elem? refs.old p
+    }
+    ensures leases {
+        (peer : List ℕ) → specs.releasable refs.old peer → specs.releasable refs.new peer
+    }
+    ensures survivor {
+        (peer : List ℕ) → specs.copinned refs.old table.old peer →
+        specs.copinned refs.new table.new peer
+    }
+    ensures peers {
+        (used budget : ℕ) →
+        specs.funded (length refs.old) pinned.old committed used budget →
+        budget - used + (demand - length table.old) ≤ committed - pinned.old →
+        specs.funded (length refs.new) pinned.new committed used budget
+    }
+{
+    let p = match free {
+        Some(p) => {
+            if p >= children.len() || children[p] != 0 {
+                return None;
+            }
+            p
+        }
+        None => match pages::victim(refs, children, stamp) {
+            None => return None,
+            Some(p) => p,
+        },
+    };
+    if !ledger::grow(refs, table, pinned, committed, demand, p) {
+        return None;
+    }
+    Some(p)
+}

@@ -1,9 +1,9 @@
 #![dialect(Rattle)]
 
-//! FIFO admission in pages. Callers must keep shared pages pinned.
+//! Page accounting and the FIFO guard shared by both admission policies.
 
-/// Select a single candidate. The caller retries the same head after a
-/// failed reservation and removes it only on admission or cancellation.
+/// Always try the head first. Remove it only on admission or cancellation.
+/// The optional backfill policy can spend that head's single bypass credit.
 #[total]
 pub fn head(waiting: usize, active: usize, limit: usize) -> Option<usize>
     ensures fifo {
@@ -71,6 +71,10 @@ pub fn needed(prompt: usize, limit: usize, width: usize) -> Option<usize>
         (0 < n) × (n ≤ prompt + (limit - 1)) ×
         ((n - 1) * width < prompt + (limit - 1)) × (prompt + (limit - 1) ≤ n * width)
     }
+    ensures work {
+        (n ready capacity : ℕ) → result ≡ Some n → n ≤ capacity →
+        (specs.life false 0 prompt ready limit).2 ≤ capacity * width
+    }
 {
     if prompt == 0 || limit == 0 || width == 0 {
         return None;
@@ -81,6 +85,40 @@ pub fn needed(prompt: usize, limit: usize, width: usize) -> Option<usize>
     }
     let tokens = prompt + decode;
     Some(1 + (tokens - 1) / width)
+}
+
+/// Create one waiting entry, including the credit used only if it becomes
+/// head. Replanning an existing entry must never call this constructor.
+#[total]
+pub fn candidate(
+    prompt: usize, limit: usize, width: usize, capacity: usize, enabled: bool,
+) -> Option<(usize, bool)>
+    ensures initial {
+        (n : ℕ) (credit : Bool) → result ≡ Some (n, credit) →
+        (credit ≡ enabled) × (0 < n) × (n ≤ capacity) ×
+        (0 < prompt) × (0 < limit) × (0 < width) ×
+        ((n - 1) * width < prompt + (limit - 1)) × (prompt + (limit - 1) ≤ n * width)
+    }
+    ensures complete {
+        0 < prompt → 0 < limit → 0 < width →
+        prompt + (limit - 1) ≤ types.admit-MAX_TOKENS →
+        1 + (prompt + (limit - 1) - 1) / width ≤ capacity →
+        result ≡ Some (1 + (prompt + (limit - 1) - 1) / width, enabled)
+    }
+    ensures work {
+        (n ready : ℕ) (credit : Bool) → result ≡ Some (n, credit) →
+        (specs.life false 0 prompt ready limit).2 ≤ capacity * width
+    }
+{
+    match needed(prompt, limit, width) {
+        None => None,
+        Some(n) => {
+            if n > capacity {
+                return None;
+            }
+            Some((n, enabled))
+        }
+    }
 }
 
 /// Committed includes pinned pages plus all remaining private suffixes.

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{ledger, pages, prefix, stream_gate};
+use crate::{ledger, prefix, stream_gate, victim};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -41,7 +41,7 @@ impl Pool {
         }
     }
 
-    fn touch(&mut self, p: usize) {
+    pub(crate) fn touch(&mut self, p: usize) {
         self.tick += 1;
         self.ages[p] = self.tick;
     }
@@ -125,25 +125,25 @@ impl Pool {
     }
 
     pub fn allocate(&mut self, table: &mut Vec<usize>, demand: usize) {
-        let p = match self.free.pop() {
-            Some(p) => p,
-            None => {
-                let p = pages::victim(&self.refs, &self.children, &self.ages)
-                    .expect("admission invariant: missing evictable leaf");
-                let parent = self.parent[p];
-                let i = self.next[parent].iter().position(|&v| v == p).unwrap();
-                self.next[parent].swap_remove(i);
-                if parent < self.refs.len() {
-                    self.children[parent] -= 1;
-                }
-                self.keys[p].clear();
-                self.cached -= 1;
-                p
+        let free = self.free.last().copied();
+        let p = victim::claim(
+            &mut self.refs, table, &mut self.pinned, self.committed, demand,
+            free, &self.children, &self.ages,
+        ).expect("admission invariant: missing funded leaf");
+        // Keep the first pin and removal of the old identity in one turn.
+        if free.is_some() {
+            assert!(self.keys[p].is_empty());
+            self.free.pop();
+        } else {
+            let parent = self.parent[p];
+            let i = self.next[parent].iter().position(|&v| v == p).unwrap();
+            self.next[parent].swap_remove(i);
+            if parent < self.refs.len() {
+                self.children[parent] -= 1;
             }
-        };
-        assert!(ledger::grow(
-            &mut self.refs, table, &mut self.pinned, self.committed, demand, p,
-        ));
+            self.keys[p].clear();
+            self.cached -= 1;
+        }
         self.touch(p);
     }
 

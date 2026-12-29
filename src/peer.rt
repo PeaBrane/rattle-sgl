@@ -172,6 +172,7 @@ impl Links {
             return true;
         }
         if installed {
+            s.timing.finish(IMPORT, true, 1);
             self.imports += 1;
         } else if !t.contains(&r.tokens[..r.ready + s.pool.width]) {
             self.misses += 1;

@@ -94,6 +94,7 @@ struct Registry {
     vocab: u32,
     route_epoch: u64,
     route_seq: u64,
+    split: bool,
     clients: Vec<Client>,
     // Clients must choose unique IDs for this process lifetime. Never evict
     // tombstones: a delayed DELETE must not cancel a different request.
@@ -191,12 +192,18 @@ impl Registry {
         let gpu = s.pool.hints();
         let mut cpu = HashMap::new();
         for side in s.tier.iter().chain(&s.decode) {
-            cpu.extend(if version == 3 { side.exportable() } else { side.hints(&gpu) });
+            cpu.extend(if version >= 3 && self.peers.is_some() { side.exportable() } else { side.hints(&gpu) });
         }
         let mut body = format!("[{version},{},{},{},{},{},{}", s.pool.width, self.route_epoch,
                                self.route_seq, s.active.len() + s.waiting.len(), gpu.len(), cpu.len());
-        if version == 3 {
-            write!(body, ",{}", self.peers.as_ref().unwrap().domain).unwrap();
+        if version >= 3 {
+            write!(body, ",{}", self.peers.as_ref().map_or(0, |p| p.domain)).unwrap();
+        }
+        if version == 4 {
+            let prices = s.timing.quote(s.tier.is_some(), self.split, s.active.len() + s.waiting.len());
+            for price in prices {
+                write!(body, ",{price}").unwrap();
+            }
         }
         for (key, parent) in gpu.iter().chain(cpu.iter()) {
             if version >= 2 {
@@ -235,7 +242,7 @@ impl Registry {
             }
         }
         if !scheduler.waiting.is_empty() && (devices.len() > 1 || inflight(scheduler) == 0) {
-            scheduler.admit_fifo();
+            scheduler.admit_waiting();
         }
         if let Some(peers) = &mut self.peers {
             busy |= peers.tick(scheduler, self.draining, &mut self.stale);
@@ -250,6 +257,7 @@ impl Registry {
             let count = scheduler.dispatch(device.lane, None);
             if count != 0 {
                 self.max_batch = self.max_batch.max(count);
+                scheduler.timing.start(device.lane);
                 device.submit(scheduler, count);
                 busy = true;
             }
@@ -295,6 +303,8 @@ impl Registry {
             self.dp_pages += 1;
             if r.cancelled {
                 assert!(!s.retire(i, ticket));
+            } else {
+                s.timing.finish(lane, true, 1);
             }
             return;
         }
@@ -336,6 +346,13 @@ impl Registry {
                 _ => Some(false),
             }
         };
+        if settled.is_some() && !r.cancelled {
+            let units = match lane {
+                4 | tier::RESTORE | tier::D_RESTORE => 1,
+                _ => r.issued - r.ready,
+            };
+            s.timing.finish(lane, r.ready < r.prompt, units);
+        }
         match settled {
             None => self.stale += 1,
             Some(false) => {}
@@ -508,6 +525,7 @@ pub fn run(mut scheduler: Scheduler, port: u16, mut devices: Vec<Device>, events
     let mut registry = Registry {
         vocab: if ranks.is_some() { crate::rank_native::VOCAB } else { wire::VOCAB },
         events, route_epoch: epoch, route_seq: 0,
+        split: devices.iter().any(|d| d.lane == 2),
         clients: Vec::new(), ids: HashSet::new(), draining: false,
         terminals: 0, cancelled: 0, stale: 0, max_batch: 0,
         speculative: SpecCounts::default(),

@@ -38,6 +38,10 @@ check_rejection local_under_pressure residency \
     '    if !pressure && ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
     '    if ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
     residency-choose returns-then-delta-le16-clause-pressure_veto
+check_rejection bypass_credit backfill \
+    '    *credit = false;' \
+    '    *credit = true;' \
+    backfill-pick returns-clause-spent
 check_rejection stale_retract ledger \
     '    if issued == 0 || issued != completed || !quiet || !private || cleared >= until {' \
     '    if issued == 0 || !quiet || !private || cleared >= until {' \

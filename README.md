@@ -27,6 +27,11 @@ request's history. Once stopped, it cannot commit new output. A
 and writes its own page while cancellation is in flight. A duplicate
 receipt cannot spend that peer's ticket.
 
+The [shared ownership contracts](proofs/Shared.antt) connect prefix grants,
+growth and late release for two overlapping tables. See [admission and
+routing under pressure](docs/pressure.md) for the assumptions, the opt-in
+one-request bypass and the adaptive local, peer and split policies.
+
 The [caller obligations](notes/scheduler.md) still matter. The event loop
 must select the right row, supply truthful completion fences, apply each
 decision once and maintain the cache. The full concurrent server remains
