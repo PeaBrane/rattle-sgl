@@ -18,6 +18,7 @@ class Request:
     ready: int = 0
     output: list[int] = field(default_factory=list)
     cancelled: bool = False
+    bypassed: bool = False
 
     def work_left(self) -> int:
         return len(self.prompt) + self.limit - 1 - self.ready
@@ -27,7 +28,9 @@ class Request:
 
 
 class History:
-    def __init__(self, driver: Driver, pages: int, width: int, batch: int, chunk: int):
+    def __init__(self, driver: Driver, pages: int, width: int, batch: int, chunk: int, *, backfill=False):
+        self.backfill = backfill
+        self.bypasses = 0
         self.driver = driver
         self.pages, self.width, self.batch, self.chunk = pages, width, batch, chunk
         self.live: dict[int, Request] = {}
@@ -96,6 +99,31 @@ class History:
         needed = (row.start + len(row.tokens) + self.width - 1) // self.width
         return row.pages[:needed]
 
+    def check_admissions(self, rows: list[Row]):
+        issued = {row.rid for row in rows}
+        assert len(issued) == len(rows)
+        assert {rid for rid, r in self.live.items() if r.ready} <= issued
+        waiting = [rid for rid, r in self.live.items() if not r.ready]
+        entering = [row for row in rows if not self.live[row.rid].ready]
+        n = len(entering)
+        if {row.rid for row in entering} == set(waiting[:n]):
+            return
+        assert self.backfill and 0 < n < len(waiting), "FIFO"
+        assert [row.rid for row in entering] == waiting[:n - 1] + [waiting[n]], "skipped successor"
+        head = self.live[waiting[n - 1]]
+        assert not head.bypassed, "second admission past the same head"
+        head.bypassed = True
+        self.bypasses += 1
+        # Reconstruct the commitment without the bypass from distinct
+        # physical pages and unallocated tails, independently of pool stats.
+        other = [row for row in rows if row.rid != waiting[n]]
+        pins = {page for row in other for page in self.used_pages(row)}
+        tails = sum(self.live[row.rid].demand(self.width) - len(self.used_pages(row)) for row in other)
+        assert len(pins) + tails + head.demand(self.width) > self.pages, "bypassed a cold fit"
+        # Only the immediate successor can add work ahead of this request.
+        # Give it exactly its unprocessed inputs, once, including future decode.
+        head.deadline += self.live[waiting[n]].work_left() - entering[-1].start
+
     def plan(self) -> list[Row]:
         assert self.live and not self.flight
         self.rounds += 1
@@ -103,8 +131,7 @@ class History:
         self.log.append(f"round {self.rounds} {rows}")
         assert rows, "no work with outstanding requests and no pending completion"
         assert len(rows) <= self.batch
-        assert sorted(row.rid for row in rows) == sorted(list(self.live)[: len(rows)]), "FIFO"
-        assert {rid for rid, r in self.live.items() if r.ready} <= {r.rid for r in rows}
+        self.check_admissions(rows)
         readers, writers = set(), set()
         for row in rows:
             req = self.live[row.rid]
@@ -199,9 +226,9 @@ class History:
 
 
 @contextmanager
-def trial(binary: str, label: str, pages: int, width: int, batch: int, chunk: int):
-    driver = Driver(binary, pages, width, batch, chunk)
-    history = History(driver, pages, width, batch, chunk)
+def trial(binary: str, label: str, pages: int, width: int, batch: int, chunk: int, *, backfill=False):
+    driver = Driver(binary, pages, width, batch, chunk, backfill=backfill)
+    history = History(driver, pages, width, batch, chunk, backfill=backfill)
     try:
         yield history
         history.drain()
@@ -410,12 +437,12 @@ def fork_matrix(binary):
     print(f"ok {count} bounded fork histories", flush=True)
 
 
-def explore(binary: str, seed: int):
+def explore(binary: str, seed: int, *, backfill=False):
     rng = random.Random(seed)
     pages, width = rng.randint(1, 7), rng.randint(1, 4)
     capacity = pages * width
     batch, chunk = rng.randint(1, 4), rng.randint(1, capacity + 1)
-    with trial(binary, f"seed {seed}", pages, width, batch, chunk) as h:
+    with trial(binary, f"seed {seed} {backfill=}", pages, width, batch, chunk, backfill=backfill) as h:
         def arrive():
             size = rng.choice([1, capacity, rng.randint(1, capacity)])
             n = rng.randint(1, size)
@@ -438,6 +465,7 @@ def explore(binary: str, seed: int):
             if len(h.live) < 10 and rng.randrange(2):
                 arrive()
             h.complete()
+    return h.bypasses
 
 
 def main():
@@ -460,9 +488,11 @@ def main():
         print(f"ok {case.__name__}", flush=True)
     if args.fork_matrix:
         fork_matrix(args.binary)
+    bypasses = 0
     for seed in range(args.seed, args.seed + args.seeds):
         explore(args.binary, seed)
-    print(f"ok {args.seeds} random histories starting at seed {args.seed}")
+        bypasses += explore(args.binary, seed, backfill=True)
+    print(f"ok {args.seeds} random seeds from {args.seed} under FIFO and backfill ({bypasses} bypasses)")
 
 
 if __name__ == "__main__":
