@@ -168,6 +168,16 @@ protocol. There is no whole-server liveness or numerical correctness proof.
 
 ## Validation record
 
+The [Linux verdict step at `987dba0`](https://github.com/PeaBrane/rattle-sgl/actions/runs/52423884485/job/162166413510)
+checked the host and seven protocol binaries at Rattle `3237c1496`.
+The new obligations cover two overlapping tables through grant, private
+growth and release, leaf selection and pinning, one head's bypass decision,
+split cost comparison and local or peer cost arithmetic. The same step ran
+the full-pool Stop case, FIFO and bypass transcripts, and placement reversals
+on CPU. Clocks, queue identity, polling, the global radix forest and
+physical device quiescence remain caller responsibilities. The subsequent
+finite waiting-history lemma is separate from that verdict.
+
 The concurrent host at `a2544e5` passed Rattle `3237c1496`. The executable
 and verdict matched at SHA-256
 `6dd69cf69c099c29eeeccd2597f1efc4cff1823eb209eb593d9c658bb7c93eec`.
