@@ -13,8 +13,14 @@ ghost { from native.List use get_elem?, set };
 /// pins while this row spends one slot of its own reservation.
 #[total]
 pub fn claim(
-    refs: &mut [usize], table: &mut Vec<usize>, pinned: &mut usize,
-    committed: usize, demand: usize, free: Option<usize>, children: &[usize], stamp: &[u64],
+    refs: &mut [usize],
+    table: &mut Vec<usize>,
+    pinned: &mut usize,
+    committed: usize,
+    demand: usize,
+    free: Option<usize>,
+    children: &[usize],
+    stamp: &[u64],
 ) -> Option<usize>
     ensures unchanged {
         result ≡ None → (refs.new ≡ refs.old) × (table.new ≡ table.old) ×

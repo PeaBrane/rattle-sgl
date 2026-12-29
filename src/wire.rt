@@ -53,9 +53,12 @@ fn decimal<T: FromStr>(value: &str) -> Option<T> {
 
 fn parse_route(line: &str) -> Option<Route> {
     let mut fields = line.split(' ');
-    let (Some(method), Some(target), Some("HTTP/1.1"), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
+    let (Some(method), Some(target), Some("HTTP/1.1"), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
         return None;
     };
     match (method, target) {
@@ -134,7 +137,9 @@ fn body_length<'a>(headers: impl Iterator<Item = &'a str>, generate: bool) -> Op
             || !name.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
             })
-            || !value.bytes().all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+            || !value
+                .bytes()
+                .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
         {
             return None;
         }
@@ -214,9 +219,15 @@ pub fn parse(bytes: &[u8]) -> Input {
         return Input::Bad;
     }
     let head_limit = bytes.len().min(MAX_HEAD_BYTES);
-    let Some(head_end) = bytes[..head_limit].windows(4).position(|window| window == b"\r\n\r\n")
+    let Some(head_end) = bytes[..head_limit]
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
     else {
-        return if bytes.len() >= MAX_HEAD_BYTES { Input::Bad } else { Input::More };
+        return if bytes.len() >= MAX_HEAD_BYTES {
+            Input::Bad
+        } else {
+            Input::More
+        };
     };
     let Ok(head) = str::from_utf8(&bytes[..head_end]) else {
         return Input::Bad;
@@ -250,7 +261,7 @@ pub fn parse(bytes: &[u8]) -> Input {
 pub fn head() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
       Cache-Control: no-cache, no-transform\r\nConnection: close\r\n\r\n"
-        .to_vec()
+    .to_vec()
 }
 
 fn decimal_bytes(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
@@ -269,8 +280,11 @@ pub fn event(id: u64, token: u32) -> Vec<u8> {
     let mut a = [0; 20];
     let mut b = [0; 20];
     let parts: [&[u8]; 5] = [
-        b"data: {\"id\":", decimal_bytes(id, &mut a),
-        b",\"token\":", decimal_bytes(u64::from(token), &mut b), b"}\n\n",
+        b"data: {\"id\":",
+        decimal_bytes(id, &mut a),
+        b",\"token\":",
+        decimal_bytes(u64::from(token), &mut b),
+        b"}\n\n",
     ];
     parts.concat()
 }

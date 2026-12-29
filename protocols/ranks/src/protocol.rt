@@ -15,8 +15,16 @@ fn installable(old: Plan, p: Plan, s: Cursor, rank: u64) -> bool
         (old.0 ≡ p.0) × (p.1 ≡ old.1 + 1) × (0 < p.2) × (0 < p.3)
     }
 {
-    rank == 0 && s.1 == 4 && s.2 == 4 && s.4 != 0 &&
-    old.0 == p.0 && p.0 != 0 && p.1 != 0 && p.1 - 1 == old.1 && p.2 != 0 && p.3 != 0
+    rank == 0
+        && s.1 == 4
+        && s.2 == 4
+        && s.4 != 0
+        && old.0 == p.0
+        && p.0 != 0
+        && p.1 != 0
+        && p.1 - 1 == old.1
+        && p.2 != 0
+        && p.3 != 0
 }
 
 #[total]
@@ -173,10 +181,14 @@ fn ep_ports(m: Splits, rank: u64, i: u64) -> Splits
     }
 {
     if rank == 0 {
-        if i == 0 { return (m.0, m.1, m.0, m.2); }
+        if i == 0 {
+            return (m.0, m.1, m.0, m.2);
+        }
         return (m.0, m.2, m.0, m.1);
     }
-    if i == 0 { return (m.2, m.3, m.1, m.3); }
+    if i == 0 {
+        return (m.2, m.3, m.1, m.3);
+    }
     (m.1, m.3, m.2, m.3)
 }
 
@@ -195,9 +207,15 @@ fn ep_evidence(op: u64, rank: u64, i: u64, m: Splits, w: Splits, quiet: bool) ->
     ensures counts { ((op ≡ 2) ⊎ (op ≡ 3)) → result ≡ true → w ≡ specs.ports m rank i }
     ensures drained { op ≡ 3 → result ≡ true → quiet ≡ true }
 {
-    if op == 1 { return ep_matches(m, w); }
-    if op != 2 && op != 3 { return true; }
-    if op == 3 && !quiet { return false; }
+    if op == 1 {
+        return ep_matches(m, w);
+    }
+    if op != 2 && op != 3 {
+        return true;
+    }
+    if op == 3 && !quiet {
+        return false;
+    }
     ep_matches(ep_ports(m, rank, i), w)
 }
 
@@ -205,8 +223,15 @@ fn ep_evidence(op: u64, rank: u64, i: u64, m: Splits, w: Splits, quiet: bool) ->
 // reduction. A done receipt fences every stream using that ordinal's buffers.
 #[total]
 pub fn ep_step(
-    old: Plan, s: Cursor, m: Splits, p: Plan, op: u64, rank: u64, index: u64,
-    w: Splits, quiet: bool,
+    old: Plan,
+    s: Cursor,
+    m: Splits,
+    p: Plan,
+    op: u64,
+    rank: u64,
+    index: u64,
+    w: Splits,
+    quiet: bool,
 ) -> (Plan, Cursor, Splits)
     ensures propose {
         op ≡ 0 → result ≡ cond (eqb p.3 2 && specs.epFits w && specs.installable old p s rank)
@@ -234,12 +259,18 @@ pub fn ep_step(
     }
 {
     if op == 0 {
-        if p.3 != 2 || !ep_fits(w) { return (old, s, m); }
+        if p.3 != 2 || !ep_fits(w) {
+            return (old, s, m);
+        }
         let (plan, cursor) = step(old, s, p, op, rank, index);
-        if plan.1 == old.1 { return (old, s, m); }
+        if plan.1 == old.1 {
+            return (old, s, m);
+        }
         return (plan, cursor, w);
     }
-    if !ep_evidence(op, rank, index, m, w, quiet) { return (old, s, m); }
+    if !ep_evidence(op, rank, index, m, w, quiet) {
+        return (old, s, m);
+    }
     let (plan, cursor) = step(old, s, p, op, rank, index);
     (plan, cursor, m)
 }

@@ -1,20 +1,22 @@
-from RattleGenerated.Prelude use false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌
 from Rattle.sgl.specs use Splits, ack, close, epEvidence
+from RattleGenerated.Prelude use false, true, ℕ, ◌+◌, ◌<◌, ◌≡◌
 
 -- The two ranks' reported vectors need not be identical. Every send must
 -- match its peer's receive, including each rank's own local assignment.
-pub peer-counts : (m a b : Splits) (i : ℕ) →
-    epEvidence 2 0 i m a false ≡ true → epEvidence 2 1 i m b false ≡ true →
-    (a.0 ≡ a.2) × (a.1 ≡ b.2) × (b.0 ≡ a.3) × (b.1 ≡ b.3)
+pub peer-counts : (m a b : Splits) (i : ℕ)
+    → epEvidence 2 0 i m a false ≡ true
+    → epEvidence 2 1 i m b false ≡ true
+    → (a.0 ≡ a.2) × (a.1 ≡ b.2) × (b.0 ≡ a.3) × (b.1 ≡ b.3)
 peer-counts m a b i first second = grind
 
 -- Rank 1 has neither outgoing nor incoming assignments. In sender-first
 -- order it must still join its permitted peer, even after cancellation.
-pub idle-drain : (n i : ℕ) → i < 2 →
-    (epEvidence 2 1 i (n, 0, 0, 0) (0, 0, 0, 0) false ≡ true) ×
-    (ack (i, 1, 2, true, 0) 2 i 2 ≡ (i, 2, 2, true, 0)) ×
-    (epEvidence 3 1 i (n, 0, 0, 0) (0, 0, 0, 0) false ≡ false) ×
-    (epEvidence 3 1 i (n, 0, 0, 0) (0, 0, 0, 0) true ≡ true) ×
-    (ack (i, 2, 3, true, 0) 3 i 2 ≡ (i + 1, 1, 1, true, 0)) ×
-    (close (i + 1, 1, 1, true, 0) 5 0 2 ≡ (i + 1, 1, 1, true, 2))
+pub idle-drain : (n i : ℕ)
+    → i < 2
+    → (epEvidence 2 1 i (n, 0, 0, 0) (0, 0, 0, 0) false ≡ true)
+      × (ack (i, 1, 2, true, 0) 2 i 2 ≡ (i, 2, 2, true, 0))
+      × (epEvidence 3 1 i (n, 0, 0, 0) (0, 0, 0, 0) false ≡ false)
+      × (epEvidence 3 1 i (n, 0, 0, 0) (0, 0, 0, 0) true ≡ true)
+      × (ack (i, 2, 3, true, 0) 3 i 2 ≡ (i + 1, 1, 1, true, 0))
+      × (close (i + 1, 1, 1, true, 0) 5 0 2 ≡ (i + 1, 1, 1, true, 2))
 idle-drain n i bound = grind

@@ -6,8 +6,15 @@
 /// 0 keep, 1 patch, 2 replace, 3 invalidate. An invalid row retains its watermark.
 #[total]
 pub fn advance(
-    epoch: u64, seq: u64, ready: bool, queue: u32,
-    incoming: u64, id: u64, load: u32, snapshot: bool, fits: bool,
+    epoch: u64,
+    seq: u64,
+    ready: bool,
+    queue: u32,
+    incoming: u64,
+    id: u64,
+    load: u32,
+    snapshot: bool,
+    fits: bool,
 ) -> (u64, u64, bool, u32, u8)
     ensures monotone {
         (epoch < result.0) ⊎ ((epoch ≡ result.0) × (seq ≤ result.1))
@@ -62,8 +69,14 @@ pub fn advance(
 /// A child must have been observed at least as recently as its parent.
 /// A GPU prefix may continue on the CPU, but cannot jump back onto the GPU.
 #[total]
-pub fn extend(parent: u64, observed: u64, gpu: u32, cpu: u32, device: bool, pages: u32)
-    -> Option<(u32, u32)>
+pub fn extend(
+    parent: u64,
+    observed: u64,
+    gpu: u32,
+    cpu: u32,
+    device: bool,
+    pages: u32,
+) -> Option<(u32, u32)>
     ensures reachable {
         (p : ℕ × ℕ) → result ≡ Some p →
         (parent ≤ observed) × (p.0 + p.1 ≡ gpu + cpu + 1) × (p.0 + p.1 ≤ pages)

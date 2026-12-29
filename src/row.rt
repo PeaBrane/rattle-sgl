@@ -26,9 +26,19 @@ pub fn extent(ready: usize, stored: usize, budget: usize) -> usize
 /// A pending PD copy reuses the extent but never the compute ticket.
 #[total]
 pub fn issue(
-    closed: bool, ticket: &mut u64, serial: &mut u64, left: usize,
-    ready: usize, issued: usize, stored: usize, width: usize, used: usize,
-    demand: usize, pinned: usize, committed: usize, capacity: usize,
+    closed: bool,
+    ticket: &mut u64,
+    serial: &mut u64,
+    left: usize,
+    ready: usize,
+    issued: usize,
+    stored: usize,
+    width: usize,
+    used: usize,
+    demand: usize,
+    pinned: usize,
+    committed: usize,
+    capacity: usize,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((closed ≡ false) × (ticket.old ≡ 0) ×
@@ -47,12 +57,22 @@ pub fn issue(
     }
     ensures held { result ≡ false → (serial.new ≡ serial.old) × (ticket.new ≡ ticket.old) }
 {
-    if closed || *ticket != 0 || *serial == crate::page::MAX || left == 0 ||
-        ready >= issued || issued > stored || !ledger::span(issued, width, used) {
+    if closed
+        || *ticket != 0
+        || *serial == crate::page::MAX
+        || left == 0
+        || ready >= issued
+        || issued > stored
+        || !ledger::span(issued, width, used)
+    {
         return false;
     }
-    if used > demand || used > pinned || pinned > committed || committed > capacity ||
-        demand - used > committed - pinned {
+    if used > demand
+        || used > pinned
+        || pinned > committed
+        || committed > capacity
+        || demand - used > committed - pinned
+    {
         return false;
     }
     *serial += 1;
@@ -65,8 +85,15 @@ pub fn issue(
 /// first since a newly admitted prefix can have ready > issued.
 #[total]
 fn classify(
-    current: u64, completed: u64, closed: bool, left: usize, ready: usize,
-    issued: usize, stored: usize, eos: bool, room: bool,
+    current: u64,
+    completed: u64,
+    closed: bool,
+    left: usize,
+    ready: usize,
+    issued: usize,
+    stored: usize,
+    eos: bool,
+    room: bool,
 ) -> (u8, bool, bool, usize)
     ensures stale {
         (current ≡ 0) ⊎ (current ≢ completed) → result ≡ (5, false, false, left)
@@ -99,8 +126,15 @@ fn classify(
         return (6, false, false, left);
     }
     let (_, next, final_chunk) = progress::advance(stored - ready, left, issued - ready);
-    let (code, publish, terminal, _) =
-        stream_gate::settle(current, completed, closed, left, final_chunk, eos, room);
+    let (code, publish, terminal, _) = stream_gate::settle(
+        current,
+        completed,
+        closed,
+        left,
+        final_chunk,
+        eos,
+        room,
+    );
     let remaining = if code == 1 { next } else { left };
     (code, publish, terminal || closed, remaining)
 }
@@ -110,10 +144,21 @@ fn classify(
 /// Only an increase of ready authorizes installing new prefix edges.
 #[total]
 pub fn complete(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
-    closed: &mut bool, ticket: &mut u64, completed: u64, left: &mut usize,
-    ready: &mut usize, issued: usize, stored: usize, eos: bool, room: bool,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    closed: &mut bool,
+    ticket: &mut u64,
+    completed: u64,
+    left: &mut usize,
+    ready: &mut usize,
+    issued: usize,
+    stored: usize,
+    eos: bool,
+    room: bool,
 ) -> (u8, bool, bool, bool)
     ensures stale {
         (ticket.old ≡ 0) ⊎ (ticket.old ≢ completed) → result ≡ (5, false, false, false)
@@ -182,8 +227,9 @@ pub fn complete(
         specs.released refs.old refs.new table.now (length table.now)
     }
 {
-    let (code, publish, retire, remaining) =
-        classify(*ticket, completed, *closed, *left, *ready, issued, stored, eos, room);
+    let (code, publish, retire, remaining) = classify(
+        *ticket, completed, *closed, *left, *ready, issued, stored, eos, room,
+    );
     if code > 4 {
         return (code, false, false, false);
     }
@@ -210,10 +256,21 @@ pub fn complete(
 /// calls. The host still has to deliver the real quiescent acknowledgement.
 #[total]
 pub fn cancel_trace(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
-    frontier: u64, previous: u64, left: usize, start: usize, issued: usize,
-    stored: usize, width: usize, eos: bool, room: bool,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    frontier: u64,
+    previous: u64,
+    left: usize,
+    start: usize,
+    issued: usize,
+    stored: usize,
+    width: usize,
+    eos: bool,
+    room: bool,
 ) -> bool
     ensures finishes {
         frontier < types.page-MAX → 0 < left → start < issued → issued ≤ stored →
@@ -239,33 +296,94 @@ pub fn cancel_trace(
     let mut closed = false;
     let mut remaining = left;
     let mut ready = start;
-    if !issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
-              table.len(), demand, *pinned, *committed, refs.len()) {
+    if !issue(
+        closed,
+        &mut ticket,
+        &mut serial,
+        left,
+        ready,
+        issued,
+        stored,
+        width,
+        table.len(),
+        demand,
+        *pinned,
+        *committed,
+        refs.len(),
+    ) {
         return false;
     }
     let sent = ticket;
     let stopped = ledger::close(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        true,
+        0,
     );
     prove! { stopped ≡ (true, true, false) };
     let old = if previous < sent { previous } else { frontier };
     let stale = complete(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
-        old, &mut remaining, &mut ready, issued, stored, eos, room,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        old,
+        &mut remaining,
+        &mut ready,
+        issued,
+        stored,
+        eos,
+        room,
     );
     prove! { stale ≡ (5, false, false, false) };
     prove! { (closed ≡ true) × (ticket ≡ sent) × (ready ≡ start) × (remaining ≡ left) };
     let late = complete(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
-        sent, &mut remaining, &mut ready, issued, stored, eos, room,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        sent,
+        &mut remaining,
+        &mut ready,
+        issued,
+        stored,
+        eos,
+        room,
     );
     if !late.3 {
         return false;
     }
     prove! { late ≡ (3, false, false, true) };
     let duplicate = complete(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
-        sent, &mut remaining, &mut ready, issued, stored, eos, room,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        sent,
+        &mut remaining,
+        &mut ready,
+        issued,
+        stored,
+        eos,
+        room,
     );
     prove! { duplicate ≡ (5, false, false, false) };
     prove! { (closed ≡ true) × (ticket ≡ 0) × (ready ≡ start) × (remaining ≡ left) };
@@ -277,10 +395,22 @@ pub fn cancel_trace(
 /// must restore the original reservation debt even when it shares pages.
 #[total]
 pub fn admission_trace(
-    refs: &mut [usize], table: &mut Vec<usize>, ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize, page: usize,
-    frontier: u64, previous: u64, left: usize, start: usize, stored: usize,
-    budget: usize, width: usize, eos: bool, room: bool,
+    refs: &mut [usize],
+    table: &mut Vec<usize>,
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    page: usize,
+    frontier: u64,
+    previous: u64,
+    left: usize,
+    start: usize,
+    stored: usize,
+    budget: usize,
+    width: usize,
+    eos: bool,
+    room: bool,
 ) -> bool
     ensures finishes {
         frontier < types.page-MAX → 0 < left → start < stored → 0 < budget → 0 < width →
@@ -314,8 +444,8 @@ pub fn admission_trace(
         return false;
     }
     let retired = cancel_trace(
-        refs, table, ranks, pinned, committed, demand, frontier, previous,
-        left, start, issued, stored, width, eos, room,
+        refs, table, ranks, pinned, committed, demand, frontier, previous, left, start, issued,
+        stored, width, eos, room,
     );
     prove! { retired ≡ true };
     retired

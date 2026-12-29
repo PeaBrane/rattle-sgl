@@ -1,6 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod PeerGate ⦃this_target : ThisTarget⦄ where
-
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
 from Rattle.sgl.crate.needs use
     peer_gate-pin-returns-clause-eligible-goal,
@@ -11,4 +10,5 @@ peer_gate-pin-returns-clause-eligible known = grind (auto, with_lists)
 
 pub peer_gate-pin-returns-then-serial-eq18446744073709551615-clause-complete {𝓁} :
     peer_gate-pin-returns-then-serial-eq18446744073709551615-clause-complete-goal {𝓁}
-peer_gate-pin-returns-then-serial-eq18446744073709551615-clause-complete known = grind (auto, with_lists)
+peer_gate-pin-returns-then-serial-eq18446744073709551615-clause-complete known =
+    grind (auto, with_lists)

@@ -60,7 +60,13 @@ pub fn idle(epoch: u8) -> Turn
         (result.pending ≡ specs.issued 0) × (result.rounds ≡ 0)
     }
 {
-    Turn { epoch, phase: IDLE, batch: 0, pending: (false, false, false, false), rounds: 0 }
+    Turn {
+        epoch,
+        phase: IDLE,
+        batch: 0,
+        pending: (false, false, false, false),
+        rounds: 0,
+    }
 }
 
 // Success and failure both discharge one slot. Dispatch uses 4 * (batch - 1) + index.
@@ -164,31 +170,47 @@ pub fn step(t: &mut Turn, epoch: u8, op: u8, value: u8) -> u8
     }
     ensures absorbing { t.old.phase ≡ 6 → (result ≡ 0) × (t.new ≡ t.old) }
 {
-    if epoch != t.epoch { return REFUSE; }
+    if epoch != t.epoch {
+        return REFUSE;
+    }
     if op == BEGIN {
-        if t.phase != IDLE || value > 2 { return REFUSE; }
+        if t.phase != IDLE || value > 2 {
+            return REFUSE;
+        }
         t.rounds = value;
         t.phase = if value == 0 { ANSWER } else { PLAN };
         return if value == 0 { GENERATE } else { PLAN_FIRST };
     }
     if op == PLANNED || op == SECOND_PLAN {
-        if t.phase != PLAN || value > 4 { return REFUSE; }
-        if op == PLANNED && (t.batch != 0 || t.rounds == 0) { return REFUSE; }
-        if op == SECOND_PLAN && (t.batch != 2 || t.rounds != 2) { return REFUSE; }
+        if t.phase != PLAN || value > 4 {
+            return REFUSE;
+        }
+        if op == PLANNED && (t.batch != 0 || t.rounds == 0) {
+            return REFUSE;
+        }
+        if op == SECOND_PLAN && (t.batch != 2 || t.rounds != 2) {
+            return REFUSE;
+        }
         t.pending = (value > 0, value > 1, value > 2, value > 3);
         if value == 0 {
             t.phase = ANSWER;
             return GENERATE;
         }
         t.phase = TOOLS;
-        if op == SECOND_PLAN { return DISPATCH_SECOND; }
+        if op == SECOND_PLAN {
+            return DISPATCH_SECOND;
+        }
         t.batch = 1;
         return DISPATCH_FIRST;
     }
     if op == TOOL_RESULT {
-        if t.phase != TOOLS || !consume(&mut t.pending, t.batch, value) { return REFUSE; }
+        if t.phase != TOOLS || !consume(&mut t.pending, t.batch, value) {
+            return REFUSE;
+        }
         let p = t.pending;
-        if p.0 || p.1 || p.2 || p.3 { return WAIT; }
+        if p.0 || p.1 || p.2 || p.3 {
+            return WAIT;
+        }
         if t.batch == 1 && t.rounds == 2 {
             t.batch = 2;
             t.phase = PLAN;
@@ -197,9 +219,13 @@ pub fn step(t: &mut Turn, epoch: u8, op: u8, value: u8) -> u8
         t.phase = ANSWER;
         return GENERATE;
     }
-    if value != 0 { return REFUSE; }
+    if value != 0 {
+        return REFUSE;
+    }
     let active = t.phase >= PLAN && t.phase <= ANSWER;
-    if op == DELTA && t.phase == ANSWER { return PUBLISH; }
+    if op == DELTA && t.phase == ANSWER {
+        return PUBLISH;
+    }
     if op == FINISH && t.phase == ANSWER {
         t.phase = FINISHED;
         return COMMIT;

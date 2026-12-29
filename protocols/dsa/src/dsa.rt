@@ -90,13 +90,24 @@ pub fn eligible(q: Stamp, row: Stamp, w: Window) -> bool
            (row.layer ≡ q.layer - ((q.layer - 2) % 4)))))
     }
 {
-    if w.cancelled || q.lineage == 0 || q.lineage != row.lineage ||
-        q.epoch == 0 || q.epoch != row.epoch || q.ticket == 0 || q.ticket != row.ticket {
+    if w.cancelled
+        || q.lineage == 0
+        || q.lineage != row.lineage
+        || q.epoch == 0
+        || q.epoch != row.epoch
+        || q.ticket == 0
+        || q.ticket != row.ticket
+    {
         return false;
     }
-    if q.model != row.model || q.position != row.position || q.position < w.start ||
-        q.position >= w.kv_end || w.kv_end > w.issued ||
-        q.position >= w.index_end || w.index_end > w.issued {
+    if q.model != row.model
+        || q.position != row.position
+        || q.position < w.start
+        || q.position >= w.kv_end
+        || w.kv_end > w.issued
+        || q.position >= w.index_end
+        || w.index_end > w.issued
+    {
         return false;
     }
     owner(q.model, q.layer, row.layer)
@@ -106,8 +117,14 @@ pub fn eligible(q: Stamp, row: Stamp, w: Window) -> bool
 /// rejected member invalidates the whole launch. Never shorten the selection.
 #[total]
 pub fn resolve(
-    q: Stamp, row: Stamp, w: Window, picks: &[usize], rank: usize,
-    width: usize, table: &[Link], pool: &[Page],
+    q: Stamp,
+    row: Stamp,
+    w: Window,
+    picks: &[usize],
+    rank: usize,
+    width: usize,
+    table: &[Link],
+    pool: &[Page],
 ) -> Option<(usize, usize)>
     ensures fenced {
         result ≢ None → (w.cancelled ≡ false) × (0 < q.ticket) × (q.ticket ≡ row.ticket) ×
@@ -161,7 +178,11 @@ pub fn resolve(
     if !eligible(q, row, w) || width == 0 || rank >= picks.len() {
         return None;
     }
-    let count = if q.position < 2048 { q.position + 1 } else { 2048 };
+    let count = if q.position < 2048 {
+        q.position + 1
+    } else {
+        2048
+    };
     let t = picks[rank];
     if picks.len() != count || t > q.position || t / width >= table.len() {
         return None;
@@ -171,14 +192,24 @@ pub fn resolve(
         return None;
     }
     let p = pool[link.slot];
-    if p.model != q.model || p.ordinal != t / width || p.pins == 0 ||
-        p.edge == 0 || p.edge != link.edge ||
-        p.generation == 0 || p.generation != link.generation {
+    if p.model != q.model
+        || p.ordinal != t / width
+        || p.pins == 0
+        || p.edge == 0
+        || p.edge != link.edge
+        || p.generation == 0
+        || p.generation != link.generation
+    {
         return None;
     }
     let offset = t % width;
-    if p.kv_layer != q.layer || p.index_layer != row.layer ||
-        offset >= p.kv || p.kv > width || offset >= p.index || p.index > width {
+    if p.kv_layer != q.layer
+        || p.index_layer != row.layer
+        || offset >= p.kv
+        || p.kv > width
+        || offset >= p.index
+        || p.index > width
+    {
         return None;
     }
     Some((link.slot, offset))

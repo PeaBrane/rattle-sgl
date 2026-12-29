@@ -1,8 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod History ⦃this_target : ThisTarget⦄ where
-
 from Rattle.sgl.specs.History use Life, effect, interference
-from RattleGenerated.Prelude use Bool, cond, List, [], ℕ, ◌∷◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, List, [], cond, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
 
 -- Finite projections can include arbitrary peer delays and stale receipts.
 -- Each step must establish the same relation as row.issue and stream_step.
@@ -21,23 +20,27 @@ abbrev pub total : (Step → ℕ) → List Step → ℕ
 total f [] = 0
 total f (e ∷ es) = f e + total f es
 
-pub compose : (a : Life) (es : List Step) → valid a es →
-    effect a (finish a es) (total (λ e. e.1) es) (total (λ e. e.2) es)
-        (total (λ e. e.3) es) (total (λ e. e.4) es)
+pub compose : (a : Life) (es : List Step)
+    → valid a es
+    → effect a
+        (finish a es)
+        (total (λ e. e.1) es)
+        (total (λ e. e.2) es)
+        (total (λ e. e.3) es)
+        (total (λ e. e.4) es)
 compose a [] ok = grind
-compose a (e ∷ es) ok =
-    let first = ok.0 in
-    let rest = compose e.0 es ok.1 in
-    grind
+compose a (e ∷ es) ok = let first = ok.0 in let rest = compose e.0 es ok.1 in grind
 
 -- At most W matching completions. Once W have occurred the terminal and
 -- retirement must each have happened once, regardless of intervening stops.
-pub bounded : (a : Life) (es : List Step) → valid a es →
-    a.0 ≡ 0 → a.1 ≡ 0 → 0 < a.2 → a.2 ≤ total (λ e. e.1) es →
-    (total (λ e. e.3) es ≡ 1) × (total (λ e. e.4) es ≡ 1)
-bounded a es ok open_row live positive served =
-    let all = compose a es ok in
-    grind
+pub bounded : (a : Life) (es : List Step)
+    → valid a es
+    → a.0 ≡ 0
+    → a.1 ≡ 0
+    → 0 < a.2
+    → a.2 ≤ total (λ e. e.1) es
+    → (total (λ e. e.3) es ≡ 1) × (total (λ e. e.4) es ≡ 1)
+bounded a es ok open_row live positive served = let all = compose a es ok in grind
 
 -- Projection while the same head stays queued. Each visit records its
 -- remaining credit, new bypasses, work admitted, service and work left
@@ -48,8 +51,7 @@ Visit = Bool × ℕ × ℕ × ℕ × ℕ
 abbrev pub waiting : ℕ → Bool → ℕ → List Visit → Type 0
 waiting bound credit ahead [] = interference credit credit 0 0 bound
 waiting bound credit ahead (e ∷ es) =
-    interference credit e.0 e.1 e.2 bound ×
-    (e.3 + e.4 ≤ ahead + e.2) × waiting bound e.0 e.4 es
+    interference credit e.0 e.1 e.2 bound × (e.3 + e.4 ≤ ahead + e.2) × waiting bound e.0 e.4 es
 
 abbrev pub count : (Visit → ℕ) → List Visit → ℕ
 count f [] = 0
@@ -62,17 +64,14 @@ pending ahead (e ∷ es) = pending e.4 es
 -- pick.work supplies interference on each admission attempt. Idle or
 -- completion-only turns leave credit unchanged. The caller must include
 -- all older work, account for each accepted receipt and retry fairly.
-pub waiting_bound : (bound : ℕ) (credit : Bool) (ahead : ℕ) (es : List Visit) →
-    waiting bound credit ahead es →
-    (count (λ e. e.1) es ≤ cond credit 1 0) ×
-    (count (λ e. e.2) es ≤ cond credit bound 0) ×
-    (count (λ e. e.3) es + pending ahead es ≤ ahead + cond credit bound 0)
+pub waiting_bound : (bound : ℕ) (credit : Bool) (ahead : ℕ) (es : List Visit)
+    → waiting bound credit ahead es
+    → (count (λ e. e.1) es ≤ cond credit 1 0)
+      × (count (λ e. e.2) es ≤ cond credit bound 0)
+      × (count (λ e. e.3) es + pending ahead es ≤ ahead + cond credit bound 0)
 waiting_bound bound credit ahead [] ok = grind
 waiting_bound bound credit ahead (e ∷ es) ok =
-    let first = ok.0 in
-    let work = ok.1 in
-    let rest = waiting_bound bound e.0 e.4 es ok.2 in
-    grind
+    let first = ok.0 in let work = ok.1 in let rest = waiting_bound bound e.0 e.4 es ok.2 in grind
 
 -- Remaining budget, successful bypasses, their actual initial work,
 -- matching receipts served, and the aggregate work still ahead.
@@ -82,8 +81,7 @@ Meter = ℕ × ℕ × ℕ × ℕ × ℕ
 abbrev pub metered : ℕ → ℕ → List Meter → Type 0
 metered fuel ahead [] = 0 ≤ fuel
 metered fuel ahead (e ∷ es) =
-    (e.1 + e.0 ≤ fuel) × (e.2 + e.0 ≤ fuel) ×
-    (e.3 + e.4 ≤ ahead + e.2) × metered e.0 e.4 es
+    (e.1 + e.0 ≤ fuel) × (e.2 + e.0 ≤ fuel) × (e.3 + e.4 ≤ ahead + e.2) × metered e.0 e.4 es
 
 abbrev pub sum : (Meter → ℕ) → List Meter → ℕ
 sum f [] = 0
@@ -91,10 +89,8 @@ sum f (e ∷ es) = f e + sum f es
 
 -- Idle retries and cancellations cannot mint budget. Every bypass spends
 -- at least one unit, even when its entire prefix is already resident.
-pub metered_bound : (fuel ahead : ℕ) (es : List Meter) → metered fuel ahead es →
-    (sum (λ e. e.1) es ≤ fuel) × (sum (λ e. e.2) es ≤ fuel) ×
-    (sum (λ e. e.3) es ≤ ahead + fuel)
+pub metered_bound : (fuel ahead : ℕ) (es : List Meter)
+    → metered fuel ahead es
+    → (sum (λ e. e.1) es ≤ fuel) × (sum (λ e. e.2) es ≤ fuel) × (sum (λ e. e.3) es ≤ ahead + fuel)
 metered_bound fuel ahead [] ok = grind
-metered_bound fuel ahead (e ∷ es) ok =
-    let rest = metered_bound e.0 e.4 es ok.3 in
-    grind
+metered_bound fuel ahead (e ∷ es) ok = let rest = metered_bound e.0 e.4 es ok.3 in grind

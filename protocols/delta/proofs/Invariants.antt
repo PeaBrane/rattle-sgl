@@ -1,6 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-
 from Rattle.sgl.crate.given use joint-select-given
 from RattleGenerated.Prelude use Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -8,11 +7,16 @@ from native.List use get_elem?
 abbrev pub joint-select {𝓁} : joint-select-given {𝓁, _}
 joint-select = record {
   loop-i = λ now.
-    (now.i ≤ length now.kv.now) × (now.best ≤ now.i) ×
-    ((j : ℕ) → j < now.i → get_elem? now.kv.now j ≡ Some true) ×
-    (0 < now.best → (now.best ≤ length now.paired.now) ×
-      (get_elem? now.paired.now (now.best - 1) ≡ Some true)) ×
-    ((j : ℕ) → j < now.i → j < length now.paired.now →
-      get_elem? now.paired.now j ≡ Some true → j < now.best);
+      (now.i ≤ length now.kv.now)
+      × (now.best ≤ now.i)
+      × ((j : ℕ) → j < now.i → get_elem? now.kv.now j ≡ Some true)
+      × (0 < now.best
+          → (now.best ≤ length now.paired.now)
+            × (get_elem? now.paired.now (now.best - 1) ≡ Some true))
+      × ((j : ℕ)
+          → j < now.i
+          → j < length now.paired.now
+          → get_elem? now.paired.now j ≡ Some true
+          → j < now.best);
   loop-i-measure = λ now. length now.kv - now.i;
 }

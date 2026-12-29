@@ -4,6 +4,7 @@
 //! Page keys name immutable images. An incoming HiCache slot has key zero.
 
 use crate::page::Page;
+
 ghost { from native.List use get_elem? };
 
 #[derive(Copy, Clone)]
@@ -36,15 +37,25 @@ pub fn resident(key: u64, expected: Location, actual: Image) -> bool
             (expected.generation ≡ actual.page.generation))
     }
 {
-    key != 0 && actual.page.key == key && expected.slot == actual.slot &&
-        expected.generation != 0 && expected.generation == actual.page.generation
+    key != 0
+        && actual.page.key == key
+        && expected.slot == actual.slot
+        && expected.generation != 0
+        && expected.generation == actual.page.generation
 }
 
 /// The exact edge match also leaves one unconsumed token for logits.
 #[total]
 pub fn edge(
-    parent: usize, wanted: usize, key: &[u32], prompt: &[u32], offset: usize,
-    width: usize, node: u64, location: Location, kv: Image,
+    parent: usize,
+    wanted: usize,
+    key: &[u32],
+    prompt: &[u32],
+    offset: usize,
+    width: usize,
+    node: u64,
+    location: Location,
+    kv: Image,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((parent ≡ wanted) × (0 < width) × (length key.now ≡ width) ×
@@ -53,8 +64,8 @@ pub fn edge(
             (0 < location.generation) × (location.generation ≡ kv.page.generation))
     }
 {
-    crate::prefix::matches(parent, wanted, key, prompt, offset, width) &&
-        resident(node, location, kv)
+    crate::prefix::matches(parent, wanted, key, prompt, offset, width)
+        && resident(node, location, kv)
 }
 
 /// Both bundles must come from the same immutable capture at this exact node.
@@ -71,9 +82,10 @@ pub fn checkpoint(node: u64, saved: Checkpoint, conv: Image, state: Image) -> bo
             (saved.state.generation ≡ state.page.generation))
     }
 {
-    node != 0 && saved.lineage == node &&
-        resident(saved.capture, saved.conv, conv) &&
-        resident(saved.capture, saved.state, state)
+    node != 0
+        && saved.lineage == node
+        && resident(saved.capture, saved.conv, conv)
+        && resident(saved.capture, saved.state, state)
 }
 
 /// Return (contiguous KV depth, deepest usable checkpoint), in pages.
@@ -144,7 +156,13 @@ pub fn settle(r: &mut Replay, received: u64, cancelled: bool, success: bool) -> 
     }
 {
     // Replay has no output stream. Only the shared ticket fence applies.
-    let (accepted, _, _, _) = crate::lifecycle::resolve(r.ticket, received, cancelled || !success, 0, false);
+    let (accepted, _, _, _) = crate::lifecycle::resolve(
+        r.ticket,
+        received,
+        cancelled || !success,
+        0,
+        false,
+    );
     if !accepted {
         return false;
     }

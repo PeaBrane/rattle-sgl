@@ -20,7 +20,12 @@ pub fn vacant() -> Page
         (result.readers ≡ 0) × (result.ticket ≡ 0)
     }
 {
-    Page { key: 0, generation: 0, readers: 0, ticket: 0 }
+    Page {
+        key: 0,
+        generation: 0,
+        readers: 0,
+        ticket: 0,
+    }
 }
 
 #[total]
@@ -155,8 +160,13 @@ pub fn issue(src: &mut Page, dst: &mut Page, key: u64, serial: &mut u64) -> u64
 /// including on failure. Cancellation alone is never a completion.
 #[total]
 pub fn finish(
-    src: &mut Page, dst: &mut Page, key: u64, ticket: u64,
-    source_generation: u64, dest_generation: u64, success: bool,
+    src: &mut Page,
+    dst: &mut Page,
+    key: u64,
+    ticket: u64,
+    source_generation: u64,
+    dest_generation: u64,
+    success: bool,
 ) -> bool
     ensures fenced {
         result ≡ true → (0 < ticket) × (src.old.ticket ≡ ticket) × (dst.old.ticket ≡ ticket) ×

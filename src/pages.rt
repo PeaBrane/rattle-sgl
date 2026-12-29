@@ -44,14 +44,23 @@ pub fn pin(refs: &mut [usize], page: usize, pinned: usize) -> Option<usize>
         return None;
     }
     refs[page] = count + 1;
-    if count == 0 { Some(pinned + 1) } else { Some(pinned) }
+    if count == 0 {
+        Some(pinned + 1)
+    } else {
+        Some(pinned)
+    }
 }
 
 /// The scheduler supplies the live ticket and the acknowledged ticket.
 /// Zero means no pending device work on an idle cancellation.
 #[total]
-pub fn release(refs: &mut [usize], page: usize, pinned: usize,
-               issued: u64, completed: u64) -> Option<usize>
+pub fn release(
+    refs: &mut [usize],
+    page: usize,
+    pinned: usize,
+    issued: u64,
+    completed: u64,
+) -> Option<usize>
     ensures balance {
         (k : ℕ) → result ≡ Some k →
         specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k
@@ -90,7 +99,11 @@ pub fn release(refs: &mut [usize], page: usize, pinned: usize,
         return None;
     }
     refs[page] = count - 1;
-    if count == 1 { Some(pinned - 1) } else { Some(pinned) }
+    if count == 1 {
+        Some(pinned - 1)
+    } else {
+        Some(pinned)
+    }
 }
 
 /// Scratch may contain arbitrary ranks from earlier requests, even after a
@@ -123,8 +136,12 @@ pub fn index_table(refs: &[usize], table: &[usize], ranks: &mut [usize], blocked
 /// consumes exactly one reader per member, including shared prefix pages.
 #[total]
 pub fn release_table(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: usize, issued: u64, completed: u64,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: usize,
+    issued: u64,
+    completed: u64,
 ) -> Option<usize>
     ensures exact {
         (result ≢ None) ↔ ((issued ≡ completed) × (length table.now ≤ pinned) ×
@@ -144,7 +161,11 @@ pub fn release_table(
         1 < n → get_elem? refs.new p ≢ Some 0
     }
 {
-    if issued != completed || table.len() > pinned || pinned > refs.len() || ranks.len() != refs.len() {
+    if issued != completed
+        || table.len() > pinned
+        || pinned > refs.len()
+        || ranks.len() != refs.len()
+    {
         return None;
     }
     if !index_table(refs, table, ranks, 0) {

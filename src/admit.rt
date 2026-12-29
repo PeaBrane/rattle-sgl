@@ -91,7 +91,11 @@ pub fn needed(prompt: usize, limit: usize, width: usize) -> Option<usize>
 /// head. Replanning an existing entry must never call this constructor.
 #[total]
 pub fn candidate(
-    prompt: usize, limit: usize, width: usize, capacity: usize, enabled: bool,
+    prompt: usize,
+    limit: usize,
+    width: usize,
+    capacity: usize,
+    enabled: bool,
 ) -> Option<(usize, bool)>
     ensures initial {
         (n : ℕ) (credit : Bool) → result ≡ Some (n, credit) →
@@ -125,8 +129,12 @@ pub fn candidate(
 /// Each hit not already shared adds a pin. Only the suffix adds debt.
 #[total]
 pub fn reserve_prefix(
-    capacity: usize, committed: usize, pinned: usize,
-    demand: usize, hits: usize, shared: usize,
+    capacity: usize,
+    committed: usize,
+    pinned: usize,
+    demand: usize,
+    hits: usize,
+    shared: usize,
 ) -> Option<usize>
     ensures sound {
         (n : ℕ) → result ≡ Some n →
@@ -186,10 +194,19 @@ pub fn consume(capacity: usize, committed: usize, pinned: usize) -> Option<usize
 /// A shared page can survive retirement, so count peers, not freed pages.
 #[total]
 pub fn retry_trace(
-    waiting: usize, active: usize, limit: usize,
-    refs: &mut [usize], ranks: &mut [usize], pinned: &mut usize, committed: &mut usize,
-    table: &[usize], demand: usize, closed: &mut bool, ticket: &mut u64,
-    prefix: &[usize], need: usize,
+    waiting: usize,
+    active: usize,
+    limit: usize,
+    refs: &mut [usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    table: &[usize],
+    demand: usize,
+    closed: &mut bool,
+    ticket: &mut u64,
+    prefix: &[usize],
+    need: usize,
 ) -> (bool, usize)
     requires queue { (0 < waiting) × (0 < active) × (active ≤ limit) }
     requires fitting { (length prefix.now ≤ need) × (need ≤ length refs.old) }
@@ -231,7 +248,16 @@ pub fn retry_trace(
 {
     let receipt = *ticket;
     let retired = crate::ledger::close(
-        refs, table, ranks, pinned, committed, demand, closed, ticket, receipt == 0, receipt,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        closed,
+        ticket,
+        receipt == 0,
+        receipt,
     );
     prove! { retired.2 ≡ true };
     let peers = active - 1;

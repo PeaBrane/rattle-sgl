@@ -17,7 +17,9 @@ pub fn consume(from: &mut usize, to: usize, page: usize, current: bool) -> bool
     }
     ensures unchanged { result ≡ false → from.new ≡ from.old }
 {
-    if !current || page < *from || page >= to { return false; }
+    if !current || page < *from || page >= to {
+        return false;
+    }
     *from = page + 1;
     true
 }
@@ -32,9 +34,7 @@ pub fn available(busy: bool, gpu: usize, cpu: usize) -> bool
 /// Compare the full directory key, including all ancestors. The fresh
 /// ticket identifies this read, even on a second read of the same image.
 #[total]
-pub fn pin(
-    p: &mut page::Page, stored: &[u32], wanted: &[u32], serial: &mut u64,
-) -> u64
+pub fn pin(p: &mut page::Page, stored: &[u32], wanted: &[u32], serial: &mut u64) -> u64
     ensures eligible {
         0 < result → (stored.now ≡ wanted.now) × (0 < length stored.now) ×
         (0 < p.old.key) × (0 < p.old.generation) ×
@@ -52,8 +52,13 @@ pub fn pin(
     }
     ensures unchanged { result ≡ 0 → (p.new ≡ p.old) × (serial.new ≡ serial.old) }
 {
-    if stored.len() == 0 || stored != wanted || p.generation == 0 ||
-        p.ticket != 0 || p.readers != 0 || *serial == page::MAX {
+    if stored.len() == 0
+        || stored != wanted
+        || p.generation == 0
+        || p.ticket != 0
+        || p.readers != 0
+        || *serial == page::MAX
+    {
         return 0;
     }
     let key = p.key;
@@ -68,8 +73,12 @@ pub fn pin(
 /// launched during staging has an independent DMA ticket which survives.
 #[total]
 pub fn release(
-    p: &mut page::Page, grant: &mut u64, key: u64, generation: u64,
-    received: u64, observed: u64,
+    p: &mut page::Page,
+    grant: &mut u64,
+    key: u64,
+    generation: u64,
+    received: u64,
+    observed: u64,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((0 < grant.old) × (grant.old ≡ received) ×
@@ -82,8 +91,13 @@ pub fn release(
     }
     ensures unchanged { result ≡ false → (p.new ≡ p.old) × (grant.new ≡ grant.old) }
 {
-    if *grant == 0 || *grant != received || generation == 0 || generation != observed ||
-        p.generation != generation || p.readers != 1 {
+    if *grant == 0
+        || *grant != received
+        || generation == 0
+        || generation != observed
+        || p.generation != generation
+        || p.readers != 1
+    {
         return false;
     }
     if !page::read(p, key, false) {
@@ -97,7 +111,11 @@ pub fn release(
 /// never enters the directory. Its key is the local transfer ticket.
 #[total]
 pub fn reserve(
-    dst: &mut page::Page, serial: &mut u64, tokens: usize, width: usize, cached: bool,
+    dst: &mut page::Page,
+    serial: &mut u64,
+    tokens: usize,
+    width: usize,
+    cached: bool,
 ) -> (u64, page::Page)
     ensures eligible {
         0 < result.0 → (cached ≡ false) × (0 < width) × (width ≤ tokens) ×
@@ -120,8 +138,15 @@ pub fn reserve(
     ensures unchanged { result.0 ≡ 0 → (dst.new ≡ dst.old) × (serial.new ≡ serial.old) }
 {
     let mut source = page::vacant();
-    if cached || width == 0 || tokens < width || tokens % width != 0 ||
-        dst.ticket != 0 || dst.readers != 0 || dst.generation == page::MAX || *serial == page::MAX {
+    if cached
+        || width == 0
+        || tokens < width
+        || tokens % width != 0
+        || dst.ticket != 0
+        || dst.readers != 0
+        || dst.generation == page::MAX
+        || *serial == page::MAX
+    {
         return (0, source);
     }
     let old = dst.key;
@@ -141,8 +166,15 @@ pub fn reserve(
 /// win the directory race during the copy, just like two cold requests.
 #[total]
 pub fn settle(
-    source: &mut page::Page, dst: &mut page::Page, ticket: u64, generation: u64,
-    lane: u8, row: &mut u64, stopped: bool, success: bool, cached: bool,
+    source: &mut page::Page,
+    dst: &mut page::Page,
+    ticket: u64,
+    generation: u64,
+    lane: u8,
+    row: &mut u64,
+    stopped: bool,
+    success: bool,
+    cached: bool,
 ) -> (bool, bool)
     ensures exact {
         (result.0 ≡ true) ↔ ((lane ≡ 8) × (row.old ≡ ticket) × (0 < ticket) ×
@@ -174,6 +206,8 @@ pub fn settle(
     if !page::finish(source, dst, ticket, ticket, 1, generation, keep) {
         return (false, false);
     }
-    if !stopped { *row = 0; }
+    if !stopped {
+        *row = 0;
+    }
     (true, keep)
 }

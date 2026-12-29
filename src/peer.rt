@@ -20,7 +20,11 @@ struct Link {
 impl Link {
     fn new(io: TcpStream, epoch: u64, domain: u64) -> Self {
         let mut link = Self {
-            io, tx: Vec::new(), sent: 0, rx: Vec::new(), since: None,
+            io,
+            tx: Vec::new(),
+            sent: 0,
+            rx: Vec::new(),
+            since: None,
         };
         link.queue(&[epoch, domain], &[]);
         link
@@ -56,7 +60,9 @@ impl Link {
     }
 
     fn read(&mut self, size: usize) -> bool {
-        if self.rx.len() >= size { return true; }
+        if self.rx.len() >= size {
+            return true;
+        }
         let mut buf = [0; 4096];
         let remaining = size - self.rx.len();
         match self.io.read(&mut buf[..remaining]) {
@@ -73,7 +79,9 @@ impl Link {
     }
 
     fn receipt(&mut self) -> Option<(u64, u64, u64)> {
-        if !self.read(24) { return None; }
+        if !self.read(24) {
+            return None;
+        }
         let result = (self.word(0), self.word(1), self.word(2));
         self.rx.clear();
         Some(result)
@@ -99,8 +107,15 @@ pub struct Links {
 impl Links {
     pub fn new(pull: TcpStream, serve: TcpStream, epoch: u64, domain: u64) -> Self {
         Self {
-            domain, epoch, pull: Link::new(pull, epoch, domain), serve: Link::new(serve, epoch, domain),
-            borrower: None, exporting: None, imports: 0, exports: 0, misses: 0,
+            domain,
+            epoch,
+            pull: Link::new(pull, epoch, domain),
+            serve: Link::new(serve, epoch, domain),
+            borrower: None,
+            exporting: None,
+            imports: 0,
+            exports: 0,
+            misses: 0,
         }
     }
 
@@ -115,10 +130,18 @@ impl Links {
     }
 
     fn export(&mut self, s: &mut Scheduler, draining: bool, stale: &mut usize) -> bool {
-        if !self.serve.flush() { return false; }
+        if !self.serve.flush() {
+            return false;
+        }
         if let Some(decode) = self.exporting {
-            let Some((ticket, generation, ok)) = self.serve.receipt() else { return false };
-            let t = if decode { s.decode.as_mut().unwrap() } else { s.tier.as_mut().unwrap() };
+            let Some((ticket, generation, ok)) = self.serve.receipt() else {
+                return false
+            };
+            let t = if decode {
+                s.decode.as_mut().unwrap()
+            } else {
+                s.tier.as_mut().unwrap()
+            };
             if ok > 1 || !t.end_export(ticket, generation) {
                 *stale += 1;
                 return true;
@@ -129,31 +152,43 @@ impl Links {
             return true;
         }
         self.serve.since = None;
-        if !self.serve.read(8) { return false; }
+        if !self.serve.read(8) {
+            return false;
+        }
         let n = self.serve.word(0);
         assert!(n > 0 && n <= 1008 && n % 16 == 0);
-        if !self.serve.read(8 + 4 * n as usize) { return false; }
-        let prefix: Vec<u32> = self.serve.rx[8..].chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        if !self.serve.read(8 + 4 * n as usize) {
+            return false;
+        }
+        let prefix: Vec<u32> = self.serve.rx[8..]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
         self.serve.rx.clear();
         if !draining {
             let mut base = 0;
             for side in s.tier.iter_mut().chain(&mut s.decode) {
-                if let Some((ticket, slot, generation)) = side.begin_export(&prefix, &mut s.serial) {
-                    self.serve.queue(&[ticket, generation, (base + slot) as u64], &[]);
+                if let Some((ticket, slot, generation)) = side.begin_export(&prefix, &mut s.serial)
+                {
+                    self.serve
+                        .queue(&[ticket, generation, (base + slot) as u64], &[]);
                     self.exporting = Some(base != 0);
                     break;
                 }
                 base += side.capacity();
             }
         }
-        if self.exporting.is_none() { self.serve.queue(&[0; 3], &[]); }
+        if self.exporting.is_none() {
+            self.serve.queue(&[0; 3], &[]);
+        }
         self.serve.flush();
         true
     }
 
     fn receive(&mut self, s: &mut Scheduler, id: u64, stale: &mut usize) -> bool {
-        let Some((ticket, generation, ok)) = self.pull.receipt() else { return false };
+        let Some((ticket, generation, ok)) = self.pull.receipt() else {
+            return false
+        };
         let i = s.active.iter().position(|r| r.id == id).unwrap();
         let r = &mut s.active[i];
         let t = s.tier.as_mut().unwrap();
@@ -185,7 +220,9 @@ impl Links {
         let mut busy = self.export(s, draining, stale);
         let ready = self.pull.flush();
         if let Some(id) = self.borrower {
-            if ready { busy |= self.receive(s, id, stale); }
+            if ready {
+                busy |= self.receive(s, id, stale);
+            }
         } else if ready {
             self.pull.since = None;
         }
@@ -196,22 +233,40 @@ impl Links {
     }
 
     pub fn attempt(
-        &mut self, r: &mut crate::Request, t: &mut tier::HiCache, serial: &mut u64, width: usize,
+        &mut self,
+        r: &mut crate::Request,
+        t: &mut tier::HiCache,
+        serial: &mut u64,
+        width: usize,
     ) -> bool {
         let mut h = r.hint.take().unwrap();
         let page = r.ready / width;
         let prefix = &r.tokens[..r.ready + width];
-        let grant = if self.borrower.is_none() &&
-            peer_gate::consume(&mut h.from, h.to, page, h.target == self.epoch) {
+        let grant = if self.borrower.is_none()
+            && peer_gate::consume(&mut h.from, h.to, page, h.target == self.epoch)
+        {
             t.begin_import(prefix, width, serial)
-        } else { None };
+        } else {
+            None
+        };
         let Some((ticket, cpu, generation)) = grant else {
             self.misses += 1;
             return false;
         };
-        if h.from < h.to { r.hint = Some(h); }
-        self.pull.queue(&[ticket, generation, cpu as u64, h.donor as u64,
-                         h.epoch, prefix.len() as u64], prefix);
+        if h.from < h.to {
+            r.hint = Some(h);
+        }
+        self.pull.queue(
+            &[
+                ticket,
+                generation,
+                cpu as u64,
+                h.donor as u64,
+                h.epoch,
+                prefix.len() as u64,
+            ],
+            prefix,
+        );
         self.pull.flush();
         self.borrower = Some(r.id);
         r.lane = IMPORT;

@@ -1,29 +1,32 @@
 from RattleGenerated.Prelude use ThisTarget
 mod SpecBatch ⦃this_target : ThisTarget⦄ where
-
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
 from Rattle.sgl.crate.needs use spec_batch-same_prefix-returns-clause-exact-goal
-from RattleGenerated.Prelude use List, inl, inr, length, take, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use List, inl, inr, length, take, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 from std.Path use ap, sym, ◌∙◌
 
-pub spec_batch-same_prefix-returns-clause-exact {𝓁} : spec_batch-same_prefix-returns-clause-exact-goal {𝓁}
+pub spec_batch-same_prefix-returns-clause-exact {𝓁} :
+    spec_batch-same_prefix-returns-clause-exact-goal {𝓁}
 spec_batch-same_prefix-returns-clause-exact known = grind (auto, with_lists)
 
 -- The mismatch condition exported by certify and transaction.verify
 -- excludes every longer matching prefix, even when later IDs match.
-pub maximal : (draft target : List ℕ) (accepted k : ℕ) →
-    (accepted < length draft → get_elem? draft accepted ≢ get_elem? target accepted) →
-    k ≤ length draft → take k draft ≡ take k target → k ≤ accepted
+pub maximal : (draft target : List ℕ) (accepted k : ℕ)
+    → (accepted < length draft → get_elem? draft accepted ≢ get_elem? target accepted)
+    → k ≤ length draft
+    → take k draft ≡ take k target
+    → k ≤ accepted
 maximal draft target accepted k mismatch bound equal =
     let order : (k ≤ accepted) ⊎ (accepted < k) = omega in
     elim order [
-        inl le ↦ le
+      | inl le ↦ le
       | inr lt ↦
           let before : accepted < length draft = omega in
-          absurd (mismatch before (
-              sym (at_take draft k accepted lt) ∙
-              ap (λ xs. get_elem? xs accepted) equal ∙
-              at_take target k accepted lt))
+          absurd (
+            mismatch before (
+              sym (at_take draft k accepted lt)
+              ∙ ap (λ xs. get_elem? xs accepted) equal
+              ∙ at_take target k accepted lt))
     ]

@@ -28,8 +28,11 @@ fn propose(r: &Request) -> Vec<u32> {
         let suffix = &r.tokens[n - size..];
         for end in (size.max(n.saturating_sub(512))..n).rev() {
             if &r.tokens[end - size..end] == suffix {
-                return r.tokens[end..n.min(end + width)].iter()
-                    .copied().take_while(|&t| !spec_gate::eos(t)).collect();
+                return r.tokens[end..n.min(end + width)]
+                    .iter()
+                    .copied()
+                    .take_while(|&t| !spec_gate::eos(t))
+                    .collect();
             }
         }
     }
@@ -51,11 +54,22 @@ impl Round {
     fn grant(&mut self, s: &mut Scheduler, i: usize, out: &mut Vec<u8>, retry: bool) -> Event {
         let r = &s.active[i];
         let accepted = if r.cancelled { 0 } else { self.accepted };
-        let keep = if r.cancelled { r.ready } else { r.issued + accepted };
+        let keep = if r.cancelled {
+            r.ready
+        } else {
+            r.issued + accepted
+        };
         let end = spec_batch::window(
-            r.ready, r.issued, r.tokens.len(), r.left, self.draft.len(),
-            accepted, keep, r.cancelled,
-        ).expect("invalid speculative cleanup span");
+            r.ready,
+            r.issued,
+            r.tokens.len(),
+            r.left,
+            self.draft.len(),
+            accepted,
+            keep,
+            r.cancelled,
+        )
+        .expect("invalid speculative cleanup span");
         assert_eq!(end, self.end);
         s.serial = s.serial.checked_add(1).unwrap();
         self.grant = s.serial;
@@ -89,8 +103,16 @@ impl Lane {
             let mut end = r.issued;
             if !draft.is_empty() {
                 end = spec_batch::window(
-                    r.ready, r.issued, r.tokens.len(), r.left, draft.len(), 0, r.issued, false,
-                ).expect("invalid speculative launch");
+                    r.ready,
+                    r.issued,
+                    r.tokens.len(),
+                    r.left,
+                    draft.len(),
+                    0,
+                    r.issued,
+                    false,
+                )
+                .expect("invalid speculative launch");
                 // These destinations come from the row's existing reservation.
                 // They stay private until settle certifies cleanup and quiescence.
                 while r.table.len() * s.pool.width < end {
@@ -100,8 +122,14 @@ impl Lane {
             }
             out.extend_from_slice(&(draft.len() as u32).to_le_bytes());
             self.rounds.push(Round {
-                id: r.id, launch: r.ticket, draft, grant: 0, end, keep: r.ready,
-                accepted: 0, predictions: Vec::new(),
+                id: r.id,
+                launch: r.ticket,
+                draft,
+                grant: 0,
+                end,
+                keep: r.ready,
+                accepted: 0,
+                predictions: Vec::new(),
             });
         }
         assert_eq!(committed, s.pool.committed);
@@ -115,8 +143,10 @@ impl Lane {
         let id = u64::from_le_bytes(b[..8].try_into().unwrap());
         let launch = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let grant = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let words: Vec<u32> = b[24..].chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let words: Vec<u32> = b[24..]
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
         let Some(j) = self.rounds.iter().position(|p| p.launch == launch) else {
             return Event::Stale;
         };
@@ -127,7 +157,8 @@ impl Lane {
         let r = &mut s.active[i];
         let quiet = if grant == 0 {
             let n = p.draft.len() + 1;
-            words[0] as usize == n && words[1..=n].iter().all(|&t| t < wire::VOCAB)
+            words[0] as usize == n
+                && words[1..=n].iter().all(|&t| t < wire::VOCAB)
                 && words[n + 1..].iter().all(|&t| t == 0)
         } else {
             words[0] == 1 && words[3..].iter().all(|&t| t == 0)
@@ -135,9 +166,25 @@ impl Lane {
         let cleared = words[1] as usize;
         let until = words[2] as usize;
         let (phase, code, send, left) = spec_gate::resolve(
-            r.id, id, r.ticket, launch, &mut p.grant, grant, quiet, r.cancelled,
-            r.ready, p.keep, p.end, cleared, until, r.issued, r.tokens.len(), r.left,
-            p.accepted, &p.draft, &p.predictions,
+            r.id,
+            id,
+            r.ticket,
+            launch,
+            &mut p.grant,
+            grant,
+            quiet,
+            r.cancelled,
+            r.ready,
+            p.keep,
+            p.end,
+            cleared,
+            until,
+            r.issued,
+            r.tokens.len(),
+            r.left,
+            p.accepted,
+            &p.draft,
+            &p.predictions,
         );
         if phase == 0 {
             return Event::Stale;
@@ -148,7 +195,12 @@ impl Lane {
                 return Event::Ordinary((id, launch, words[1], spec_gate::eos(words[1])));
             }
             let target = &words[1..=p.draft.len() + 1];
-            let accepted = p.draft.iter().zip(target).take_while(|(a, b)| a == b).count();
+            let accepted = p
+                .draft
+                .iter()
+                .zip(target)
+                .take_while(|(a, b)| a == b)
+                .count();
             if !spec_batch::certify(&p.draft, target, accepted) {
                 return Event::Stale;
             }

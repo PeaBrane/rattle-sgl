@@ -21,7 +21,12 @@ pub fn valid_reply(copy: bool, token: u32, eos: u32) -> bool
 /// from the token queue and keep its occupancy stable through publication.
 #[total]
 pub fn transition(
-    live: bool, cancelled: bool, expected: u64, received: u64, code: u8, room: bool,
+    live: bool,
+    cancelled: bool,
+    expected: u64,
+    received: u64,
+    code: u8,
+    room: bool,
 ) -> (bool, bool, bool, bool)
     ensures rejected {
         (live ≡ false) ⊎ (expected ≡ 0) ⊎ (expected ≢ received) ⊎ (4 < code) →
@@ -85,8 +90,13 @@ pub fn stop(live: bool, outstanding: u64) -> (bool, bool)
 /// output queue, the terminal slot and cancellation of ongoing generation.
 #[total]
 pub fn settle(
-    current: u64, received: u64, cancelled: bool, left: usize,
-    final_chunk: bool, eos: bool, room: bool,
+    current: u64,
+    received: u64,
+    cancelled: bool,
+    left: usize,
+    final_chunk: bool,
+    eos: bool,
+    room: bool,
 ) -> (u8, bool, bool, bool)
     ensures stale {
         (current ≡ 0) ⊎ (current ≢ received) →
@@ -113,8 +123,13 @@ pub fn settle(
         eos ≡ false → 1 < left → result ≡ (1, room, not room, not room)
     }
 {
-    let (accept, emit, retire, _) =
-        crate::lifecycle::resolve(current, received, cancelled, left, final_chunk && eos);
+    let (accept, emit, retire, _) = crate::lifecycle::resolve(
+        current,
+        received,
+        cancelled,
+        left,
+        final_chunk && eos,
+    );
     if !accept {
         return (5, false, false, false);
     }
@@ -141,11 +156,24 @@ pub fn settle(
 /// and supplies frame occupancy. Stop only needs the reserved slot.
 #[total]
 pub fn stream_step(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
-    closed: &mut bool, ticket: &mut u64, completed: u64, left: &mut usize,
-    ready: &mut usize, issued: usize, tokens: &mut Vec<u32>, token: u32, eos: bool,
-    stopping: bool, queued: usize, limit: usize,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    closed: &mut bool,
+    ticket: &mut u64,
+    completed: u64,
+    left: &mut usize,
+    ready: &mut usize,
+    issued: usize,
+    tokens: &mut Vec<u32>,
+    token: u32,
+    eos: bool,
+    stopping: bool,
+    queued: usize,
+    limit: usize,
 ) -> (u8, bool, bool, bool)
     ensures history {
         specs.effect
@@ -245,12 +273,31 @@ pub fn stream_step(
         let (accepted, decide, recycle) = crate::ledger::close(
             refs, table, ranks, pinned, committed, demand, closed, ticket, true, 0,
         );
-        let code = if accepted { 3 } else if *closed { 5 } else { 6 };
+        let code = if accepted {
+            3
+        } else if *closed {
+            5
+        } else {
+            6
+        };
         return (code, false, decide, recycle);
     }
     let (code, publish, decide, recycle) = crate::row::complete(
-        refs, table, ranks, pinned, committed, demand, closed, ticket, completed,
-        left, ready, issued, tokens.len(), eos, queued < limit,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        closed,
+        ticket,
+        completed,
+        left,
+        ready,
+        issued,
+        tokens.len(),
+        eos,
+        queued < limit,
     );
     if publish && !recycle {
         tokens.push(token);

@@ -10,9 +10,19 @@ ghost { from native.List use get_elem? };
 
 #[total]
 pub fn phase(
-    owner: u64, id: u64, current: u64, launch: u64, grant: u64, received: u64,
-    quiet: bool, cancelled: bool, base: usize, keep: usize, end: usize,
-    cleared: usize, until: usize,
+    owner: u64,
+    id: u64,
+    current: u64,
+    launch: u64,
+    grant: u64,
+    received: u64,
+    quiet: bool,
+    cancelled: bool,
+    base: usize,
+    keep: usize,
+    end: usize,
+    cleared: usize,
+    until: usize,
 ) -> u8
     ensures bounded { result ≤ 3 }
     ensures identity {
@@ -83,10 +93,25 @@ fn retained(draft: &[u32], target: &[u32], accepted: usize) -> bool
 /// draft, its retained target IDs and the live row's current extents.
 #[total]
 pub fn resolve(
-    owner: u64, id: u64, current: u64, launch: u64, grant: &mut u64, received: u64,
-    quiet: bool, cancelled: bool, base: usize, keep: usize, end: usize,
-    cleared: usize, until: usize, issued: usize, stored: usize, left: usize,
-    accepted: usize, draft: &[u32], target: &[u32],
+    owner: u64,
+    id: u64,
+    current: u64,
+    launch: u64,
+    grant: &mut u64,
+    received: u64,
+    quiet: bool,
+    cancelled: bool,
+    base: usize,
+    keep: usize,
+    end: usize,
+    cleared: usize,
+    until: usize,
+    issued: usize,
+    stored: usize,
+    left: usize,
+    accepted: usize,
+    draft: &[u32],
+    target: &[u32],
 ) -> (u8, u8, usize, usize)
     ensures identity {
         result.0 ≢ 0 → (owner ≡ id) × (0 < current) × (current ≡ launch) ×
@@ -157,12 +182,23 @@ pub fn resolve(
         result.0 ≡ 2
     }
 {
-    let action = phase(owner, id, current, launch, *grant, received, quiet, cancelled,
-                       base, keep, end, cleared, until);
+    let action = phase(
+        owner, id, current, launch, *grant, received, quiet, cancelled, base, keep, end, cleared,
+        until,
+    );
     if action != 2 {
         return (action, 5, 0, left);
     }
-    match spec_batch::window(base, issued, stored, left, draft.len(), accepted, keep, cancelled) {
+    match spec_batch::window(
+        base,
+        issued,
+        stored,
+        left,
+        draft.len(),
+        accepted,
+        keep,
+        cancelled,
+    ) {
         None => return (0, 5, 0, left),
         Some(extent) => {
             if end != extent {
@@ -179,8 +215,8 @@ pub fn resolve(
         eos(target[accepted])
     };
     let (code, send, remaining) = spec_batch::settle(
-        grant, received, current, launch, quiet, cancelled, stop,
-        left, accepted, base, keep, end, cleared, until,
+        grant, received, current, launch, quiet, cancelled, stop, left, accepted, base, keep, end,
+        cleared, until,
     );
     (2, code, send, remaining)
 }

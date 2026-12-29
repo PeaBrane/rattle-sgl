@@ -1,41 +1,40 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
-
 pub mod History
 pub mod PeerGate
 pub mod Prefix
 pub mod Shared
 pub mod SpecBatch
-
-from Rattle.sgl.crate.proofs.Shared use occupancy_write, extend
-
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Unsafe.Elements use
-    at_set_same, at_set_other, at_bound, drop_next
-from Rattle.sgl.crate.needs use ledger-grow-returns-clause-ownership-goal, pages-release_table-loop-i-preserved-goal
-from Rattle.sgl.specs use occupied, live, overlap, releasable
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, drop_next
+from Rattle.sgl.crate.needs use
+    ledger-grow-returns-clause-ownership-goal, pages-release_table-loop-i-preserved-goal
+from Rattle.sgl.crate.proofs.Shared use extend, occupancy_write
+from Rattle.sgl.specs use live, occupied, overlap, releasable
 from RattleGenerated.Prelude use
-    List, Some, [], drop, length, refl, inl, inr, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
-from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set, drop-length, length-append
+    List, Some, [], drop, inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use
+    drop-length, get_elem?, get_elem?-eq-get_or, get_or, length-append, length-set, set
 from std.Path use ap, ◌∙◌
 
 pub drop_initial : (xs : List ℕ) → drop 0 xs ≡ xs
 drop_initial [] = refl
 drop_initial (p ∷ xs) = refl
 
-pub overlap_step : (refs table : List ℕ) (i p n : ℕ) →
-    get_elem? table i ≡ Some p → get_elem? refs p ≡ Some n →
-    overlap refs (drop i table) ≡ live n + overlap refs (drop (i + 1) table)
+pub overlap_step : (refs table : List ℕ) (i p n : ℕ)
+    → get_elem? table i ≡ Some p
+    → get_elem? refs p ≡ Some n
+    → overlap refs (drop i table) ≡ live n + overlap refs (drop (i + 1) table)
 overlap_step refs table i p n slot count =
     let same : get_or refs p 0 ≡ n = grind (get_elem?-eq-get_or refs 0 (at_bound refs p count)) in
-    ap (overlap refs) (drop_next table i slot) ∙
-    ap (λ v. live v + overlap refs (drop (i + 1) table)) same
+    ap (overlap refs) (drop_next table i slot)
+    ∙ ap (λ v. live v + overlap refs (drop (i + 1) table)) same
 
 pub ledger-grow-returns-clause-ownership {𝓁} : ledger-grow-returns-clause-ownership-goal {𝓁}
 ledger-grow-returns-clause-ownership known accepted =
     let a = known.args in
-    let write : a.refs.new ≡ set a.refs.old a.page 1 = grind (auto) in
-    let append : a.table.new ≡ a.table.old ++ [ a.page ] = grind (auto) in
+    let write : a.refs.new ≡ set a.refs.old a.page 1 = grind auto in
+    let append : a.table.new ≡ a.table.old ++ [ a.page ] = grind auto in
     let free : get_elem? a.refs.old a.page ≡ Some 0 = grind in
     (write, append, λ ok. rw (write, append) (extend a.refs.old a.table.old a.page free ok))
 

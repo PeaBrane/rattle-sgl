@@ -33,7 +33,10 @@ pub fn receipt(expected: u64, received: u64, lane: u64, rank: u64, op: u32, quie
 // group can only drain cancelled rows. Consume the saved ticket once.
 #[total]
 pub fn retire(
-    saved: &mut u64, current: u64, cancelled: bool, n: u64,
+    saved: &mut u64,
+    current: u64,
+    cancelled: bool,
+    n: u64,
     cursor: crate::protocol::Cursor,
 ) -> u64
     ensures accepted {
@@ -65,9 +68,15 @@ pub fn retire(
 /// The ordinary row gate still decides publication and physical retirement.
 #[total]
 pub fn resolve(
-    saved: &mut u64, current: u64, cancelled: bool, n: u64,
-    cursor: crate::protocol::Cursor, owner: u64, id: u64,
-    leader: Option<(u32, bool)>, peer: Option<(u32, bool)>,
+    saved: &mut u64,
+    current: u64,
+    cancelled: bool,
+    n: u64,
+    cursor: crate::protocol::Cursor,
+    owner: u64,
+    id: u64,
+    leader: Option<(u32, bool)>,
+    peer: Option<(u32, bool)>,
 ) -> (u64, u32, bool)
     ensures rejected {
         result.0 ≡ 0 → (result ≡ (0, 0, false)) × (saved.new ≡ saved.old)

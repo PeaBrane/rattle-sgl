@@ -25,8 +25,16 @@ fn main() {
                 let count = words.next().unwrap().parse().unwrap();
                 let budget = words.next().unwrap().parse().unwrap();
                 let proposal: Vec<u32> = words.map(|s| s.parse().unwrap()).collect();
-                let ok = transaction::begin(&mut last, &mut live, &mut cancelled, ticket,
-                                            start, count, budget, proposal.len());
+                let ok = transaction::begin(
+                    &mut last,
+                    &mut live,
+                    &mut cancelled,
+                    ticket,
+                    start,
+                    count,
+                    budget,
+                    proposal.len(),
+                );
                 if ok {
                     base = start;
                     pending = count;

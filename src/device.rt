@@ -13,8 +13,16 @@ use std::time::Instant;
 // P owns tier compute, both copy commands, local DMA and peer exchange.
 // D accepts forward and its own DMA links after the seven P links.
 pub const SPLIT_PEER: [u8; 10] = [
-    tier::COMPUTE, 3, 4, tier::SPILL, tier::RESTORE, crate::peer::IMPORT, 9,
-    2, tier::D_SPILL, tier::D_RESTORE,
+    tier::COMPUTE,
+    3,
+    4,
+    tier::SPILL,
+    tier::RESTORE,
+    crate::peer::IMPORT,
+    9,
+    2,
+    tier::D_SPILL,
+    tier::D_RESTORE,
 ];
 
 pub struct Device {
@@ -30,7 +38,10 @@ pub struct Device {
 
 impl Device {
     pub fn connect(
-        s: &Scheduler, port: u16, lane: u8, speculative: bool,
+        s: &Scheduler,
+        port: u16,
+        lane: u8,
+        speculative: bool,
         incarnation: &mut Option<[u8; 16]>,
     ) -> Self {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
@@ -49,16 +60,25 @@ impl Device {
         } else {
             0x50443100u32 + lane as u32
         };
-        let layout = [magic, s.pool.refs.len() as u32, s.pool.width as u32, s.limit as u32];
+        let layout = [
+            magic,
+            s.pool.refs.len() as u32,
+            s.pool.width as u32,
+            s.limit as u32,
+        ];
         for value in layout {
             socket.write_all(&value.to_le_bytes()).unwrap();
         }
         if let Some(tier) = &s.tier {
-            socket.write_all(&(tier.capacity() as u32).to_le_bytes()).unwrap();
+            socket
+                .write_all(&(tier.capacity() as u32).to_le_bytes())
+                .unwrap();
         }
         // Startup may include model loading and kernel compilation. Never admit
         // traffic or start the batch deadline before the worker is ready.
-        socket.set_read_timeout(Some(std::time::Duration::from_secs(480))).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(480)))
+            .unwrap();
         let mut ready = [0u8; 4];
         socket.read_exact(&mut ready).unwrap();
         if speculative {
@@ -79,9 +99,14 @@ impl Device {
         socket.set_read_timeout(None).unwrap();
         socket.set_nonblocking(true).unwrap();
         Self {
-            lane, socket, batch: Vec::with_capacity(8192), sent: 0,
+            lane,
+            socket,
+            batch: Vec::with_capacity(8192),
+            sent: 0,
             spec: speculative.then(spec_native::Lane::new),
-            reply: [0; spec_native::REPLY], received: 0, issued: Instant::now(),
+            reply: [0; spec_native::REPLY],
+            received: 0,
+            issued: Instant::now(),
         }
     }
 
@@ -97,14 +122,20 @@ impl Device {
         if let Some(side) = s.background(self.lane) {
             return side.busy();
         }
-        s.active.iter().any(|r| r.lane == self.lane && r.ticket != 0)
+        s.active
+            .iter()
+            .any(|r| r.lane == self.lane && r.ticket != 0)
     }
 
     pub fn submit(&mut self, s: &mut Scheduler, count: usize) {
         self.begin();
         self.batch.extend_from_slice(&(count as u32).to_le_bytes());
         if s.background(self.lane).is_some() {
-            let side = if self.lane == tier::SPILL { &mut s.tier } else { &mut s.decode };
+            let side = if self.lane == tier::SPILL {
+                &mut s.tier
+            } else {
+                &mut s.decode
+            };
             side.as_mut().unwrap().submit(&mut self.batch);
             return;
         }
@@ -125,13 +156,17 @@ impl Device {
     // The aggregate scheduler allocates each ticket once. Both ranks get
     // the same immutable descriptor, including the page table and row order.
     pub fn rank_command(devices: &mut [Device], seq: u64, op: u32, arg: u32, s: &Scheduler) {
-        let [leader, follower] = devices else { panic!("expected two ranks") };
+        let [leader, follower] = devices else {
+            panic!("expected two ranks")
+        };
         assert_eq!((leader.lane, follower.lane), (rank_native::LEADER, rank_native::FOLLOWER));
         leader.begin();
         leader.batch.extend_from_slice(&seq.to_le_bytes());
         leader.batch.extend_from_slice(&op.to_le_bytes());
         if op == 0 {
-            leader.batch.extend_from_slice(&(s.active.len() as u32).to_le_bytes());
+            leader
+                .batch
+                .extend_from_slice(&(s.active.len() as u32).to_le_bytes());
             leader.rows(s, s.active.len(), 0);
         } else {
             leader.batch.extend_from_slice(&arg.to_le_bytes());
@@ -150,19 +185,32 @@ impl Device {
             }
             rows += 1;
             // A reverse copy can address an interior, already pinned history page.
-            let end = r.pull.map_or(r.issued, |(index, _)| (index + 1) * s.pool.width);
-            let start = if self.lane == 4 { end - s.pool.width } else { r.ready };
+            let end = r
+                .pull
+                .map_or(r.issued, |(index, _)| (index + 1) * s.pool.width);
+            let start = if self.lane == 4 {
+                end - s.pool.width
+            } else {
+                r.ready
+            };
             let table = &r.table[..r.pull.map_or(r.table.len(), |(index, _)| index + 1)];
             b.extend_from_slice(&r.id.to_le_bytes());
             b.extend_from_slice(&r.ticket.to_le_bytes());
             if matches!(self.lane, tier::SPILL | tier::RESTORE | tier::D_RESTORE) {
-                let side = if self.lane == tier::D_RESTORE { &s.decode } else { &s.tier };
+                let side = if self.lane == tier::D_RESTORE {
+                    &s.decode
+                } else {
+                    &s.tier
+                };
                 let (gpu, cpu) = side.as_ref().unwrap().endpoints(r.ticket);
                 b.extend_from_slice(&(gpu as u32).to_le_bytes());
                 b.extend_from_slice(&(cpu as u32).to_le_bytes());
                 continue;
             }
-            let draft = self.spec.as_ref().map_or(&[][..], |spec| spec.draft(rows - 1));
+            let draft = self
+                .spec
+                .as_ref()
+                .map_or(&[][..], |spec| spec.draft(rows - 1));
             for size in [start, table.len(), end - start + draft.len()] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }
@@ -189,7 +237,8 @@ impl Device {
         let eos = u32::from_le_bytes(b[20..].try_into().unwrap());
         // Reject a bad fixed-width frame before it can consume a ticket.
         // Neither the original timeout nor the outstanding pins change.
-        let copy = matches!(self.lane, 3 | 4 | tier::SPILL | tier::RESTORE | tier::D_SPILL | tier::D_RESTORE);
+        let copy =
+            matches!(self.lane, 3 | 4 | tier::SPILL | tier::RESTORE | tier::D_SPILL | tier::D_RESTORE);
         if !crate::stream_gate::valid_reply(copy, token, eos) {
             return Some(spec_native::Event::Stale);
         }
@@ -213,7 +262,8 @@ impl Device {
             match self.socket.write(&self.batch[self.sent..]) {
                 Ok(0) => panic!("device link closed"),
                 Ok(n) => self.sent += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted =>
+                    {}
                 Err(_) => panic!("device write failed"),
             }
             if self.sent < self.batch.len() {
@@ -223,7 +273,8 @@ impl Device {
         match self.socket.read(&mut self.reply[self.received..size]) {
             Ok(0) => panic!("device link closed"),
             Ok(n) => self.received += n,
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => return None,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted =>
+                return None,
             Err(_) => panic!("device read failed"),
         }
         if self.received != size {

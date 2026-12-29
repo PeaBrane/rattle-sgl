@@ -44,7 +44,10 @@ impl Controller {
             return 0;
         }
         let flight = Flight {
-            restore, from, to, key,
+            restore,
+            from,
+            to,
+            key,
             source_generation: src.generation,
             dest_generation: dst.generation,
         };
@@ -53,13 +56,23 @@ impl Controller {
     }
 
     fn complete(&mut self, ticket: u64, success: bool) -> bool {
-        let Some(f) = self.pending.get(&ticket) else { return false; };
+        let Some(f) = self.pending.get(&ticket) else {
+            return false;
+        };
         let (src, dst) = if f.restore {
             (&mut self.cpu[f.from], &mut self.gpu[f.to])
         } else {
             (&mut self.gpu[f.from], &mut self.cpu[f.to])
         };
-        if !page::finish(src, dst, f.key, ticket, f.source_generation, f.dest_generation, success) {
+        if !page::finish(
+            src,
+            dst,
+            f.key,
+            ticket,
+            f.source_generation,
+            f.dest_generation,
+            success,
+        ) {
             return false;
         }
         self.pending.remove(&ticket);
@@ -104,7 +117,9 @@ fn replay() {
 // The adapter validates capacities and indices on this private single-owner pipe.
 fn main() {
     let mut input = stdin().lock().lines();
-    let Some(first) = input.next() else { return replay(); };
+    let Some(first) = input.next() else {
+        return replay();
+    };
     let header = first.unwrap();
     let mut args = header.split_whitespace();
     assert_eq!(args.next(), Some("init"));
@@ -121,10 +136,13 @@ fn main() {
         let mut num = || words.next().unwrap().parse::<u64>().unwrap();
         let result = match op {
             "seed" => page::seed(&mut c.gpu[num() as usize], num()) as u64,
-            "pin" | "release" =>
-                page::read(&mut c.gpu[num() as usize], num(), op == "pin") as u64,
-            "offload" | "restore" =>
-                c.launch(op == "restore", num() as usize, num() as usize, num()),
+            "pin" | "release" => page::read(&mut c.gpu[num() as usize], num(), op == "pin") as u64,
+            "offload" | "restore" => c.launch(
+                op == "restore",
+                num() as usize,
+                num() as usize,
+                num(),
+            ),
             "complete" => c.complete(num(), num() == 1) as u64,
             "state" | "evict" => {
                 let tier = if num() == 1 { &mut c.cpu } else { &mut c.gpu };

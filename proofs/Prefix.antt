@@ -1,6 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Prefix ⦃this_target : ThisTarget⦄ where
-
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
 from Rattle.sgl.crate.needs use prefix-matches-returns-clause-exact-goal
 

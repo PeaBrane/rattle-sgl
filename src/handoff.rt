@@ -35,8 +35,12 @@ pub fn select(active: u64, pending: u8, prompt: usize, ready: usize) -> u8
 /// A reply attests quiescence of all device accesses for its ticket.
 #[total]
 pub fn ack(
-    lane: u8, received_lane: u8, ticket: u64, received: u64,
-    stopped: bool, boundary: bool,
+    lane: u8,
+    received_lane: u8,
+    ticket: u64,
+    received: u64,
+    stopped: bool,
+    boundary: bool,
 ) -> u8
     ensures fence {
         (lane ≢ received_lane) ⊎ (ticket ≡ 0) ⊎ (ticket ≢ received) ⊎
@@ -82,9 +86,16 @@ pub fn ack(
 /// still-live ticket to row::complete in the same reactor turn.
 #[total]
 pub fn receive(
-    lane: u8, received_lane: u8, ticket: &mut u64, received: u64,
-    stopped: bool, boundary: bool, pending: &mut u8,
-    prediction: &mut (u32, bool), token: u32, eos: bool,
+    lane: u8,
+    received_lane: u8,
+    ticket: &mut u64,
+    received: u64,
+    stopped: bool,
+    boundary: bool,
+    pending: &mut u8,
+    prediction: &mut (u32, bool),
+    token: u32,
+    eos: bool,
 ) -> u8
     ensures exact {
         (result ≢ 0) ↔ ((0 < lane) × (lane ≤ 4) × (lane ≡ received_lane) ×
@@ -134,10 +145,24 @@ pub fn receive(
 /// separate obligations. Only intermediate chunks can use a restore.
 #[total]
 pub fn copy_trace(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
-    frontier: u64, left: usize, prompt: usize, start: usize, issued: usize,
-    stored: usize, width: usize, token: u32, eos: bool, room: bool, stop: bool, producer: u8,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    frontier: u64,
+    left: usize,
+    prompt: usize,
+    start: usize,
+    issued: usize,
+    stored: usize,
+    width: usize,
+    token: u32,
+    eos: bool,
+    room: bool,
+    stop: bool,
+    producer: u8,
 ) -> (u8, bool, bool, bool)
     ensures finishes {
         frontier + 1 < types.page-MAX → 0 < left → start < issued → issued ≤ stored →
@@ -182,8 +207,21 @@ pub fn copy_trace(
     let mut remaining = left;
     let mut ready = start;
     let lane = select(ticket, pending, prompt, ready);
-    if !row::issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
-                   table.len(), demand, *pinned, *committed, refs.len()) {
+    if !row::issue(
+        closed,
+        &mut ticket,
+        &mut serial,
+        left,
+        ready,
+        issued,
+        stored,
+        width,
+        table.len(),
+        demand,
+        *pinned,
+        *committed,
+        refs.len(),
+    ) {
         return (6, false, false, false);
     }
     let boundary = issued % width == 0;
@@ -195,47 +233,129 @@ pub fn copy_trace(
     let mirror = if start < prompt && (producer == 5 || producer == 6 || restored) {
         prediction = (token, eos);
         let queued = schedule::handover(
-            producer, producer, &mut ticket, sent, closed, &mut pending, issued, stored,
+            producer,
+            producer,
+            &mut ticket,
+            sent,
+            closed,
+            &mut pending,
+            issued,
+            stored,
         );
         prove! { (queued ≡ 3) × (ticket ≡ 0) × (pending ≡ 3) };
         schedule::next(
-            true, true, true, ticket, closed, pending, prompt, ready, stored, width, width,
-            false, true, false, false,
+            true, true, true, ticket, closed, pending, prompt, ready, stored, width, width, false,
+            true, false, false,
         )
     } else {
-        let next = receive(lane, lane, &mut ticket, sent, closed, boundary,
-                           &mut pending, &mut prediction, token, eos);
+        let next = receive(
+            lane,
+            lane,
+            &mut ticket,
+            sent,
+            closed,
+            boundary,
+            &mut pending,
+            &mut prediction,
+            token,
+            eos,
+        );
         prove! { (3 ≤ next) × (next ≤ 4) × (ticket ≡ 0) × (pending ≡ next) };
         select(ticket, pending, prompt, ready)
     };
     prove! { (start < prompt → mirror ≡ 3) × (prompt ≤ start → mirror ≡ 4) };
     pending = 0;
-    if !row::issue(closed, &mut ticket, &mut serial, left, ready, issued, stored, width,
-                   table.len(), demand, *pinned, *committed, refs.len()) {
+    if !row::issue(
+        closed,
+        &mut ticket,
+        &mut serial,
+        left,
+        ready,
+        issued,
+        stored,
+        width,
+        table.len(),
+        demand,
+        *pinned,
+        *committed,
+        refs.len(),
+    ) {
         return (6, false, false, false);
     }
     let copy = ticket;
     prove! { sent < copy };
     if stop {
         let terminal = ledger::close(
-            refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+            refs,
+            table,
+            ranks,
+            pinned,
+            committed,
+            demand,
+            &mut closed,
+            &mut ticket,
+            true,
+            0,
         );
         prove! { terminal ≡ (true, true, false) };
     }
-    let stale = receive(mirror, mirror, &mut ticket, sent, closed, boundary,
-                        &mut pending, &mut prediction, 0, false);
+    let stale = receive(
+        mirror,
+        mirror,
+        &mut ticket,
+        sent,
+        closed,
+        boundary,
+        &mut pending,
+        &mut prediction,
+        0,
+        false,
+    );
     let busy = select(ticket, pending, prompt, ready);
     prove! { (stale ≡ 0) × (busy ≡ 0) × (closed ≡ stop) × (ticket ≡ copy) };
-    let done = receive(mirror, mirror, &mut ticket, copy, closed, boundary,
-                       &mut pending, &mut prediction, 0, false);
+    let done = receive(
+        mirror,
+        mirror,
+        &mut ticket,
+        copy,
+        closed,
+        boundary,
+        &mut pending,
+        &mut prediction,
+        0,
+        false,
+    );
     prove! { (done ≡ 5) × (ticket ≡ copy) × (pending ≡ 0) × (prediction ≡ (token, eos)) };
     let decision = row::complete(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket,
-        copy, &mut remaining, &mut ready, issued, stored, prediction.1, room,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        copy,
+        &mut remaining,
+        &mut ready,
+        issued,
+        stored,
+        prediction.1,
+        room,
     );
     prove! { decision.0 ≤ 4 → (stop ≡ true → ready ≡ start) × (stop ≡ false → ready ≡ issued) };
-    let duplicate = receive(mirror, mirror, &mut ticket, copy, closed, boundary,
-                            &mut pending, &mut prediction, 0, false);
+    let duplicate = receive(
+        mirror,
+        mirror,
+        &mut ticket,
+        copy,
+        closed,
+        boundary,
+        &mut pending,
+        &mut prediction,
+        0,
+        false,
+    );
     prove! { decision.0 ≤ 4 → (duplicate ≡ 0) × (ticket ≡ 0) };
     decision
 }

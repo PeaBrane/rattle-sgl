@@ -12,15 +12,24 @@ pub fn fits(base: usize, pending: usize, left: usize, n: usize) -> bool
             (n < left) × (base + pending + n ≤ types.transaction-MAX_EXTENT))
     }
 {
-    pending > 0 && n <= MAX_DRAFT && n < left &&
-        pending <= MAX_EXTENT - base && n <= MAX_EXTENT - base - pending
+    pending > 0
+        && n <= MAX_DRAFT
+        && n < left
+        && pending <= MAX_EXTENT - base
+        && n <= MAX_EXTENT - base - pending
 }
 
 // The high water mark survives retirement, including after cancellation.
 #[total]
 pub fn begin(
-    last: &mut u64, live: &mut bool, cancelled: &mut bool, ticket: u64,
-    base: usize, pending: usize, left: usize, n: usize,
+    last: &mut u64,
+    live: &mut bool,
+    cancelled: &mut bool,
+    ticket: u64,
+    base: usize,
+    pending: usize,
+    left: usize,
+    n: usize,
 ) -> bool
     ensures fresh {
         (result ≡ true) ↔ ((live.old ≡ false) × (last.old < ticket) ×
@@ -92,8 +101,15 @@ pub fn verify(draft: &[u32], target: &[u32]) -> (usize, Vec<u32>)
 // 0 stale, 1 invalid, 2 cancelled, 3 committed. A valid completion consumes live.
 #[total]
 pub fn finish(
-    last: u64, live: &mut bool, cancelled: bool, ticket: u64,
-    base: usize, pending: usize, left: usize, draft: &[u32], target: &[u32],
+    last: u64,
+    live: &mut bool,
+    cancelled: bool,
+    ticket: u64,
+    base: usize,
+    pending: usize,
+    left: usize,
+    draft: &[u32],
+    target: &[u32],
 ) -> (u8, usize, usize, Vec<u32>)
     ensures stale {
         (live.old ≡ false) ⊎ (ticket ≢ last) →

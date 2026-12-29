@@ -34,9 +34,15 @@ fn can_start(p: u8, g: u64, r: u64, a: u64, ng: u64, nr: u64, na: u64) -> bool
         p ≡ 6 → 0 < g → 0 < r → ng ≡ g → nr ≡ r → na ≡ a + 1 → result ≡ true
     }
 {
-    if p != IDLE && p != RETRYABLE && p != RETIRED { return false; }
-    if nr == 0 { return false; }
-    if ng > g { return na == 1; }
+    if p != IDLE && p != RETRYABLE && p != RETIRED {
+        return false;
+    }
+    if nr == 0 {
+        return false;
+    }
+    if ng > g {
+        return na == 1;
+    }
     p == RETRYABLE && g > 0 && ng == g && nr == r && na > 0 && na - 1 == a
 }
 
@@ -59,19 +65,37 @@ fn advance(p: u8, op: u8) -> u8
     ensures decoded { 4 ≤ p → p ≤ 5 → 5 < result → op ≡ 4 }
 {
     if op == COPIED {
-        if p == COPYING { return READY; }
-        if p == DRAIN_COPY { return RETIRED; }
+        if p == COPYING {
+            return READY;
+        }
+        if p == DRAIN_COPY {
+            return RETIRED;
+        }
     }
-    if op == INSTALL && p == READY { return DECODING; }
-    if op == DONE && (p == DECODING || p == DRAIN_DECODE) { return RETIRED; }
+    if op == INSTALL && p == READY {
+        return DECODING;
+    }
+    if op == DONE && (p == DECODING || p == DRAIN_DECODE) {
+        return RETIRED;
+    }
     if op == CANCEL {
-        if p == COPYING { return DRAIN_COPY; }
-        if p == READY || p == RETRYABLE { return RETIRED; }
-        if p == DECODING { return DRAIN_DECODE; }
+        if p == COPYING {
+            return DRAIN_COPY;
+        }
+        if p == READY || p == RETRYABLE {
+            return RETIRED;
+        }
+        if p == DECODING {
+            return DRAIN_DECODE;
+        }
     }
     if op == FAIL {
-        if p == COPYING || p == READY { return RETRYABLE; }
-        if p == DRAIN_COPY { return RETIRED; }
+        if p == COPYING || p == READY {
+            return RETRYABLE;
+        }
+        if p == DRAIN_COPY {
+            return RETIRED;
+        }
     }
     p
 }
@@ -79,7 +103,14 @@ fn advance(p: u8, op: u8) -> u8
 /// Returns (phase, generation, request, attempt, changed, release_src, release_dst, grant).
 #[total]
 pub fn step(
-    p: u8, g: u64, r: u64, a: u64, op: u8, ng: u64, nr: u64, na: u64,
+    p: u8,
+    g: u64,
+    r: u64,
+    a: u64,
+    op: u8,
+    ng: u64,
+    nr: u64,
+    na: u64,
 ) -> (u8, u64, u64, u64, bool, bool, bool, bool)
     ensures stale {
         op ≢ 1 → (ng ≢ g) ⊎ (nr ≢ r) ⊎ (na ≢ a) →
@@ -180,6 +211,14 @@ pub fn step(
         return (p, g, r, a, false, false, false, false);
     }
     let next = advance(p, op);
-    (next, g, r, a, next != p, p > 0 && p <= READY && next > READY,
-     p > 0 && p <= DRAIN_DECODE && next > DRAIN_DECODE, next == DECODING && next != p)
+    (
+        next,
+        g,
+        r,
+        a,
+        next != p,
+        p > 0 && p <= READY && next > READY,
+        p > 0 && p <= DRAIN_DECODE && next > DRAIN_DECODE,
+        next == DECODING && next != p,
+    )
 }

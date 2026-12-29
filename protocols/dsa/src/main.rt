@@ -10,16 +10,31 @@ use std::io::{stdin, BufRead};
 // Offline test driver for tests/dsa.py. Fixture page lifetimes and completed
 // writes are synthetic. Only dsa::resolve and its callees use Rattle contracts.
 fn replay(line: &str) {
-    let v: Vec<usize> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    let v: Vec<usize> = line
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
     assert!(v.len() >= 7 && v[0] >= 1 && v[0] <= 5 && v[1] > 0 && v[2] > 0);
     let (start, end, layer, n) = (v[3], v[4], v[5], v[6]);
     assert!(n <= 41 && 2048 < end && end <= 41 * 64 && start < end);
     assert!(n == (end + 63) / 64 && v.len() == 7 + n + 2048);
-    let q = Stamp { model: v[0] as u8, lineage: v[1] as u64, epoch: v[2] as u64,
-                    ticket: v[2] as u64, position: end - 1, layer };
+    let q = Stamp {
+        model: v[0] as u8,
+        lineage: v[1] as u64,
+        epoch: v[2] as u64,
+        ticket: v[2] as u64,
+        position: end - 1,
+        layer,
+    };
     let mut row = q;
     row.layer = 2;
-    let w = Window { start, issued: end, kv_end: end, index_end: end, cancelled: false };
+    let w = Window {
+        start,
+        issued: end,
+        kv_end: end,
+        index_end: end,
+        cancelled: false,
+    };
     let mut table = Vec::new();
     let mut pool = vec![Page { model: q.model, ordinal: 0, edge: 0, generation: 0, pins: 0,
                               kv_layer: q.layer, index_layer: row.layer, kv: 0, index: 0 }; 41];
@@ -29,9 +44,24 @@ fn replay(line: &str) {
         let extent = (end - 64 * j).min(64);
         let edge = (j + 1) as u64;
         let generation = (slot + 1) as u64;
-        table.push(Link { lineage: q.lineage, epoch: q.epoch, slot, edge, generation });
-        pool[slot] = Page { model: q.model, ordinal: j, edge, generation, pins: 1,
-                           kv_layer: layer, index_layer: 2, kv: extent, index: extent };
+        table.push(Link {
+            lineage: q.lineage,
+            epoch: q.epoch,
+            slot,
+            edge,
+            generation,
+        });
+        pool[slot] = Page {
+            model: q.model,
+            ordinal: j,
+            edge,
+            generation,
+            pins: 1,
+            kv_layer: layer,
+            index_layer: 2,
+            kv: extent,
+            index: extent,
+        };
     }
     let mut picks = v[7 + n..].to_vec();
     let mut seen = vec![false; end];

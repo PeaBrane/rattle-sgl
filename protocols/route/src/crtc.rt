@@ -26,7 +26,9 @@ struct Worker {
 impl Worker {
     fn age(&self, now: Instant) -> u64 {
         self.seen.map_or(u64::MAX, |seen| {
-            now.saturating_duration_since(seen).as_millis().min(u64::MAX as u128) as u64
+            now.saturating_duration_since(seen)
+                .as_millis()
+                .min(u64::MAX as u128) as u64
         })
     }
 
@@ -36,7 +38,9 @@ impl Worker {
         let mut end = begin as usize;
         let mut parent = if end == 0 { radix::ROOT } else { keys[end - 1] };
         for &key in &keys[end..] {
-            if self.exports.get(&key) != Some(&parent) { break; }
+            if self.exports.get(&key) != Some(&parent) {
+                break;
+            }
             parent = key;
             end += 1;
         }
@@ -44,14 +48,27 @@ impl Worker {
     }
 
     fn quote(
-        &self, adaptive: bool, pages: u32, gpu: u32, cpu: u32, fetch_end: Option<u32>,
+        &self,
+        adaptive: bool,
+        pages: u32,
+        gpu: u32,
+        cpu: u32,
+        fetch_end: Option<u32>,
     ) -> Option<(u32, u32, u64)> {
         let begin = gpu + cpu;
         if adaptive {
             let c = self.costs?;
             return peer::calibrated(
-                pages, gpu, cpu, fetch_end.unwrap_or(begin), fetch_end.is_some(),
-                c.queue_us, c.prefill_us, c.restore_us, c.pull_us, c.setup_us,
+                pages,
+                gpu,
+                cpu,
+                fetch_end.unwrap_or(begin),
+                fetch_end.is_some(),
+                c.queue_us,
+                c.prefill_us,
+                c.restore_us,
+                c.pull_us,
+                c.setup_us,
             );
         }
         match fetch_end {
@@ -82,20 +99,37 @@ impl View {
 
     fn apply(&mut self, slot: usize, frame: Option<Snapshot>, now: Instant) {
         let w = &mut self.workers[slot];
-        if let Some(Snapshot { epoch, seq, queue, domain, costs, pages, exports }) = frame {
+        if let Some(
+            Snapshot {
+                epoch,
+                seq,
+                queue,
+                domain,
+                costs,
+                pages,
+                exports,
+            },
+        ) = frame
+        {
             match coherence::publish(w.epoch, w.seq, epoch, seq) {
                 1 => return,
                 2 => {
                     if epoch != w.epoch || *w.pages != pages {
                         let roots = Arc::make_mut(&mut self.roots);
                         radix::remove(roots, slot, &w.pages);
-                        w.owner = Cut { epoch, seq, ..Cut::default() };
+                        w.owner = Cut {
+                            epoch,
+                            seq,
+                            ..Cut::default()
+                        };
                         radix::install(roots, slot, &pages, w.owner);
                         w.pages = Arc::new(pages);
                     }
                     // Host copies may disappear without changing the GPU tree.
                     w.domain = domain;
-                    if *w.exports != exports { w.exports = Arc::new(exports); }
+                    if *w.exports != exports {
+                        w.exports = Arc::new(exports);
+                    }
                     w.epoch = epoch;
                     w.seq = seq;
                     w.queue = queue;
@@ -124,33 +158,58 @@ impl View {
         for (i, w) in self.workers.iter().enumerate() {
             let cut = if cuts[i].end == 0 { w.owner } else { cuts[i] };
             credits[i] = coherence::credit(
-                w.owner.epoch, w.owner.seq, cut.epoch, cut.seq, w.seen.is_some(),
-                w.age(now), pages, matched, cut.gpu, cut.end,
+                w.owner.epoch,
+                w.owner.seq,
+                cut.epoch,
+                cut.seq,
+                w.seen.is_some(),
+                w.age(now),
+                pages,
+                matched,
+                cut.gpu,
+                cut.end,
             );
-            if credits[i].is_some() && w.costs.is_none() { adaptive = false; }
+            if credits[i].is_some() && w.costs.is_none() {
+                adaptive = false;
+            }
         }
         let mut winner = None;
         let mut best = 0;
         for offset in 0..self.workers.len() {
             let i = (start + offset) % self.workers.len();
             let w = &self.workers[i];
-            let Some((gpu, cpu)) = credits[i] else { continue; };
+            let Some((gpu, cpu)) = credits[i] else {
+                continue;
+            };
             let local = (i, w.epoch, w.seq, gpu, cpu, w.queue);
             let (_, _, price) = w.quote(adaptive, pages, gpu, cpu, None).unwrap();
-            if policy::prefer(true, price, winner.is_some(), best) ||
-                (price == best && matches!(winner, Some((_, Some(_))))) {
+            if policy::prefer(true, price, winner.is_some(), best)
+                || (price == best && matches!(winner, Some((_, Some(_)))))
+            {
                 winner = Some((local, None));
                 best = price;
             }
-            if w.domain == 0 || gpu + cpu == pages { continue; }
+            if w.domain == 0 || gpu + cpu == pages {
+                continue;
+            }
             for (j, source) in self.workers.iter().enumerate() {
                 if !peer::eligible(
-                    i, w.domain, w.queue, j, source.domain, source.queue, source.epoch,
-                    source.seen.is_some(), source.age(now),
-                ) { continue; }
+                    i,
+                    w.domain,
+                    w.queue,
+                    j,
+                    source.domain,
+                    source.queue,
+                    source.epoch,
+                    source.seen.is_some(),
+                    source.age(now),
+                ) {
+                    continue;
+                }
                 let end = source.export_end(keys, gpu + cpu);
-                let Some((from, to, cost)) = w.quote(adaptive, pages, gpu, cpu, Some(end))
-                    else { continue; };
+                let Some((from, to, cost)) = w.quote(adaptive, pages, gpu, cpu, Some(end)) else {
+                    continue;
+                };
                 if policy::prefer(true, cost, winner.is_some(), best) {
                     winner = Some((local, Some((j, source.epoch, from, to))));
                     best = cost;
@@ -169,9 +228,14 @@ pub struct Index {
 impl Index {
     pub fn new(n: usize) -> Self {
         let view = View {
-            roots: Arc::default(), workers: vec![Worker::default(); n], retired: None,
+            roots: Arc::default(),
+            workers: vec![Worker::default(); n],
+            retired: None,
         };
-        Self { writer: Mutex::new(()), current: RwLock::new(Arc::new(view)) }
+        Self {
+            writer: Mutex::new(()),
+            current: RwLock::new(Arc::new(view)),
+        }
     }
 
     pub fn apply(&self, slot: usize, frame: Option<Snapshot>) {
@@ -181,7 +245,9 @@ impl Index {
         let mut next = (*old).clone();
         let retired = next.retired.take();
         next.apply(slot, frame, now);
-        if let Some(ticket) = retired { next.sweep(ticket); }
+        if let Some(ticket) = retired {
+            next.sweep(ticket);
+        }
         *self.current.write().unwrap() = Arc::new(next);
     }
 

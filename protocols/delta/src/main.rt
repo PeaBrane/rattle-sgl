@@ -16,7 +16,10 @@ fn image(slot: usize, key: u64) -> Image {
 }
 
 fn location(image: Image) -> Location {
-    Location { slot: image.slot, generation: image.page.generation }
+    Location {
+        slot: image.slot,
+        generation: image.page.generation,
+    }
 }
 
 // Independent oracle tries each depth from deepest to root.
@@ -53,7 +56,17 @@ fn forks_and_copies() {
     let mut kv = [true; 3];
     for i in 0..3 {
         let p = image(i, 101 + i as u64);
-        kv[i] = joint::edge(i, i, &keys[i], &prompt, i * 2, 2, 101 + i as u64, location(p), p);
+        kv[i] = joint::edge(
+            i,
+            i,
+            &keys[i],
+            &prompt,
+            i * 2,
+            2,
+            101 + i as u64,
+            location(p),
+            p,
+        );
     }
     // A matching suffix on a sibling cannot cross the fork.
     let last = image(2, 103);
@@ -64,7 +77,10 @@ fn forks_and_copies() {
     let conv = image(7, 401);
     let mut state = image(3, 401);
     let mut saved = Checkpoint {
-        lineage: 103, capture: 401, conv: location(conv), state: location(state),
+        lineage: 103,
+        capture: 401,
+        conv: location(conv),
+        state: location(state),
     };
     assert!(joint::checkpoint(103, saved, conv, state));
     assert!(!joint::checkpoint(104, saved, conv, state));
@@ -80,8 +96,14 @@ fn forks_and_copies() {
 
     let mut conv_src = conv;
     let mut state_src = state;
-    let mut x = Image { slot: 11, page: page::vacant() };
-    let mut y = Image { slot: 12, page: page::vacant() };
+    let mut x = Image {
+        slot: 11,
+        page: page::vacant(),
+    };
+    let mut y = Image {
+        slot: 12,
+        page: page::vacant(),
+    };
     let mut serial = 0;
     let a = page::issue(&mut conv_src.page, &mut x.page, 401, &mut serial);
     let b = page::issue(&mut state_src.page, &mut y.page, 401, &mut serial);
@@ -109,7 +131,11 @@ fn forks_and_copies() {
 }
 
 fn chunks() {
-    let mut r = Replay { ticket: 20, debt: 7, budget: 3 };
+    let mut r = Replay {
+        ticket: 20,
+        debt: 7,
+        budget: 3,
+    };
     assert!(!joint::settle(&mut r, 19, false, true));
     assert_eq!((r.ticket, r.debt), (20, 7));
     assert!(joint::settle(&mut r, 20, false, true));

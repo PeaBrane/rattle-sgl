@@ -6,7 +6,9 @@ mod turn;
 use std::io::{stdin, stdout, Read, Write};
 
 fn decimal(s: &str) -> Option<u8> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     s.parse().ok()
 }
 
@@ -15,7 +17,9 @@ fn parse(line: &[u8]) -> Option<(u8, u8, u8)> {
     let epoch = decimal(words.next()?)?;
     let op = decimal(words.next()?)?;
     let value = decimal(words.next()?)?;
-    if words.next().is_some() { return None; }
+    if words.next().is_some() {
+        return None;
+    }
     Some((epoch, op, value))
 }
 
@@ -29,7 +33,9 @@ fn main() {
     for byte in stdin().lock().bytes() {
         let byte = byte.unwrap();
         if byte != b'\n' {
-            if used < line.len() { line[used] = byte; }
+            if used < line.len() {
+                line[used] = byte;
+            }
             used = (used + 1).min(line.len() + 1);
             continue;
         }

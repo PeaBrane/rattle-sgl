@@ -37,25 +37,46 @@ pub struct Snapshot {
 fn parse(bytes: &[u8], version: u64) -> Option<Snapshot> {
     let (head, body) = std::str::from_utf8(bytes).ok()?.split_once("\r\n\r\n")?;
     let mut lines = head.split("\r\n");
-    if lines.next()? != "HTTP/1.1 200 OK" { return None; }
+    if lines.next()? != "HTTP/1.1 200 OK" {
+        return None;
+    }
     let mut length = None;
     for header in lines {
         let (name, value) = header.split_once(':')?;
-        if name.eq_ignore_ascii_case("transfer-encoding") { return None; }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
         if name.eq_ignore_ascii_case("content-length") {
-            if length.is_some() { return None; }
+            if length.is_some() {
+                return None;
+            }
             length = Some(value.trim().parse::<usize>().ok()?);
         }
     }
-    if length? != body.len() { return None; }
+    if length? != body.len() {
+        return None;
+    }
     let data = body.strip_prefix('[')?.strip_suffix(']')?;
-    let fields: Vec<u64> = data.split(',').map(|s| {
-        if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) { return None; }
-        s.parse::<u64>().ok()
-    }).collect::<Option<_>>()?;
-    let [wire, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else { return None; };
-    if *wire != version || *width != WIDTH as u64 || *epoch == 0 || *seq == 0 || *queue > 128 ||
-        *gpu > MAX_GPU_KEYS as u64 || *cpu > MAX_CPU_KEYS as u64 {
+    let fields: Vec<u64> = data
+        .split(',')
+        .map(|s| {
+            if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+                return None;
+            }
+            s.parse::<u64>().ok()
+        })
+        .collect::<Option<_>>()?;
+    let [wire, width, epoch, seq, queue, gpu, cpu, keys @ ..] = fields.as_slice() else {
+        return None;
+    };
+    if *wire != version
+        || *width != WIDTH as u64
+        || *epoch == 0
+        || *seq == 0
+        || *queue > 128
+        || *gpu > MAX_GPU_KEYS as u64
+        || *cpu > MAX_CPU_KEYS as u64
+    {
         return None;
     }
     let (domain, costs, pairs) = match (version, keys) {
@@ -78,10 +99,18 @@ fn parse(bytes: &[u8], version: u64) -> Option<Snapshot> {
         }
         _ => return None,
     };
-    if pairs.len() != 2 * (*gpu + *cpu) as usize { return None; }
+    if pairs.len() != 2 * (*gpu + *cpu) as usize {
+        return None;
+    }
     let (pages, exports) = radix::decode(*gpu as usize, pairs, version >= 3)?;
     Some(Snapshot {
-        epoch: *epoch, seq: *seq, queue: *queue as u32, domain, costs, pages, exports,
+        epoch: *epoch,
+        seq: *seq,
+        queue: *queue as u32,
+        domain,
+        costs,
+        pages,
+        exports,
     })
 }
 
@@ -90,15 +119,22 @@ fn fetch(port: u16, version: u64) -> Option<Snapshot> {
     let start = Instant::now();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut socket = TcpStream::connect_timeout(&addr, deadline).ok()?;
-    socket.set_write_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
-    let request = format!("GET /routing/v{version} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    socket
+        .set_write_timeout(Some(deadline.checked_sub(start.elapsed())?))
+        .ok()?;
+    let request =
+        format!("GET /routing/v{version} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     socket.write_all(request.as_bytes()).ok()?;
     let mut bytes = [0u8; FRAME_BYTES];
     let mut n = 0;
     while n < bytes.len() {
-        socket.set_read_timeout(Some(deadline.checked_sub(start.elapsed())?)).ok()?;
+        socket
+            .set_read_timeout(Some(deadline.checked_sub(start.elapsed())?))
+            .ok()?;
         let count = socket.read(&mut bytes[n..]).ok()?;
-        if count == 0 { return parse(&bytes[..n], version); }
+        if count == 0 {
+            return parse(&bytes[..n], version);
+        }
         n += count;
     }
     None
@@ -159,11 +195,15 @@ pub fn run(mut args: impl Iterator<Item = String>, version: u64) {
                 _ => println!("unavailable"),
             }
         } else {
-            let tokens: Vec<u32> = line.split_ascii_whitespace().map(|t| t.parse().unwrap()).collect();
+            let tokens: Vec<u32> = line
+                .split_ascii_whitespace()
+                .map(|t| t.parse().unwrap())
+                .collect();
             assert!(!tokens.is_empty() && tokens.len() <= 1024 && tokens.iter().all(|&t| t < 151936));
-            if let (Some(((i, epoch, seq, gpu, cpu, queue), fetch)), Some(next)) =
-                (select(&index, ports.len(), &tokens), serial.checked_add(1))
-            {
+            if let (Some(((i, epoch, seq, gpu, cpu, queue), fetch)), Some(next)) = (
+                select(&index, ports.len(), &tokens),
+                serial.checked_add(1),
+            ) {
                 serial = next;
                 let id = (u64::from(instance) << 32) | u64::from(serial);
                 if version >= 3 {

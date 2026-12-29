@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, cond, eqb, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, cond, eqb, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
 -- Project one request to terminal spent, retirement spent, remaining service.
 abbrev pub Life : Type 0
@@ -11,13 +11,16 @@ life closed ticket stored ready left =
 
 abbrev pub effect : Life → Life → ℕ → ℕ → ℕ → ℕ → Type 0
 effect a b service output terminal retire =
-    (a.0 + terminal ≡ b.0) × (a.1 + retire ≡ b.1) × (b.1 ≤ b.0) × (b.0 ≤ 1) ×
-    (service + b.2 ≤ a.2) × (a.0 ≡ 1 → output ≡ 0) ×
-    (0 < a.2 → b.1 ≡ 0 → 0 < b.2)
+    (a.0 + terminal ≡ b.0)
+    × (a.1 + retire ≡ b.1)
+    × (b.1 ≤ b.0)
+    × (b.0 ≤ 1)
+    × (service + b.2 ≤ a.2)
+    × (a.0 ≡ 1 → output ≡ 0)
+    × (0 < a.2 → b.1 ≡ 0 → 0 < b.2)
 
 -- The credit belongs to one waiting entry. Spend it for at most one
 -- successor, charging that row's remaining service at admission.
 abbrev pub interference : Bool → Bool → ℕ → ℕ → ℕ → Type 0
 interference before after grants added bound =
-    (grants + cond after 1 0 ≡ cond before 1 0) ×
-    (added + cond after bound 0 ≤ cond before bound 0)
+    (grants + cond after 1 0 ≡ cond before 1 0) × (added + cond after bound 0 ≤ cond before bound 0)

@@ -11,8 +11,14 @@ ghost { from native.List use get_elem? };
 /// four slots in total. Only the shared prefix is already charged.
 #[total]
 fn admit_peer(
-    refs: &mut [usize], peer: &mut Vec<usize>, ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, prefix: usize, writer: usize, fresh: usize,
+    refs: &mut [usize],
+    peer: &mut Vec<usize>,
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    prefix: usize,
+    writer: usize,
+    fresh: usize,
 )
     requires space {
         (length ranks.old ≡ length refs.old) × (2 ≤ pinned.old) ×
@@ -56,9 +62,18 @@ fn admit_peer(
 /// The returned tuple is the peer's ticket, closed flag, budget and cursor.
 #[total]
 pub fn shared_cancel(
-    refs: &mut [usize], first: &[usize], peer: &mut Vec<usize>, ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, prefix: usize, writer: usize, fresh: usize,
-    frontier: u64, eos: bool, room: bool,
+    refs: &mut [usize],
+    first: &[usize],
+    peer: &mut Vec<usize>,
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    prefix: usize,
+    writer: usize,
+    fresh: usize,
+    frontier: u64,
+    eos: bool,
+    room: bool,
 ) -> (u64, bool, usize, usize)
     requires space {
         (frontier + 2 ≤ types.page-MAX) × (length ranks.old ≡ length refs.old) ×
@@ -101,12 +116,34 @@ pub fn shared_cancel(
     let mut closed = false;
     let mut left = 2usize;
     let mut ready = 1usize;
-    let issued = row::issue(closed, &mut ticket, &mut serial, left, ready, 2, 2, 1,
-                            first.len(), 3, *pinned, *committed, refs.len());
+    let issued = row::issue(
+        closed,
+        &mut ticket,
+        &mut serial,
+        left,
+        ready,
+        2,
+        2,
+        1,
+        first.len(),
+        3,
+        *pinned,
+        *committed,
+        refs.len(),
+    );
     prove! { issued ≡ true };
     let sent = ticket;
     let stopped = ledger::close(
-        refs, first, ranks, pinned, committed, 3, &mut closed, &mut ticket, true, 0,
+        refs,
+        first,
+        ranks,
+        pinned,
+        committed,
+        3,
+        &mut closed,
+        &mut ticket,
+        true,
+        0,
     );
     prove! { stopped ≡ (true, true, false) };
     prove! { (closed ≡ true) × (ticket ≡ sent) };
@@ -116,13 +153,39 @@ pub fn shared_cancel(
     let mut done = false;
     let mut budget = 3usize;
     let mut cursor = 1usize;
-    let launched = row::issue(done, &mut next, &mut serial, budget, cursor, 2, 2, 1,
-                              peer.len(), 4, *pinned, *committed, refs.len());
+    let launched = row::issue(
+        done,
+        &mut next,
+        &mut serial,
+        budget,
+        cursor,
+        2,
+        2,
+        1,
+        peer.len(),
+        4,
+        *pinned,
+        *committed,
+        refs.len(),
+    );
     prove! { (launched ≡ true) × (sent < next) };
 
     let late = row::complete(
-        refs, first, ranks, pinned, committed, 3, &mut closed, &mut ticket,
-        sent, &mut left, &mut ready, 2, 2, eos, room,
+        refs,
+        first,
+        ranks,
+        pinned,
+        committed,
+        3,
+        &mut closed,
+        &mut ticket,
+        sent,
+        &mut left,
+        &mut ready,
+        2,
+        2,
+        eos,
+        room,
     );
     prove! { late ≡ (3, false, false, true) };
     prove! { (closed ≡ true) × (ticket ≡ 0) × (left ≡ 2) × (ready ≡ 1) };
@@ -132,8 +195,21 @@ pub fn shared_cancel(
     prove! { (readers ≡ 1) × (released ≡ 0) × (retained ≡ 1) };
 
     let replay = row::complete(
-        refs, peer, ranks, pinned, committed, 4, &mut done, &mut next,
-        sent, &mut budget, &mut cursor, 2, 2, eos, room,
+        refs,
+        peer,
+        ranks,
+        pinned,
+        committed,
+        4,
+        &mut done,
+        &mut next,
+        sent,
+        &mut budget,
+        &mut cursor,
+        2,
+        2,
+        eos,
+        room,
     );
     prove! { replay ≡ (5, false, false, false) };
     (next, done, budget, cursor)

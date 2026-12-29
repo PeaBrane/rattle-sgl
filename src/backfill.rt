@@ -11,8 +11,15 @@ use crate::ledger;
 /// The scratch index may change even when neither reservation succeeds.
 #[total]
 pub fn pick(
-    refs: &mut [usize], ranks: &mut [usize], pinned: &mut usize, committed: &mut usize,
-    credit: &mut bool, first: &[usize], first_need: usize, next: &[usize], next_need: usize,
+    refs: &mut [usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    credit: &mut bool,
+    first: &[usize],
+    first_need: usize,
+    next: &[usize],
+    next_need: usize,
 ) -> Option<usize>
     ensures choice { (i : ℕ) → result ≡ Some i → (i ≡ 0) ⊎ (i ≡ 1) }
     ensures priority {
@@ -95,9 +102,17 @@ pub fn pick(
 /// The debit and reservation happen together. Cancellation never refunds it.
 #[total]
 pub fn metered(
-    refs: &mut [usize], ranks: &mut [usize], pinned: &mut usize, committed: &mut usize,
-    remaining: &mut usize, first: &[usize], first_need: usize, next: &[usize], next_need: usize,
-    prompt: &[u32], limit: usize,
+    refs: &mut [usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    remaining: &mut usize,
+    first: &[usize],
+    first_need: usize,
+    next: &[usize],
+    next_need: usize,
+    prompt: &[u32],
+    limit: usize,
 ) -> Option<usize>
     ensures priority {
         (result ≡ Some 0) ↔ ((length ranks.old ≡ length refs.old) ×
@@ -140,9 +155,13 @@ pub fn metered(
             committed.old - pinned.old + (next_need - length next.now))
     }
 {
-    let mut fits = prompt.len() > 0 && limit > 0 && prompt.len() <= *remaining &&
-        limit - 1 <= *remaining - prompt.len();
-    let selected = pick(refs, ranks, pinned, committed, &mut fits, first, first_need, next, next_need);
+    let mut fits = prompt.len() > 0
+        && limit > 0
+        && prompt.len() <= *remaining
+        && limit - 1 <= *remaining - prompt.len();
+    let selected = pick(
+        refs, ranks, pinned, committed, &mut fits, first, first_need, next, next_need,
+    );
     if let Some(1) = selected {
         *remaining = *remaining - prompt.len() - (limit - 1);
     }

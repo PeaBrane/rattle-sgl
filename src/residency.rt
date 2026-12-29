@@ -22,7 +22,12 @@ pub fn empty() -> Slot
         (result.prefill ≡ false) × (result.flight ≡ 0)
     }
 {
-    Slot { generation: 0, decode: false, prefill: false, flight: 0 }
+    Slot {
+        generation: 0,
+        decode: false,
+        prefill: false,
+        flight: 0,
+    }
 }
 
 /// Called immediately after growing a private table, including on eviction.
@@ -100,7 +105,12 @@ pub fn available(slot: &Slot) -> bool
 /// extension must first pull any full pages missing from the pinned prefix.
 #[total]
 pub fn choose(
-    ready: usize, prompt: usize, width: usize, chunk: usize, missing: bool, pressure: bool,
+    ready: usize,
+    prompt: usize,
+    width: usize,
+    chunk: usize,
+    missing: bool,
+    pressure: bool,
 ) -> u8
     ensures invalid {
         (result ≡ 0) ↔ ((prompt ≤ ready) ⊎ (width ≡ 0) ⊎ (chunk ≡ 0))
@@ -122,7 +132,13 @@ pub fn choose(
         return 0;
     }
     let delta = prompt - ready;
-    if !pressure && ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {
+    if !pressure
+        && ready > 0
+        && ready % width == 0
+        && delta <= width
+        && delta <= chunk
+        && delta <= 16
+    {
         return 2;
     }
     if missing { 4 } else { 1 }
@@ -161,8 +177,14 @@ pub fn pull(slot: &mut Slot, refs: usize, ticket: &mut u64, serial: &mut u64, st
 /// The D image remains valid even when the P image is discarded.
 #[total]
 pub fn finish(
-    slot: &mut Slot, refs: usize, generation: u64, lane: u8, received_lane: u8,
-    ticket: &mut u64, received: u64, stopped: bool,
+    slot: &mut Slot,
+    refs: usize,
+    generation: u64,
+    lane: u8,
+    received_lane: u8,
+    ticket: &mut u64,
+    received: u64,
+    stopped: bool,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((0 < refs) × (0 < generation) × (slot.old.generation ≡ generation) ×
@@ -177,10 +199,20 @@ pub fn finish(
     }
     ensures unchanged { result ≡ false → (slot.new ≡ slot.old) × (ticket.new ≡ ticket.old) }
 {
-    if lane != 4 || received_lane != 4 || received == 0 || *ticket != received || slot.flight != received {
+    if lane != 4
+        || received_lane != 4
+        || received == 0
+        || *ticket != received
+        || slot.flight != received
+    {
         return false;
     }
-    if refs == 0 || generation == 0 || slot.generation != generation || !slot.decode || slot.prefill {
+    if refs == 0
+        || generation == 0
+        || slot.generation != generation
+        || !slot.decode
+        || slot.prefill
+    {
         return false;
     }
     slot.flight = 0;
@@ -196,8 +228,15 @@ pub fn finish(
 /// terminal but the ledger cannot release the table before the late receipt.
 #[total]
 pub fn cancel_pull_trace(
-    slot: &mut Slot, refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize, index: usize, frontier: u64,
+    slot: &mut Slot,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    index: usize,
+    frontier: u64,
 )
     requires source {
         (0 < slot.old.generation) × (slot.old.decode ≡ true) ×
@@ -227,7 +266,16 @@ pub fn cancel_pull_trace(
     prove! { (0 < generation) × (ticket ≡ frontier + 1) };
     let sent = ticket;
     let stop = ledger::close(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, true, 0,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        true,
+        0,
     );
     let held = refs[p];
     prove! { (stop ≡ (true, true, false)) × (closed ≡ true) × (ticket ≡ sent) × (held ≡ readers) };
@@ -238,7 +286,16 @@ pub fn cancel_pull_trace(
     let duplicate = finish(slot, held, generation, 4, 4, &mut ticket, sent, closed);
     prove! { (done ≡ true) × (duplicate ≡ false) × (ticket ≡ sent) };
     let drained = ledger::close(
-        refs, table, ranks, pinned, committed, demand, &mut closed, &mut ticket, false, sent,
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        demand,
+        &mut closed,
+        &mut ticket,
+        false,
+        sent,
     );
     prove! { (drained ≡ (true, false, true)) × (ticket ≡ 0) };
 }

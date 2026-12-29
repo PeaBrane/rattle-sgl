@@ -7,16 +7,28 @@
 /// serving directly instead of asking it to ship pages to another worker.
 #[total]
 pub fn eligible(
-    slot: usize, domain: u64, queue: u32, donor: usize, donor_domain: u64,
-    donor_queue: u32, epoch: u64, active: bool, age_ms: u64,
+    slot: usize,
+    domain: u64,
+    queue: u32,
+    donor: usize,
+    donor_domain: u64,
+    donor_queue: u32,
+    epoch: u64,
+    active: bool,
+    age_ms: u64,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((slot ≢ donor) × (0 < domain) × (domain ≡ donor_domain) ×
             (queue + 2 ≤ donor_queue) × (0 < epoch) × (active ≡ true) × (age_ms < 3000))
     }
 {
-    slot != donor && domain != 0 && domain == donor_domain &&
-        (queue as u64) + 2 <= donor_queue as u64 && epoch != 0 && active && age_ms < 3000
+    slot != donor
+        && domain != 0
+        && domain == donor_domain
+        && (queue as u64) + 2 <= donor_queue as u64
+        && epoch != 0
+        && active
+        && age_ms < 3000
 }
 
 /// Given the end of a contiguous exportable span, return the half-open
@@ -67,8 +79,16 @@ fn bill(count: u32, rate: u32) -> u64
 /// Queue service is already billed for the full outstanding workload.
 #[total]
 pub fn calibrated(
-    pages: u32, gpu: u32, cpu: u32, end: u32, fetch: bool,
-    queue_us: u32, prefill_us: u32, restore_us: u32, pull_us: u32, setup_us: u32,
+    pages: u32,
+    gpu: u32,
+    cpu: u32,
+    end: u32,
+    fetch: bool,
+    queue_us: u32,
+    prefill_us: u32,
+    restore_us: u32,
+    pull_us: u32,
+    setup_us: u32,
 ) -> Option<(u32, u32, u64)>
     ensures eligible {
         (result ≢ None) ↔ ((gpu + cpu ≤ end) × (end ≤ pages) × (pages ≤ 63) ×
@@ -96,7 +116,8 @@ pub fn calibrated(
     if fetch != (begin < end) {
         return None;
     }
-    let service = (queue_us as u64) + bill(pages + 1 - end, prefill_us)
+    let service = (queue_us as u64)
+        + bill(pages + 1 - end, prefill_us)
         + bill(end - gpu, restore_us);
     if !fetch {
         return Some((begin, end, service));

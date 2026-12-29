@@ -40,14 +40,22 @@ impl Group {
         let epoch = u64::from_le_bytes(incarnation[..8].try_into().unwrap());
         assert_ne!(epoch, 0);
         Self {
-            plan: (epoch, 0, 0, 0), cursor: (0, 4, 4, false, 2),
-            seq: 0, ready: [None; 2], rows: Vec::new(),
+            plan: (epoch, 0, 0, 0),
+            cursor: (0, 4, 4, false, 2),
+            seq: 0,
+            ready: [None; 2],
+            rows: Vec::new(),
         }
     }
 
     fn step(&mut self, op: u32, rank: usize, index: u64) -> bool {
         let (plan, next) = protocol::step(
-            self.plan, self.cursor, self.plan, op as u64, rank as u64, index,
+            self.plan,
+            self.cursor,
+            self.plan,
+            op as u64,
+            rank as u64,
+            index,
         );
         assert_eq!(plan, self.plan);
         let changed = next != self.cursor;
@@ -61,10 +69,18 @@ impl Group {
         let bit = flags & 1 != 0;
         if id != 0 {
             // Both predictions are withheld until the entire group releases.
-            if seq != self.seq || sender != rank as u64 || self.plan.1 != seq || self.cursor.4 != COMMIT {
+            if seq != self.seq
+                || sender != rank as u64
+                || self.plan.1 != seq
+                || self.cursor.4 != COMMIT
+            {
                 return false;
             }
-            let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.ticket == value) else {
+            let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|r| r.id == id && r.ticket == value)
+            else {
                 return false;
             };
             if op >= VOCAB || row.predictions[rank].is_some() {
@@ -100,7 +116,9 @@ impl Group {
 
     fn advance(&mut self, s: &Scheduler, devices: &mut [Device]) {
         if self.plan.1 != self.seq {
-            let [Some(n), Some(peer)] = self.ready else { return; };
+            let [Some(n), Some(peer)] = self.ready else {
+                return;
+            };
             assert_eq!(n, peer, "rank script length disagreement");
             let proposal = (self.plan.0, self.seq, self.rows[0].ticket, n as u64);
             (self.plan, self.cursor) = protocol::step(self.plan, self.cursor, proposal, 0, 0, 0);
@@ -138,8 +156,15 @@ impl Group {
         let mut replies = Vec::with_capacity(self.rows.len());
         for (mut saved, live) in self.rows.drain(..).zip(&s.active) {
             let (ticket, token, eos) = rank_gate::resolve(
-                &mut saved.ticket, live.ticket, live.cancelled, self.plan.3, self.cursor,
-                saved.id, live.id, saved.predictions[0], saved.predictions[1],
+                &mut saved.ticket,
+                live.ticket,
+                live.cancelled,
+                self.plan.3,
+                self.cursor,
+                saved.id,
+                live.id,
+                saved.predictions[0],
+                saved.predictions[1],
             );
             assert_ne!(ticket, 0, "rank output disagreement or unreleased TP ticket");
             replies.push((live.id, ticket, token, eos));
@@ -147,9 +172,12 @@ impl Group {
         replies
     }
 
-    pub fn tick(&mut self, s: &mut Scheduler, devices: &mut [Device], stale: &mut usize)
-        -> (bool, Vec<Reply>)
-    {
+    pub fn tick(
+        &mut self,
+        s: &mut Scheduler,
+        devices: &mut [Device],
+        stale: &mut usize,
+    ) -> (bool, Vec<Reply>) {
         if self.rows.is_empty() {
             if s.idle() {
                 return (false, Vec::new());
@@ -159,7 +187,11 @@ impl Group {
             s.issue();
             assert!(!s.active.is_empty());
             for r in &s.active {
-                self.rows.push(Row { id: r.id, ticket: r.ticket, predictions: [None; 2] });
+                self.rows.push(Row {
+                    id: r.id,
+                    ticket: r.ticket,
+                    predictions: [None; 2],
+                });
             }
             Device::rank_command(devices, self.seq, 0, 0, s);
             return (true, Vec::new());

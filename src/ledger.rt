@@ -50,8 +50,12 @@ fn acquire(refs: &mut [usize], table: &[usize])
 /// pinning it. A rejected admission can change scratch but no ledger state.
 #[total]
 pub fn reserve(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((length ranks.old ≡ length refs.old) ×
@@ -113,8 +117,12 @@ pub fn reserve(
 /// A row cannot spend another row's remaining reservation.
 #[total]
 pub fn grow(
-    refs: &mut [usize], table: &mut Vec<usize>, pinned: &mut usize,
-    committed: usize, demand: usize, page: usize,
+    refs: &mut [usize],
+    table: &mut Vec<usize>,
+    pinned: &mut usize,
+    committed: usize,
+    demand: usize,
+    page: usize,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((page < length refs.old) × (get_elem? refs.old page ≡ Some 0) ×
@@ -155,8 +163,12 @@ pub fn grow(
         specs.funded (length refs.new) pinned.new committed used budget
     }
 {
-    if page >= refs.len() || refs[page] != 0 || table.len() >= demand ||
-        *pinned > committed || demand - table.len() > committed - *pinned {
+    if page >= refs.len()
+        || refs[page] != 0
+        || table.len() >= demand
+        || *pinned > committed
+        || demand - table.len() > committed - *pinned
+    {
         return false;
     }
     match admit::consume(refs.len(), committed, *pinned) {
@@ -176,8 +188,14 @@ pub fn grow(
 /// Idle cancellation uses ticket zero on both sides.
 #[total]
 fn retire(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize, issued: u64, completed: u64,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    issued: u64,
+    completed: u64,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((issued ≡ completed) × (length ranks.old ≡ length refs.old) ×
@@ -231,9 +249,16 @@ fn retire(
 /// even if both rows share the entire pool.
 #[total]
 pub fn close(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize, demand: usize,
-    closed: &mut bool, ticket: &mut u64, stop: bool, completed: u64,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
+    demand: usize,
+    closed: &mut bool,
+    ticket: &mut u64,
+    stop: bool,
+    completed: u64,
 ) -> (bool, bool, bool)
     ensures stale {
         ((stop ≡ true) × (closed.old ≡ true)) ⊎
@@ -320,7 +345,9 @@ pub fn close(
         return (false, false, false);
     }
     let receipt = if stop { 0 } else { completed };
-    if !retire(refs, table, ranks, pinned, committed, demand, *ticket, receipt) {
+    if !retire(
+        refs, table, ranks, pinned, committed, demand, *ticket, receipt,
+    ) {
         return (false, false, false);
     }
     *ticket = 0;
@@ -387,9 +414,19 @@ fn drop_tail(refs: &mut [usize], table: &[usize], keep: usize)
 /// then moves exactly table[keep..] to the free list on success.
 #[total]
 pub fn retract(
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: usize, keep: usize, issued: u64, completed: u64,
-    private: bool, quiet: bool, width: usize, cleared: usize, until: usize,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: usize,
+    keep: usize,
+    issued: u64,
+    completed: u64,
+    private: bool,
+    quiet: bool,
+    width: usize,
+    cleared: usize,
+    until: usize,
 ) -> bool
     ensures exact {
         (result ≡ true) ↔ ((0 < issued) × (issued ≡ completed) ×
@@ -431,8 +468,12 @@ pub fn retract(
     if issued == 0 || issued != completed || !quiet || !private || cleared >= until {
         return false;
     }
-    if keep >= table.len() || table.len() > *pinned || *pinned > committed ||
-        committed > refs.len() || ranks.len() != refs.len() {
+    if keep >= table.len()
+        || table.len() > *pinned
+        || *pinned > committed
+        || committed > refs.len()
+        || ranks.len() != refs.len()
+    {
         return false;
     }
     if !span(cleared, width, keep) || !span(until, width, table.len()) {

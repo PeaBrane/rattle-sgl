@@ -67,8 +67,8 @@ fi
 if [[ ${RATTLE_AGENT_CONTROL:-0} == 1 ]]; then
     package="$workspace/pilot/agent"
     check_rejection late_epoch turn \
-        '    if epoch != t.epoch { return REFUSE; }' \
-        '    if epoch > t.epoch { return REFUSE; }' \
+        '    if epoch != t.epoch {' \
+        '    if epoch > t.epoch {' \
         turn-step returns-then-phase-eq3-clause-fenced '' '' //pilot/agent:sgl
     check_rejection extra_round turn \
         '        if t.batch == 1 && t.rounds == 2 {' \

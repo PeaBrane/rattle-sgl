@@ -11,7 +11,9 @@ fn main() {
     let mut state = (0, 0, 0, 0);
     loop {
         line.clear();
-        if reader.read_line(&mut line).unwrap() == 0 { break; }
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
         let mut fields = line.split_whitespace();
         let op = fields.next().unwrap().parse().unwrap();
         let generation = fields.next().unwrap().parse().unwrap();
@@ -23,7 +25,8 @@ fn main() {
         );
         state = (phase, g, r, a);
         writeln!(stdout(), "{} {} {} {} {} {} {} {}", phase, g, r, a,
-                 changed as u8, src as u8, dst as u8, grant as u8).unwrap();
+                 changed as u8, src as u8, dst as u8, grant as u8)
+        .unwrap();
         stdout().flush().unwrap();
     }
 }

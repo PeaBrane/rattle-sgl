@@ -28,7 +28,11 @@ pub fn select(ticket: u64, pending: u8, remaining: usize, width: usize, hit: boo
     if pending != 0 {
         return 0;
     }
-    if hit && width > 0 && width < remaining { 7 } else { 5 }
+    if hit && width > 0 && width < remaining {
+        7
+    } else {
+        5
+    }
 }
 
 /// Return (accept, hold prediction for spill, publish DMA destination).
@@ -36,8 +40,13 @@ pub fn select(ticket: u64, pending: u8, remaining: usize, width: usize, hit: boo
 /// Cancellation allows the pins to drain but suppresses both publications.
 #[total]
 pub fn ack(
-    lane: u8, received_lane: u8, ticket: u64, received: u64,
-    stopped: bool, full: bool, cached: bool,
+    lane: u8,
+    received_lane: u8,
+    ticket: u64,
+    received: u64,
+    stopped: bool,
+    full: bool,
+    cached: bool,
 ) -> (bool, bool, bool)
     ensures fence {
         (ticket ≡ 0) ⊎ (ticket ≢ received) ⊎ (lane ≢ received_lane) ⊎
@@ -84,10 +93,18 @@ pub fn ack(
 /// until the caller passes an accepted receipt on to row completion.
 #[total]
 pub fn settle(
-    gpu: &mut page::Page, cpu: &mut page::Page, key: u64,
-    source_generation: u64, dest_generation: u64, restore: bool,
-    lane: u8, received_lane: u8, ticket: u64, received: u64,
-    stopped: bool, cached: bool,
+    gpu: &mut page::Page,
+    cpu: &mut page::Page,
+    key: u64,
+    source_generation: u64,
+    dest_generation: u64,
+    restore: bool,
+    lane: u8,
+    received_lane: u8,
+    ticket: u64,
+    received: u64,
+    stopped: bool,
+    cached: bool,
 ) -> (bool, bool)
     ensures rejected {
         result.0 ≡ false → (result.1 ≡ false) × (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old)
@@ -132,11 +149,27 @@ pub fn settle(
     }
     let keep = publish && (restore || !cached);
     if restore {
-        if !page::finish(cpu, gpu, key, received, source_generation, dest_generation, keep) {
+        if !page::finish(
+            cpu,
+            gpu,
+            key,
+            received,
+            source_generation,
+            dest_generation,
+            keep,
+        ) {
             return (false, false);
         }
     } else {
-        if !page::finish(gpu, cpu, key, received, source_generation, dest_generation, keep) {
+        if !page::finish(
+            gpu,
+            cpu,
+            key,
+            received,
+            source_generation,
+            dest_generation,
+            keep,
+        ) {
             return (false, false);
         }
     }
@@ -152,9 +185,20 @@ pub fn settle(
 /// broken caller invariant and the host must stop without publishing.
 #[total]
 pub fn onboard(
-    gpu: &mut page::Page, cpu: &mut page::Page, key: u64, src: u64, dst: u64,
-    slot: &mut residency::Slot, refs: usize, lane: u8, received_lane: u8,
-    ticket: u64, received: u64, stopped: bool, issued: usize, stored: usize,
+    gpu: &mut page::Page,
+    cpu: &mut page::Page,
+    key: u64,
+    src: u64,
+    dst: u64,
+    slot: &mut residency::Slot,
+    refs: usize,
+    lane: u8,
+    received_lane: u8,
+    ticket: u64,
+    received: u64,
+    stopped: bool,
+    issued: usize,
+    stored: usize,
 ) -> u8
     ensures stale {
         result ≡ 0 → (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old) × (slot.new ≡ slot.old)
@@ -172,10 +216,18 @@ pub fn onboard(
         (slot.new.generation ≡ slot.old.generation)
     }
 {
-    if lane != 13 || received_lane != 13 || issued >= stored { return 0; }
-    let (ok, keep) = settle(gpu, cpu, key, src, dst, true, 7, 7, ticket, received, stopped, false);
-    if !ok { return 0; }
-    if keep && !residency::fill(slot, refs, 2) { return 2; }
+    if lane != 13 || received_lane != 13 || issued >= stored {
+        return 0;
+    }
+    let (ok, keep) = settle(
+        gpu, cpu, key, src, dst, true, 7, 7, ticket, received, stopped, false,
+    );
+    if !ok {
+        return 0;
+    }
+    if keep && !residency::fill(slot, refs, 2) {
+        return 2;
+    }
     1
 }
 
@@ -184,10 +236,22 @@ pub fn onboard(
 /// 0 stale, 1 duplicate image, 2 install image, 3 fatal ledger mismatch.
 #[total]
 pub fn writeback(
-    gpu: &mut page::Page, cpu: &mut page::Page, key: u64, src: u64, dst: u64,
-    lane: u8, received_lane: u8, ticket: &mut u64, id: u64, received: u64, cached: bool,
-    refs: &mut [usize], table: &[usize], ranks: &mut [usize],
-    pinned: &mut usize, committed: &mut usize,
+    gpu: &mut page::Page,
+    cpu: &mut page::Page,
+    key: u64,
+    src: u64,
+    dst: u64,
+    lane: u8,
+    received_lane: u8,
+    ticket: &mut u64,
+    id: u64,
+    received: u64,
+    cached: bool,
+    refs: &mut [usize],
+    table: &[usize],
+    ranks: &mut [usize],
+    pinned: &mut usize,
+    committed: &mut usize,
 ) -> u8
     ensures stale {
         result ≡ 0 → (gpu.new ≡ gpu.old) × (cpu.new ≡ cpu.old) ×
@@ -211,12 +275,30 @@ pub fn writeback(
         specs.released refs.old refs.new table.now (length table.now)
     }
 {
-    if (lane != 6 && lane != 12) || lane != received_lane || id != received { return 0; }
-    let (ok, keep) = settle(gpu, cpu, key, src, dst, false, 6, 6, *ticket, received, false, cached);
-    if !ok { return 0; }
+    if (lane != 6 && lane != 12) || lane != received_lane || id != received {
+        return 0;
+    }
+    let (ok, keep) = settle(
+        gpu, cpu, key, src, dst, false, 6, 6, *ticket, received, false, cached,
+    );
+    if !ok {
+        return 0;
+    }
     let mut closed = false;
-    let drained = ledger::close(refs, table, ranks, pinned, committed, table.len(),
-                                &mut closed, ticket, false, received);
-    if !drained.2 { return 3; }
+    let drained = ledger::close(
+        refs,
+        table,
+        ranks,
+        pinned,
+        committed,
+        table.len(),
+        &mut closed,
+        ticket,
+        false,
+        received,
+    );
+    if !drained.2 {
+        return 3;
+    }
     if keep { 2 } else { 1 }
 }

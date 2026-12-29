@@ -6,7 +6,10 @@ use std::fmt::Write;
 
 // Private routing fingerprint. Work from the parent, never from a physical slot.
 pub fn extend_hint(parent: u64, tokens: &[u32]) -> u64 {
-    tokens.iter().fold(parent, |key, &t| (key ^ u64::from(t)).wrapping_mul(0x100000001b3))
+    tokens.iter().fold(
+        parent,
+        |key, &t| (key ^ u64::from(t)).wrapping_mul(0x100000001b3),
+    )
 }
 
 pub const ROOT_HINT: u64 = 0xcbf29ce484222325;
@@ -33,11 +36,20 @@ pub struct Pool {
 impl Pool {
     pub fn new(n: usize, width: usize) -> Self {
         Self {
-            width, refs: vec![0; n], pinned: 0, committed: 0, cached: 0, hits: 0,
-            free: (0..n).rev().collect(), keys: vec![Vec::new(); n],
-            parent: vec![n; n], next: vec![Vec::new(); n + 1],
+            width,
+            refs: vec![0; n],
+            pinned: 0,
+            committed: 0,
+            cached: 0,
+            hits: 0,
+            free: (0..n).rev().collect(),
+            keys: vec![Vec::new(); n],
+            parent: vec![n; n],
+            next: vec![Vec::new(); n + 1],
             ranks: vec![0; n],
-            children: vec![0; n], ages: vec![0; n], tick: 0,
+            children: vec![0; n],
+            ages: vec![0; n],
+            tick: 0,
         }
     }
 
@@ -48,7 +60,12 @@ impl Pool {
 
     pub fn reserve(&mut self, table: &[usize], demand: usize) -> bool {
         if !ledger::reserve(
-            &mut self.refs, table, &mut self.ranks, &mut self.pinned, &mut self.committed, demand,
+            &mut self.refs,
+            table,
+            &mut self.ranks,
+            &mut self.pinned,
+            &mut self.committed,
+            demand,
         ) {
             return false;
         }
@@ -60,8 +77,16 @@ impl Pool {
 
     pub fn retire(&mut self, r: &mut crate::Request, completed: u64) -> bool {
         let (accepted, decide, recycle) = ledger::close(
-            &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
-            r.demand, &mut r.cancelled, &mut r.ticket, false, completed,
+            &mut self.refs,
+            &r.table,
+            &mut self.ranks,
+            &mut self.pinned,
+            &mut self.committed,
+            r.demand,
+            &mut r.cancelled,
+            &mut r.ticket,
+            false,
+            completed,
         );
         // The caller has already matched terminal receipts. Any other rejection
         // indicates a broken ownership invariant, never permission to recycle.
@@ -85,14 +110,35 @@ impl Pool {
     }
 
     pub fn step(
-        &mut self, r: &mut crate::Request, completed: u64, token: u32, eos: bool,
-        stopping: bool, queued: usize, limit: usize,
+        &mut self,
+        r: &mut crate::Request,
+        completed: u64,
+        token: u32,
+        eos: bool,
+        stopping: bool,
+        queued: usize,
+        limit: usize,
     ) -> (u8, bool, bool, bool) {
         let start = r.ready;
         let decision = stream_gate::stream_step(
-            &mut self.refs, &r.table, &mut self.ranks, &mut self.pinned, &mut self.committed,
-            r.demand, &mut r.cancelled, &mut r.ticket, completed, &mut r.left, &mut r.ready,
-            r.issued, &mut r.tokens, token, eos, stopping, queued, limit,
+            &mut self.refs,
+            &r.table,
+            &mut self.ranks,
+            &mut self.pinned,
+            &mut self.committed,
+            r.demand,
+            &mut r.cancelled,
+            &mut r.ticket,
+            completed,
+            &mut r.left,
+            &mut r.ready,
+            r.issued,
+            &mut r.tokens,
+            token,
+            eos,
+            stopping,
+            queued,
+            limit,
         );
         assert!(decision.0 <= 5, "invalid row or ledger on matching receipt");
         // No allocation or other observer between logical release and edge
@@ -109,14 +155,35 @@ impl Pool {
     // The caller has authenticated the scrub grant. Transfer the certified
     // suffix to the free list without an intermediate reservation change.
     pub fn retract(
-        &mut self, table: &mut Vec<usize>, keep: usize, issued: u64, completed: u64,
-        quiet: bool, cleared: usize, until: usize,
+        &mut self,
+        table: &mut Vec<usize>,
+        keep: usize,
+        issued: u64,
+        completed: u64,
+        quiet: bool,
+        cleared: usize,
+        until: usize,
     ) -> bool {
-        let Some(tail) = table.get(keep..) else { return false; };
-        let private = tail.iter().all(|&p| p < self.keys.len() && self.keys[p].is_empty());
+        let Some(tail) = table.get(keep..) else {
+            return false;
+        };
+        let private = tail
+            .iter()
+            .all(|&p| p < self.keys.len() && self.keys[p].is_empty());
         if !ledger::retract(
-            &mut self.refs, table, &mut self.ranks, &mut self.pinned, self.committed,
-            keep, issued, completed, private, quiet, self.width, cleared, until,
+            &mut self.refs,
+            table,
+            &mut self.ranks,
+            &mut self.pinned,
+            self.committed,
+            keep,
+            issued,
+            completed,
+            private,
+            quiet,
+            self.width,
+            cleared,
+            until,
         ) {
             return false;
         }
@@ -127,9 +194,16 @@ impl Pool {
     pub fn allocate(&mut self, table: &mut Vec<usize>, demand: usize) {
         let free = self.free.last().copied();
         let p = victim::claim(
-            &mut self.refs, table, &mut self.pinned, self.committed, demand,
-            free, &self.children, &self.ages,
-        ).expect("admission invariant: missing funded leaf");
+            &mut self.refs,
+            table,
+            &mut self.pinned,
+            self.committed,
+            demand,
+            free,
+            &self.children,
+            &self.ages,
+        )
+        .expect("admission invariant: missing funded leaf");
         // Keep the first pin and removal of the old identity in one turn.
         if free.is_some() {
             assert!(self.keys[p].is_empty());
@@ -189,13 +263,21 @@ impl Pool {
         loop {
             let mut hit = None;
             for &p in &self.next[parent] {
-                if prefix::matches(self.parent[p], parent, &self.keys[p], prompt,
-                                   table.len() * self.width, self.width) {
+                if prefix::matches(
+                    self.parent[p],
+                    parent,
+                    &self.keys[p],
+                    prompt,
+                    table.len() * self.width,
+                    self.width,
+                ) {
                     hit = Some(p);
                     break;
                 }
             }
-            let Some(p) = hit else { break; };
+            let Some(p) = hit else {
+                break;
+            };
             table.push(p);
             parent = p;
         }
@@ -208,9 +290,20 @@ impl Pool {
         self.install(table, tokens, start, end, false);
     }
 
-    fn install(&mut self, table: &[usize], tokens: &[u32], start: usize, end: usize, retired: bool) {
+    fn install(
+        &mut self,
+        table: &[usize],
+        tokens: &[u32],
+        start: usize,
+        end: usize,
+        retired: bool,
+    ) {
         for j in start / self.width..end / self.width {
-            let parent = if j == 0 { self.refs.len() } else { table[j - 1] };
+            let parent = if j == 0 {
+                self.refs.len()
+            } else {
+                table[j - 1]
+            };
             if j > 0 && self.keys[parent].is_empty() {
                 break;
             }

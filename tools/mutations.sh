@@ -7,12 +7,12 @@ check_positive baseline
 cp -- "$binary.verdict" "$scratch/baseline.verdict"
 
 check_rejection spill_identity tier_gate \
-    '    if (lane != 6 && lane != 12) || lane != received_lane || id != received { return 0; }' \
-    '    if (lane != 6 && lane != 12) || lane != received_lane { return 0; }' \
+    '    if (lane != 6 && lane != 12) || lane != received_lane || id != received {' \
+    '    if (lane != 6 && lane != 12) || lane != received_lane {' \
     tier_gate-writeback returns-clause-fenced
 check_rejection onboard_logits tier_gate \
-    '    if lane != 13 || received_lane != 13 || issued >= stored { return 0; }' \
-    '    if lane != 13 || received_lane != 13 { return 0; }' \
+    '    if lane != 13 || received_lane != 13 || issued >= stored {' \
+    '    if lane != 13 || received_lane != 13 {' \
     tier_gate-onboard returns-clause-accepted
 check_rejection append_after_prefill schedule \
     '    let veto = pressure || (issued != 0 && previous != 13);' \
@@ -23,8 +23,8 @@ check_rejection skip_decode_copy schedule \
     '    *pending = 0;' \
     schedule-handover returns-clause-queued
 check_rejection restore_placeholder schedule \
-    '        *ticket == 0 || *ticket != received || (lane == 7 && issued >= stored) {' \
-    '        *ticket == 0 || *ticket != received {' \
+    '        || (lane == 7 && issued >= stored)' \
+    '' \
     schedule-handover returns-clause-no_placeholder
 check_rejection stopped_import peer_gate \
     '    let keep = success && !stopped && !cached;' \
@@ -35,8 +35,8 @@ check_rejection repeated_offer peer_gate \
     '    *from = page;' \
     peer_gate-consume returns-clause-progress
 check_rejection local_under_pressure residency \
-    '    if !pressure && ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
-    '    if ready > 0 && ready % width == 0 && delta <= width && delta <= chunk && delta <= 16 {' \
+    '    if !pressure' \
+    '    if true' \
     residency-choose returns-then-delta-le16-clause-pressure_veto
 check_rejection bypass_credit backfill \
     '    *credit = false;' \
@@ -151,8 +151,8 @@ check_rejection premature_release pages \
     '    if page >= refs.len() || pinned == 0 || pinned > refs.len() {' \
     pages-release returns-clause-fence
 check_rejection shared_release pages \
-    '    if count == 1 { Some(pinned - 1) } else { Some(pinned) }' \
-    '    if count >= 1 { Some(pinned - 1) } else { Some(pinned) }' \
+    '    if count == 1 {' \
+    '    if count >= 1 {' \
     pages-release returns-clause-accepted
 check_rejection false_contract pages \
     '        (p < length refs.now) × (get_elem? refs.now p ≡ Some 0) × (get_elem? children.now p ≡ Some 0)' \
@@ -164,8 +164,8 @@ check_rejection mixed_copy_lane tier_gate \
     '    if ticket == 0 || ticket != received || lane < 5 || lane > 7 {' \
     tier_gate-ack returns-clause-fence
 check_rejection spec_busy spec_batch \
-    '        !quiet || cleared != required || until != end || accepted >= left {' \
-    '        cleared != required || until != end || accepted >= left {' \
+    '        || !quiet' \
+    '' \
     spec_batch-settle returns-clause-consume
 check_rejection wrong_table_pin pages \
     '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×' \
@@ -180,8 +180,8 @@ check_rejection charge_stale stream_gate \
     '            (cond (not stopping && ltb result.0 6) 1 0)' \
     stream_gate-stream_step returns-clause-history
 check_rejection queue_overflow stream_gate \
-    '        left, ready, issued, tokens.len(), eos, queued < limit,' \
-    '        left, ready, issued, tokens.len(), eos, queued <= limit,' \
+    '        queued < limit,' \
+    '        queued <= limit,' \
     stream_gate-stream_step returns-clause-frames
 check_rejection clobber_prediction handoff \
     '    if next != 0 && lane <= 2 {' \

@@ -103,14 +103,33 @@ impl Scheduler {
             }
         }
         let Some((demand, credit)) = admit::candidate(
-            tokens.len(), left, self.pool.width, self.pool.refs.len(), self.backfill,
-        ) else { return false; };
+            tokens.len(),
+            left,
+            self.pool.width,
+            self.pool.refs.len(),
+            self.backfill,
+        ) else {
+            return false;
+        };
         self.waiting.push(Request {
-            prompt: tokens.len(), lane: 0, pending: 0, prediction: (0, false),
-            id, tokens, left, demand, credit, remaining: self.work_budget,
-            table: Vec::new(), ready: 0, issued: 0,
-            ticket: 0, cancelled: false,
-            hint: None, pull: None, checked_pages: 0,
+            prompt: tokens.len(),
+            lane: 0,
+            pending: 0,
+            prediction: (0, false),
+            id,
+            tokens,
+            left,
+            demand,
+            credit,
+            remaining: self.work_budget,
+            table: Vec::new(),
+            ready: 0,
+            issued: 0,
+            ticket: 0,
+            cancelled: false,
+            hint: None,
+            pull: None,
+            checked_pages: 0,
         });
         true
     }
@@ -141,7 +160,11 @@ impl Scheduler {
     }
 
     fn writebacks(&self) -> usize {
-        self.tier.iter().chain(&self.decode).map(tier::HiCache::pending).sum()
+        self.tier
+            .iter()
+            .chain(&self.decode)
+            .map(tier::HiCache::pending)
+            .sum()
     }
 
     fn background(&self, lane: u8) -> Option<&tier::HiCache> {
@@ -160,28 +183,49 @@ impl Scheduler {
             // Skip the second walk when even a cold head fits. A shared hit
             // can still give the head priority inside pick.
             let mut selected = i;
-            if (first.credit || first.remaining > 0) && !tail.is_empty() &&
-                first.demand > pool.refs.len() - pool.committed {
+            if (first.credit || first.remaining > 0)
+                && !tail.is_empty()
+                && first.demand > pool.refs.len() - pool.committed
+            {
                 let next = &tail[0];
                 let second = pool.lookup(&next.tokens);
                 let choice = if first.credit {
                     backfill::pick(
-                        &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
-                        &mut first.credit, &table, first.demand, &second, next.demand,
+                        &mut pool.refs,
+                        &mut pool.ranks,
+                        &mut pool.pinned,
+                        &mut pool.committed,
+                        &mut first.credit,
+                        &table,
+                        first.demand,
+                        &second,
+                        next.demand,
                     )
                 } else {
                     backfill::metered(
-                        &mut pool.refs, &mut pool.ranks, &mut pool.pinned, &mut pool.committed,
-                        &mut first.remaining, &table, first.demand, &second, next.demand,
-                        &next.tokens, next.left,
+                        &mut pool.refs,
+                        &mut pool.ranks,
+                        &mut pool.pinned,
+                        &mut pool.committed,
+                        &mut first.remaining,
+                        &table,
+                        first.demand,
+                        &second,
+                        next.demand,
+                        &next.tokens,
+                        next.left,
                     )
                 };
-                let Some(offset) = choice else { break; };
+                let Some(offset) = choice else {
+                    break;
+                };
                 if offset == 1 {
                     selected += 1;
                     table = second;
                 }
-                for &p in &table { pool.touch(p); }
+                for &p in &table {
+                    pool.touch(p);
+                }
             } else if !pool.reserve(&table, first.demand) {
                 break;
             }
@@ -213,30 +257,57 @@ impl Scheduler {
         for r in &mut self.active {
             let full = r.ready / width;
             if let Some(slots) = &self.lazy {
-                while r.checked_pages < full && residency::present(&slots[r.table[r.checked_pages]]) {
+                while r.checked_pages < full
+                    && residency::present(&slots[r.table[r.checked_pages]])
+                {
                     r.checked_pages += 1;
                 }
             }
             let cpu = self.tier.as_ref().and_then(|t| t.hit(r, width));
             let decode = self.decode.as_ref().and_then(|t| t.hit(r, width));
-            let veto = self.timing.enabled && !pressure && r.ticket == 0 && r.ready < r.prompt &&
-                r.prompt - r.ready <= width && self.lazy.as_ref().is_some_and(|slots| {
+            let veto = self.timing.enabled
+                && !pressure
+                && r.ticket == 0
+                && r.ready < r.prompt
+                && r.prompt - r.ready <= width
+                && self.lazy.as_ref().is_some_and(|slots| {
                     // A missing P page can precede other pages already on P.
-                    let missing = r.table[r.checked_pages..full].iter()
-                        .filter(|&&p| !residency::present(&slots[p])).count();
-                    self.timing.veto(self.tier.is_some(), r.prompt - r.ready, missing)
+                    let missing = r.table[r.checked_pages..full]
+                        .iter()
+                        .filter(|&&p| !residency::present(&slots[p]))
+                        .count();
+                    self.timing
+                        .veto(self.tier.is_some(), r.prompt - r.ready, missing)
                 });
             let next = schedule::plan(
-                self.lazy.is_some() || (1..=4).contains(&lane), self.lazy.is_some(), self.tier.is_some(),
-                r.ticket, r.cancelled, r.pending, r.prompt, r.ready, r.tokens.len(), width,
-                self.chunk, r.checked_pages < full, pressure || veto, r.issued, r.lane,
-                cpu.is_some(), peers.is_some() && r.hint.is_some(), decode.is_some(),
+                self.lazy.is_some() || (1..=4).contains(&lane),
+                self.lazy.is_some(),
+                self.tier.is_some(),
+                r.ticket,
+                r.cancelled,
+                r.pending,
+                r.prompt,
+                r.ready,
+                r.tokens.len(),
+                width,
+                self.chunk,
+                r.checked_pages < full,
+                pressure || veto,
+                r.issued,
+                r.lane,
+                cpu.is_some(),
+                peers.is_some() && r.hint.is_some(),
+                decode.is_some(),
             );
-            if next != lane { continue; }
+            if next != lane {
+                continue;
+            }
             if lane == peer::IMPORT {
-                if peers.as_deref_mut().unwrap().attempt(
-                    r, self.tier.as_mut().unwrap(), &mut self.serial, width,
-                ) {
+                if peers
+                    .as_deref_mut()
+                    .unwrap()
+                    .attempt(r, self.tier.as_mut().unwrap(), &mut self.serial, width)
+                {
                     self.timing.start(peer::IMPORT);
                     count += 1;
                 }
@@ -246,9 +317,15 @@ impl Scheduler {
             if lane == 4 && self.lazy.is_some() {
                 let p = r.table[r.checked_pages];
                 let slot = &mut self.lazy.as_mut().unwrap()[p];
-                if !residency::available(slot) { continue; }
+                if !residency::available(slot) {
+                    continue;
+                }
                 let generation = residency::pull(
-                    slot, self.pool.refs[p], &mut r.ticket, &mut self.serial, r.cancelled,
+                    slot,
+                    self.pool.refs[p],
+                    &mut r.ticket,
+                    &mut self.serial,
+                    r.cancelled,
                 );
                 assert_ne!(generation, 0);
                 r.pull = Some((r.checked_pages, generation));
@@ -258,13 +335,19 @@ impl Scheduler {
                 } else {
                     (self.tier.as_mut().unwrap(), cpu)
                 };
-                if !side.transfer(r, &mut self.pool, &mut self.serial, lane, hit) { continue; }
+                if !side.transfer(r, &mut self.pool, &mut self.serial, lane, hit) {
+                    continue;
+                }
             } else {
                 if matches!(lane, 3 | 4) {
                     assert_eq!(r.pending, lane);
                     r.pending = 0;
                 } else {
-                    let chunk = if lane == tier::COMPUTE { width - r.ready % width } else { self.chunk };
+                    let chunk = if lane == tier::COMPUTE {
+                        width - r.ready % width
+                    } else {
+                        self.chunk
+                    };
                     r.prepare(&mut self.pool, chunk);
                 }
                 r.issue(&self.pool, &mut self.serial);
@@ -297,16 +380,23 @@ impl Scheduler {
     }
 
     // 0: intermediate chunk, 1: token, 2: last token, 3: cancelled, 4: EOS, 5: stale.
-    fn complete(&mut self, id: u64, ticket: u64, token: u32, eos: bool, queued: usize, limit: usize)
-        -> (u8, bool, bool)
-    {
+    fn complete(
+        &mut self,
+        id: u64,
+        ticket: u64,
+        token: u32,
+        eos: bool,
+        queued: usize,
+        limit: usize,
+    ) -> (u8, bool, bool) {
         let Some(i) = self.active.iter().position(|r| r.id == id) else {
             return (5, false, false);
         };
         let r = &mut self.active[i];
         let start = r.ready;
-        let (code, publish, terminal, recycle) =
-            self.pool.step(r, ticket, token, eos, false, queued, limit);
+        let (code, publish, terminal, recycle) = self
+            .pool
+            .step(r, ticket, token, eos, false, queued, limit);
         if r.lane == 0 && r.ready > start {
             self.timing.finish(0, start < r.prompt, r.ready - start);
         }
@@ -337,7 +427,9 @@ fn main() {
         let budget = args.next().unwrap().parse::<usize>().unwrap();
         assert!(budget > 0);
         budget
-    } else { 0 };
+    } else {
+        0
+    };
     if let Some(mode) = args.next() {
         let unified = mode == "--serve-split-peer";
         let lazy = mode == "--serve-pd" || unified;
@@ -349,8 +441,19 @@ fn main() {
         assert!(mode == "--serve" || split || hicache || speculative || tp2);
         let port: u16 = args.next().unwrap().parse().unwrap();
         let mut ports = Vec::new();
-        let lanes = if unified { device::SPLIT_PEER.len() } else if split { 4 }
-            else if peer { 5 } else if hicache { 3 } else if tp2 { 2 } else { 1 };
+        let lanes = if unified {
+            device::SPLIT_PEER.len()
+        } else if split {
+            4
+        } else if peer {
+            5
+        } else if hicache {
+            3
+        } else if tp2 {
+            2
+        } else {
+            1
+        };
         for _ in 0..lanes {
             let worker: u16 = args.next().unwrap().parse().unwrap();
             assert!(worker != 0 && !ports.contains(&worker));
@@ -377,20 +480,44 @@ fn main() {
         }
         assert!(!peer || (epoch != 0 && domain != 0));
         let scheduler = Scheduler {
-            pool: cache::Pool::new(256, 16), waiting: Vec::new(), active: Vec::new(),
-            tier: if hicache { Some(tier::HiCache::new(256, 512, epoch != 0)) } else { None },
+            pool: cache::Pool::new(256, 16),
+            waiting: Vec::new(),
+            active: Vec::new(),
+            tier: if hicache {
+                Some(tier::HiCache::new(256, 512, epoch != 0))
+            } else {
+                None
+            },
             decode: unified.then(|| tier::HiCache::new(256, 512, true)),
             lazy: lazy.then(|| vec![residency::empty(); 256]),
-            limit: 8, chunk: 128, serial: 0, backfill, work_budget, timing: timing::Costs::new(adaptive),
+            limit: 8,
+            chunk: 128,
+            serial: 0,
+            backfill,
+            work_budget,
+            timing: timing::Costs::new(adaptive),
         };
         let mut devices = Vec::new();
         let mut incarnation = None;
         for (i, worker) in ports.into_iter().enumerate() {
-            let lane = if unified { device::SPLIT_PEER[i] }
-                else if tp2 { rank_native::LEADER + i as u8 }
-                else if hicache { tier::COMPUTE + i as u8 }
-                else if split { i as u8 + 1 } else { 0 };
-            devices.push(device::Device::connect(&scheduler, worker, lane, speculative, &mut incarnation));
+            let lane = if unified {
+                device::SPLIT_PEER[i]
+            } else if tp2 {
+                rank_native::LEADER + i as u8
+            } else if hicache {
+                tier::COMPUTE + i as u8
+            } else if split {
+                i as u8 + 1
+            } else {
+                0
+            };
+            devices.push(device::Device::connect(
+                &scheduler,
+                worker,
+                lane,
+                speculative,
+                &mut incarnation,
+            ));
         }
         let ranks = tp2.then(|| rank_native::Group::new(incarnation.unwrap()));
         if unified {
@@ -408,22 +535,36 @@ fn main() {
     }
     let mut reader = stdin().lock();
     let mut input = String::new();
-    if reader.read_line(&mut input).unwrap() == 0 { return; }
-    let args: Vec<usize> = input.split_whitespace()
-        .map(|s| s.parse::<usize>().unwrap()).collect();
+    if reader.read_line(&mut input).unwrap() == 0 {
+        return;
+    }
+    let args: Vec<usize> = input
+        .split_whitespace()
+        .map(|s| s.parse::<usize>().unwrap())
+        .collect();
     assert!(args.len() == 4 && args.iter().all(|&n| n > 0));
     let mut scheduler = Scheduler {
         pool: cache::Pool::new(args[0], args[1]),
-        tier: None, decode: None, lazy: None,
-        backfill, work_budget, timing: timing::Costs::new(false),
-        waiting: Vec::new(), active: Vec::new(), limit: args[2], chunk: args[3], serial: 0,
+        tier: None,
+        decode: None,
+        lazy: None,
+        backfill,
+        work_budget,
+        timing: timing::Costs::new(false),
+        waiting: Vec::new(),
+        active: Vec::new(),
+        limit: args[2],
+        chunk: args[3],
+        serial: 0,
     };
     let mut out = String::new();
     let mut payload = Vec::new();
     let mut speculative = None;
     loop {
         input.clear();
-        if reader.read_line(&mut input).unwrap() == 0 { break; }
+        if reader.read_line(&mut input).unwrap() == 0 {
+            break;
+        }
         let mut words = input.split_whitespace();
         let op = words.next().unwrap();
         out.clear();
@@ -432,12 +573,18 @@ fn main() {
                 let n: usize = words.next().unwrap().parse().unwrap();
                 payload.resize(n.checked_mul(4).unwrap(), 0u8);
                 reader.read_exact(&mut payload).unwrap();
-                let tokens: Vec<u32> = payload.chunks_exact(4)
-                    .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+                let tokens: Vec<u32> = payload
+                    .chunks_exact(4)
+                    .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                    .collect();
                 if op == "B" {
                     let id = words.next().unwrap().parse().unwrap();
                     let limit = words.next().unwrap().parse().unwrap();
-                    out.push(if scheduler.submit(id, limit, tokens) { '1' } else { '0' });
+                    out.push(if scheduler.submit(id, limit, tokens) {
+                        '1'
+                    } else {
+                        '0'
+                    });
                 } else {
                     let count = scheduler.pool.lookup(&tokens).len() * scheduler.pool.width;
                     write!(&mut out, "{}", count).unwrap();
@@ -447,7 +594,11 @@ fn main() {
                 let id = words.next().unwrap().parse().unwrap();
                 let limit = words.next().unwrap().parse().unwrap();
                 let tokens = words.map(|s| s.parse::<u32>().unwrap()).collect();
-                out.push(if scheduler.submit(id, limit, tokens) { '1' } else { '0' });
+                out.push(if scheduler.submit(id, limit, tokens) {
+                    '1'
+                } else {
+                    '0'
+                });
             }
             "C" => {
                 let id = words.next().unwrap().parse().unwrap();
@@ -458,7 +609,12 @@ fn main() {
                 match op {
                     "SP" => spec_pipe::issue(&mut speculative, &mut scheduler, &fields, &mut out),
                     "SG" => spec_pipe::prepare(&mut speculative, &mut scheduler, &fields, &mut out),
-                    _ => spec_pipe::acknowledge(&mut speculative, &mut scheduler, &fields, &mut out),
+                    _ => spec_pipe::acknowledge(
+                        &mut speculative,
+                        &mut scheduler,
+                        &fields,
+                        &mut out,
+                    ),
                 }
             }
             "P" => {
@@ -491,7 +647,8 @@ fn main() {
                 let p = &scheduler.pool;
                 write!(&mut out, "{} {} {} {} {} {} {}", scheduler.active.len(),
                        scheduler.waiting.len(), p.pinned, p.cached, p.hits,
-                       p.free.len(), p.committed).unwrap();
+                       p.free.len(), p.committed)
+                .unwrap();
             }
             "F" => {
                 if scheduler.idle() {
