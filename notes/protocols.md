@@ -21,6 +21,13 @@ trigger a second plan, and only under a two-round budget. The controller
 preserves that budget when a correction replaces an attempt. Once Stop
 is accepted, only the local drain can advance the turn, to a terminal state.
 
+The controller distinguishes reasoning, its end and answer text. A close
+or the first answer delta seals reasoning. Every subsequent transition in
+that epoch preserves the seal, including Stop and drain. The
+[negative control](../tools/build_protocols.sh) allows late reasoning
+and must fail the reasoning contract. These checks depend on adapters
+classifying the model output correctly.
+
 These are contracts on individual transitions. Rust owns process isolation,
 provider parsing, matching each result to its invocation and executing
 each grant once. The adapter drops the old stream or tool future before

@@ -107,6 +107,30 @@ STOP_DURING_STEER = [
     ("3 1 0", "A 2 0"),
 ]
 
+REASONING = [
+    ("1 1 1", "A 1 1"),
+    ("1 11 0", "A 1 0"),  # Planning is private.
+    ("1 2 0", "A 1 3"),
+    ("1 11 0", "A 1 7"),
+    ("1 12 0", "A 1 7"),
+    ("1 11 0", "A 1 0"),  # Even before the first visible byte.
+    ("1 12 0", "A 1 0"),
+    ("1 4 0", "A 1 7"),
+    ("1 6 0", "A 1 4"),
+    ("1 11 0", "A 1 0"),
+    ("1 8 0", "A 2 1"),
+    ("2 2 0", "A 2 3"),
+    ("1 11 0", "A 2 0"),
+    ("2 11 0", "A 2 7"),
+    ("2 4 0", "A 2 7"),  # Content alone also seals reasoning.
+    ("2 11 0", "A 2 0"),
+    ("2 12 0", "A 2 0"),
+    ("2 4 0", "A 2 7"),
+    ("2 7 0", "A 2 5"),
+    ("2 4 0", "A 2 0"),
+    ("2 8 0", "A 2 11"),
+]
+
 BAD_FRAMES = [
     (line, "A 1 0")
     for line in ("", "1 1", "1 1 +0", "1 1 256", "1 1 0 0", "0" * 64 + "1 1 0")
@@ -149,6 +173,7 @@ async def main(binary):
         "steer limit": STEER_LIMIT,
         "empty first plan": EMPTY_FIRST_PLAN,
         "stop during steer": STOP_DURING_STEER,
+        "reasoning": REASONING,
         "bad frames": BAD_FRAMES,
     }
     for name, frames in scenarios.items():

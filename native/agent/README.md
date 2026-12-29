@@ -84,7 +84,10 @@ updates history. A full output queue fails the session. Exit waits up to
   and a suffix of complete turns. Branches share immutable history until
   edited. Physical prefix reuse depends on the provider.
 * Rattle checks the action for each event, including phase, epoch, tool
-  slots and permission to publish. A queued Stop takes effect when the
+  slots and permission to publish. Once the controller grants a reasoning
+  close or an answer delta, it rejects further reasoning in that attempt.
+  The provider must separate reasoning from answer text correctly.
+  A queued Stop takes effect when the
   controller accepts it. Already published text can still be in transit.
   Rust binds each stream and result to the right operation, parses the
   wire and enforces deadlines. Local quiescence means the old provider

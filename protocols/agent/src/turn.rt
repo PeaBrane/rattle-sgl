@@ -13,6 +13,8 @@ const ANSWER: u8 = 3;
 const STEERING: u8 = 4;
 const STOPPING: u8 = 5;
 const FINISHED: u8 = 6;
+// Reasoning is sealed for the rest of this epoch, including during drain.
+const TEXT: u8 = 7;
 
 const BEGIN: u8 = 1;
 const PLANNED: u8 = 2;
@@ -24,6 +26,8 @@ const STOP: u8 = 7;
 const QUIET: u8 = 8;
 const SECOND_PLAN: u8 = 9;
 const FAILURE: u8 = 10;
+const REASONING: u8 = 11;
+const REASONING_DONE: u8 = 12;
 
 // Only this machine can grant work. A rejected frame never grants an effect.
 const REFUSE: u8 = 0;
@@ -149,7 +153,16 @@ pub fn step(t: &mut Turn, epoch: u8, op: u8, value: u8) -> u8
             cond (eqb result 9) 2 (cond (eqb result 2) 1 t.old.batch)
     }
     ensures publish {
-        result ≡ 7 → (op ≡ 4) × (t.old.phase ≡ 3) × (t.new ≡ t.old)
+        result ≡ 7 →
+        ((t.old.phase ≡ 3) ⊎ (t.old.phase ≡ 7)) ×
+        (((op ≡ 11) × (t.new ≡ t.old)) ⊎
+            (((op ≡ 4) ⊎ (op ≡ 12)) × (t.new.phase ≡ 7)))
+    }
+    ensures reasoning {
+        result ≢ 0 → ((op ≡ 11) ⊎ (op ≡ 12)) → (t.old.phase ≡ 3) × (result ≡ 7)
+    }
+    ensures sealed {
+        4 ≤ t.old.phase → t.new.epoch ≡ t.old.epoch → 4 ≤ t.new.phase
     }
     ensures answer { result ≡ 3 → t.new.phase ≡ 3 }
     ensures settling {
@@ -222,11 +235,16 @@ pub fn step(t: &mut Turn, epoch: u8, op: u8, value: u8) -> u8
     if value != 0 {
         return REFUSE;
     }
-    let active = t.phase >= PLAN && t.phase <= ANSWER;
-    if op == DELTA && t.phase == ANSWER {
+    let answering = t.phase == ANSWER || t.phase == TEXT;
+    let active = t.phase == PLAN || t.phase == TOOLS || answering;
+    if op == REASONING && t.phase == ANSWER {
         return PUBLISH;
     }
-    if op == FINISH && t.phase == ANSWER {
+    if (op == REASONING_DONE && t.phase == ANSWER) || (op == DELTA && answering) {
+        t.phase = TEXT;
+        return PUBLISH;
+    }
+    if op == FINISH && answering {
         t.phase = FINISHED;
         return COMMIT;
     }

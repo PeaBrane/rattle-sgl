@@ -189,11 +189,11 @@ impl Turn<'_> {
                     self.send(Event::Delta(delta))?;
                 }
                 Chunk::Reasoning(delta) => {
-                    self.control.react(epoch, Input::Delta).await?;
+                    self.control.react(epoch, Input::Reasoning).await?;
                     self.send(Event::Reasoning(delta))?;
                 }
                 Chunk::ReasoningDone => {
-                    self.control.react(epoch, Input::Delta).await?;
+                    self.control.react(epoch, Input::ReasoningDone).await?;
                     self.send(Event::ReasoningDone)?;
                 }
                 Chunk::End { calls, limited } => return Ok((calls, text, limited)),

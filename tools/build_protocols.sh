@@ -74,5 +74,9 @@ if [[ ${RATTLE_AGENT_CONTROL:-0} == 1 ]]; then
         '        if t.batch == 1 && t.rounds == 2 {' \
         '        if t.batch == 1 && t.rounds == 1 {' \
         turn-step returns-then-rounds-eq1-clause-follow '' '' //pilot/agent:sgl
+    check_rejection late_reasoning turn \
+        '    if op == REASONING && t.phase == ANSWER {' \
+        '    if op == REASONING && answering {' \
+        turn-step returns-then-answering-clause-reasoning '' '' //pilot/agent:sgl
     (cd "$package" && sha256sum --check --quiet "$out/agent.inputs.sha256")
 fi

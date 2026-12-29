@@ -19,6 +19,8 @@ pub enum Input {
     Start(u8),
     Planned(Batch, usize),
     Receipt(usize),
+    Reasoning,
+    ReasoningDone,
     Delta,
     Finish,
     Steer,
@@ -62,6 +64,8 @@ impl Input {
             Self::SteerDrained | Self::StopDrained => (8, 0),
             Self::Planned(Batch::Second, count) => (9, count),
             Self::Failure => (10, 0),
+            Self::Reasoning => (11, 0),
+            Self::ReasoningDone => (12, 0),
         }
     }
 
@@ -82,7 +86,7 @@ impl Input {
             (Self::Steer, "4") => Action::DrainSteer,
             (Self::Stop, "5") => Action::DrainStop,
             (Self::Finish, "6") => Action::Commit,
-            (Self::Delta, "7") => Action::Publish,
+            (Self::Reasoning | Self::ReasoningDone | Self::Delta, "7") => Action::Publish,
             (Self::Receipt(_), "8") => Action::Wait,
             (Self::Receipt(0..=3), "9") => Action::Plan(Batch::Second),
             (Self::Failure, "10") => Action::Failed,
