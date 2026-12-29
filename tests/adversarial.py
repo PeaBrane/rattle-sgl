@@ -398,6 +398,32 @@ def prefix_pressure(binary):
 
 
 def cold_writers(binary):
+    for reverse in (False, True):
+        with trial(binary, f"private fork reclamation {reverse=}", 4, 2, 2, 2) as h:
+            prompts = ([31, 32, 33, 34], [31, 32, 43, 44])
+            probes = {h.submit(prompt): prompt + [99] for prompt in prompts}
+            h.plan()
+            if reverse:
+                h.flight.reverse()
+            winner, loser = (row.rid for row in h.flight)
+            h.complete()
+            assert all(h.driver.lookup(probe) == 2 for probe in probes.values())
+
+            # Only the first receipt owns the shared edge. A child of the
+            # losing private page would be invisible to lookup but leak a slot.
+            tables = {row.rid: row.pages for row in h.step()}
+            assert h.driver.lookup(probes[winner]) == 4
+            assert h.driver.lookup(probes[loser]) == 2
+            stats = h.driver.stats()
+            assert (stats["cached"], stats["free"]) == (2, 2), f"private fork leaked pages: {stats}"
+            assert stats["pinned"] == stats["committed"] == 0
+
+            h.submit([51, 52, 53, 54])
+            h.step()
+            replacement, = h.step()
+            assert set(replacement.pages) == set(tables[loser]), "wrong fork reclaimed"
+            assert h.driver.lookup(probes[winner]) == 4, "evicted the winning fork"
+
     with trial(binary, "simultaneous cold writers", 6, 2, 2, 2) as h:
         for _ in range(2):
             h.submit([31, 32, 33, 34, 35])
