@@ -1,8 +1,7 @@
 # Optional agent harness
 
-The CLI and Space bridge share [one turn loop](src/turn.rs), the
-[streaming provider](src/provider.rs) and a private
-[Rattle controller](../../protocols/agent/src/turn.rt) process per turn.
+The CLI and Space bridge share a [Rattle turn controller](../../protocols/agent/src/turn.rt),
+a [Tokio adapter](src/turn.rs) and a [streaming provider](src/provider.rs).
 The CLI offers a checked-arithmetic calculator over signed 64-bit integers.
 It cannot run a shell or read files as tools.
 
@@ -11,10 +10,29 @@ for the Space calculator path and a live CLI steering test. The separate
 [standalone controller replay](../../protocols/agent/test_turn.py) exercises
 stale and duplicated events directly.
 
+## Who decides what runs next?
+
+One private [Rattle process](../../protocols/agent/src/main.rt) owns each
+turn. It reads one event at a time and replies with the next action.
+Tokio can run four tools concurrently while Rattle tracks which results
+are still owed. The last receipt can start another plan only when the
+first batch finished and the caller allowed two rounds. An empty plan
+goes straight to the answer.
+
+Suppose a correction arrives with two tools outstanding. The controller
+fences the old attempt. Rust drops its local futures and reports the drain.
+Rattle then advances the generation and starts the replacement with the
+original round limit. A Stop accepted during the drain ends the turn
+instead. No network or GPU operation runs inside the checked transition.
+The private process can sleep on its input pipe without blocking Tokio
+or another turn.
+
 ## Run
 
 From the repository root on Linux, use the [pinned build setup](../../docs/build.md#local-build)
-and a fresh output directory. Point the CLI at the
+and a fresh output directory. Build the controller and client from the
+same revision. The new action replies are incompatible with the previous
+phase acknowledgements and a mixed pair fails closed. Point the CLI at the
 [Rust frontend](../../docs/native.md#run-one-model) or an OpenAI-compatible
 Chat Completions endpoint supporting streaming and structured tool calls.
 
@@ -65,7 +83,9 @@ updates history. A full output queue fails the session. Exit waits up to
   Compaction keeps instructions, the newest turn with its tool dependencies
   and a suffix of complete turns. Branches share immutable history until
   edited. Physical prefix reuse depends on the provider.
-* Rattle checks phase, epoch, tool slots and permission to publish.
+* Rattle checks the action for each event, including phase, epoch, tool
+  slots and permission to publish. A queued Stop takes effect when the
+  controller accepts it. Already published text can still be in transit.
   Rust binds each stream and result to the right operation, parses the
   wire and enforces deadlines. Local quiescence means the old provider
   stream or tool future can no longer publish here. External effects may
@@ -78,6 +98,7 @@ Use the same controller binary and the repository Python environment.
 The providers in these tests are deterministic loopback fixtures.
 
 ```sh
+.venv/bin/python -B protocols/agent/test_turn.py "$OUT/agent"
 RATTLE_AGENT_CONTROLLER="$OUT/agent" cargo test --locked \
   --manifest-path native/agent/Cargo.toml --all-targets -- --include-ignored
 .venv/bin/python -B native/agent/tests/provider.py \

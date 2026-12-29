@@ -47,9 +47,9 @@ Nightly at 09:23 UTC and on manual dispatch, the same workflow adds
 96 seeds starting at 96 times the workflow run number, an independent
 prefill/decode diagnostic replay, and the [stock Dynamo test](dynamo.md#build-and-verify-on-linux)
 with a mock device. A parallel job runs all [scheduler mutations](#replay-negative-controls)
-and rechecks the restored binary. The checked job also breaks routing cleanup and the
-agent generation check on each run. Both changes must fail their
-specific proof goals.
+and rechecks the restored binary. The checked job also breaks routing
+cleanup, accepts an old agent generation and grants an unauthorized second
+tool round in separate builds. Each mutation must fail its specific proof goal.
 
 On a fresh Ubuntu 24.04 x86-64 runner with AVX2, Git, curl, rustup, uv,
 Python 3.12, musl-tools and zstd, reproduce the scheduler and mock tests

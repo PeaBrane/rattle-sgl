@@ -31,6 +31,12 @@ sources panel are clickable. User messages render as plain text.
 
 ## Shared harness
 
+The [hosted release](#validation-on-the-public-space) pins the earlier
+controller and bridge together. In the current source, the
+[controller chooses the next action](../native/agent/README.md#who-decides-what-runs-next)
+for both clients. Upgrade the two executables together. The private pipe
+protocol changed, while the public chat API stayed the same.
+
 In the Nemotron Space, the Gradio gateway starts one `rattle-space`
 harness process per turn. That process shares the turn loop and streaming
 HTTP client with `rattle-agent`, the standalone CLI. It consults a separate
@@ -172,6 +178,12 @@ count includes enabled reasoning and its delimiter and excludes tool
 planning.
 
 ## CPU replay
+
+The action protocol was exercised on Linux with the checked controller,
+the CLI and the Space bridge. A scripted device covered a calculator
+call, separate reasoning and answer streams, Stop, recovery and CLI
+steering. All eight scheduler requests retired cleanly. This run used
+synthetic tokens. The real-model test below covers the earlier release.
 
 Run from the repository root. Use the project `.venv` and existing binaries
 from the [scheduler build](../docs/build.md#local-build) and

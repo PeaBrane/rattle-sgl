@@ -35,7 +35,7 @@ the old stream from publishing new text, even if the provider keeps sending it.
 | Boundary | What is checked | What still depends on the caller |
 | --- | --- | --- |
 | [Server](notes/scheduler.md) | [Dispatch](src/row.rt), [Stop and completion](src/stream_gate.rt), [single-request histories](proofs/History.antt) and [selected overlapping page owners](proofs/Shared.antt). | Correct row and page identity, truthful completion fences and bookkeeping across arbitrary interleavings. |
-| [Agent](protocols/agent/src/turn.rt) | Turn phase, generation, pending tool slots and permission to publish or dispatch. | Rust binds HTTP streams and tool replies to the right turn, parses untrusted data and enforces deadlines. A local Stop cannot undo an external action. |
+| [Agent](protocols/agent/src/turn.rt) | The next action for each turn, including tool rounds, dispatch, publication, replacement after a steer and termination. | Rust binds HTTP streams and tool replies to the right turn, parses untrusted data and enforces deadlines. A local Stop cannot undo an external action. |
 
 The proofs cover each component separately. End-to-end progress
 requires fair service and eventual completion or confirmed safe failure.
@@ -45,7 +45,7 @@ Model behavior, transport and GPU kernels remain outside the proofs.
 ## Try it
 
 The [public Spaces](demo/README.md) use a checked scheduler and Transformers
-on shared ZeroGPU. Nemotron uses the [same agent loop as the CLI](demo/README.md#shared-harness)
+on shared ZeroGPU. Nemotron uses a [pinned release of the shared harness](demo/README.md#shared-harness)
 for [Auto tools](demo/README.md#optional-tools-on-nemotron) and optional thinking.
 It rebuilds model state on each pass. Lite can reuse Qwen KV pages.
 See [hosted checks](demo/README.md#validation-on-the-public-space) and

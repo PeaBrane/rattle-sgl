@@ -14,10 +14,17 @@ The [companion](../native/agent/README.md) uses a separate
 [turn controller](../protocols/agent/src/turn.rt). The
 [CPU replay](../protocols/agent/test_turn.py) includes three calls, two
 steers, Stop, duplicate results, late publication and a fresh turn.
-The checked gate rejects stale generations and duplicate slot completion.
-Rust owns process isolation, provider parsing and binding a result to its
-invocation. Dropping a provider stream revokes local publication rights.
-The server must still retire its own GPU work.
+The checked transition chooses the next action. It rejects stale
+generations, first-plan replays during the second plan and duplicate
+slot completion. Only the last owed receipt in the first batch can
+trigger a second plan, and only under a two-round budget. The controller
+preserves that budget when a correction replaces an attempt. Once Stop
+is accepted, only the local drain can advance the turn, to a terminal state.
+
+These are contracts on individual transitions. Rust owns process isolation,
+provider parsing, matching each result to its invocation and executing
+each grant once. The adapter drops the old stream or tool future before
+reporting a drain. The inference server must still retire its own GPU work.
 
 ## Isolated protocol checks
 
