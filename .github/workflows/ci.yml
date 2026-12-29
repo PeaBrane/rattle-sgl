@@ -107,12 +107,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools zstd libclang-dev protobuf-compiler
-      - name: Check host and protocol verdicts, adversarial histories and mock devices
+      - name: Check Rattle and AnTT formatting, verdicts, adversarial histories and mock devices
         timeout-minutes: 45
         run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
       - name: Replay the agent CLI and Space bridge against checked controllers
         run: |
-          rustup toolchain install 1.100.1 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.1
           checked="$RUNNER_TEMP/rattle-sgl-checked"
           export RATTLE_AGENT_CONTROLLER="$checked/protocols/agent"

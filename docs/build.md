@@ -18,7 +18,8 @@ in the Actions log.
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated
   visitor handshake, disconnects, recovery and the release allowlist.
   They cannot establish live visitor quota attribution.
-* The end-to-end job verifies the host and all eight standalone protocol
+* The end-to-end job checks [Rattle and AnTT formatting](#formatting)
+  and verifies the host and all eight standalone protocol
   binaries against their Rattle verdicts. It also runs the agent CLI and
   Space bridge against loopback providers, including Stop, steering,
   late replies and tool failures. It checks speculative batch
@@ -124,6 +125,25 @@ Bazel dependency downloads. Set `TMPDIR` to choose the scratch filesystem.
 | Bazel | `7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c` |
 | Compiler archive | `05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d` |
 | Extracted compiler | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
+
+## Formatting
+
+Build the two upstream formatters once on Linux with the
+[pinned checkout](#prepare-the-toolchain) in `$RATTLE`.
+
+```sh
+(cd "$RATTLE/rattle" && bazel build //tools/format/cli:rattle_format)
+rustup toolchain install 1.100.1 --profile minimal
+RUSTUP_TOOLCHAIN=1.100.1 cargo build --locked --manifest-path "$RATTLE/antt/Cargo.toml" --bin antt
+tools/format.sh "$RATTLE" --check
+```
+
+Use `--write` to apply the changes. CI runs the read-only check on
+tracked `.rt` and `.antt` files, formatting shared modules once at their
+canonical paths. The script formats temporary copies with the upstream
+prelude so AnTT can resolve operator precedence. If a changed line is a
+mutation target, update the exact match in `tools/mutations.sh` or
+`tools/build_protocols.sh` and verify the intended proof still fails.
 
 ## What a successful build checks
 

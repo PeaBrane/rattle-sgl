@@ -77,6 +77,17 @@ fi
 (cd "$out/checked" && sha256sum --check outputs.sha256)
 binary=$out/checked/sgl
 
+# Reuse the checked toolchain download. The formatting tools never build the server.
+rustup toolchain install 1.100.1 --profile minimal --no-self-update
+(
+    cd "$upstream/rattle"
+    bazel --batch --nosystem_rc --nohome_rc build --jobs=2 --spawn_strategy=local \
+        --disk_cache="$RATTLE_CACHE_DIR/actions" --repository_cache="$RATTLE_CACHE_DIR/repos" \
+        //tools/format/cli:rattle_format
+)
+RUSTUP_TOOLCHAIN=1.100.1 cargo build --locked --manifest-path "$upstream/antt/Cargo.toml" --bin antt
+tools/format.sh "$upstream"
+
 if ! RATTLE_ROUTE_CONTROL=1 RATTLE_AGENT_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" \
     route pd hicache spec ranks delta dsa agent; then
     for log in "$out/protocols/"*.log; do
