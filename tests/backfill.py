@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 
 from serving.driver import Driver, Event
+from tests.adversarial import trial
 
 
 CONFIG = (4, 2, 4, 2)  # pages, page width, active limit, chunk
@@ -135,6 +136,23 @@ def priority(d):
     drained(d)
 
 
+def tradeoff(binary, incumbent, successor, expected):
+    outputs = []
+    for enabled, rounds in zip((False, True), expected, strict=True):
+        with trial(binary, "full-pool head", 4, 16, 4, 16, backfill=enabled) as h:
+            h.submit([100], incumbent)
+            h.submit([200] * 64)
+            h.submit([300], successor)
+            finished = {}
+            while h.live:
+                for row in h.step():
+                    if row.rid in h.done:
+                        finished[row.rid] = h.rounds
+            assert [finished[rid] for rid in (1, 2, 3)] == rounds, finished
+            outputs.append(h.done)
+    assert outputs[0] == outputs[1]
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("backfill checks require Python assertions")
@@ -148,4 +166,6 @@ if __name__ == "__main__":
         shared(enabled)
         dormant(enabled)
         priority(enabled)
+    tradeoff(args.binary, 48, 1, ([48, 52, 53], [48, 52, 1]))
+    tradeoff(args.binary, 1, 48, ([1, 5, 53], [1, 52, 48]))
     print("FIFO and bounded backfill passed with cold, live-shared and dormant prefixes")

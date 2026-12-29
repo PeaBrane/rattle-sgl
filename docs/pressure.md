@@ -43,6 +43,18 @@ fair scheduling, terminating transfers and device work, delivery of their
 receipts, and eventual release of outstanding pins. The local work bound
 gives neither a wall-clock deadline nor unconditional starvation freedom.
 
+The [matched CPU example](../tests/backfill.py) illustrates why this is
+opt-in. Three requests arrive together. The middle one needs all four
+16-token pages. A round completes one batch, with a 16-token chunk limit.
+
+| First and last request | Middle finishes, FIFO → bypass | Last finishes, FIFO → bypass |
+| --- | --- | --- |
+| 48 inputs, then 1 | Round 52 → 52 | Round 53 → 1 |
+| 1 input, then 48 | Round 5 → 52 | Round 53 → 48 |
+
+Both policies produce the same tokens. A single long successor can
+still delay the head by 47 rounds. These counts measure scheduling order.
+
 ## Learning when to reuse
 
 Append `--adaptive-routing` to a worker's serving arguments. For indexed
