@@ -10,7 +10,8 @@ from huggingface_hub import CommitOperationAdd, HfApi
 SPACE = "PeaBrane/rattle-sgl"
 LITE = "PeaBrane/rattle-sgl-lite"
 SHA = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
-PUBLIC = ("README.md", "requirements.txt", "app.py", "chat.py", "index.html")
+PUBLIC = ("README.md", "requirements.txt", "app.py", "chat.py", "index.html",
+          "lookup.py", "webtool.py", "document.py", "calculate.py", "weather.py")
 ROOT = Path(__file__).parent / "space"
 
 
@@ -22,6 +23,7 @@ def release(nemotron):
             ("app.py", "HYBRID = False", "HYBRID = True"),
             ("index.html", "Qwen3 · 0.6B", "Nemotron 3 · 30B"),
             ("index.html", "Chat with Qwen3", "Chat with Nemotron 3 Nano"),
+            ("index.html", 'id="search-control" hidden', 'id="search-control"'),
             ("index.html", 'id="cache" class="block"', 'id="cache" class="block" data-ephemeral'),
         ):
             if files[name].count(old) != 1:

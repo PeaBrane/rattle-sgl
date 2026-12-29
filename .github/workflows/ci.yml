@@ -41,7 +41,7 @@ jobs:
       - run: |
           uv venv --python 3.12 --no-python-downloads .venv
           uv pip install --python .venv/bin/python starlette==1.11.2 huggingface-hub==2.8.0
-          .venv/bin/python -B -m unittest demo.test_lifecycle demo.test_publish
+          .venv/bin/python -B -m unittest discover -s demo -p 'test_*.py'
 
   mutations:
     name: Reject broken scheduler proofs
@@ -110,6 +110,11 @@ jobs:
       - name: Check host and protocol verdicts, adversarial histories and mock devices
         timeout-minutes: 45
         run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
+      - name: Exercise synthetic public chat tools against the checked scheduler
+        run: |
+          uv pip install --python .venv/bin/python starlette==1.11.2
+          RATTLE_CHAT_TEST_BINARY="$RUNNER_TEMP/rattle-sgl-checked/checked/sgl" \
+            .venv/bin/python -B -m unittest demo.test_webtool
       - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
         run: |
           rustup toolchain install 1.100.1 --profile minimal

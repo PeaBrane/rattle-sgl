@@ -1,6 +1,7 @@
 """Exercise the hosted chat contract. Anonymous by default."""
 import argparse
 import json
+import re
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -48,6 +49,8 @@ def turn(query, cancel=False, early=False):
     sent = monotonic()
     count = 0
     first = start = done = None
+    phases = []
+    evidence = None
     with post("/chat", query) as response:
         assert response.headers.get_content_type() == "application/x-ndjson"
         for line in response:
@@ -56,6 +59,12 @@ def turn(query, cancel=False, early=False):
             kind = frame["type"]
             if kind == "error":
                 raise RuntimeError(frame["message"])
+            if kind == "search":
+                assert query.get("tool") and start is None
+                phases.append(frame["phase"])
+                if frame["phase"] == "sources":
+                    evidence = frame
+                continue
             if kind == "start":
                 assert start is None and frame["stats"]["active"] == 1
                 start = frame
@@ -77,6 +86,19 @@ def turn(query, cancel=False, early=False):
                 done = frame
             else:
                 raise AssertionError(kind)
+    if query.get("tool"):
+        assert phases == ["planning", "searching", "sources"], phases
+        assert evidence and evidence["query"].strip() and "<tool_call>" not in done["text"]
+        links = evidence["sources"]
+        assert all(link["url"].startswith("https://") for link in links)
+        print("tool", query["tool"], evidence["provider"], "sources", len(links), flush=True)
+        if query["tool"] in ("web_search", "read_result"):
+            assert 1 <= len(links) <= 3 and evidence["provider"] in ("Tavily", "Wikipedia")
+            citations = re.findall(r"\[(\d+)\]", done["text"])
+            assert citations and all(1 <= int(n) <= len(links) for n in citations), done["text"]
+        else:
+            assert evidence["result"].strip()
+            done["tool_result"] = evidence["result"]
     assert done and (early or (first is not None and done["text"].strip()))
     assert done["completion_tokens"] == count and done["cached_tokens"] == start["cached_tokens"]
     assert done["cached_tokens"] % 16 == 0 and done["cached_tokens"] < done["prompt_tokens"]
@@ -88,6 +110,29 @@ def turn(query, cancel=False, early=False):
     print(json.dumps(dict(done, client_ttft_s=round(first, 3) if first else None, elapsed_s=round(monotonic()-sent, 3))),
           flush=True)
     return done
+
+
+def test_tool(tool):
+    if tool in ("web_search", "read_result"):
+        query = question("Look up Apollo 11. What year did it land on the Moon? Cite the source as [1].", limit=128)
+        result = turn(dict(query, tool=tool))
+        assert "1969" in result["text"], result["text"]
+    elif tool == "calculate":
+        query = question("Use the calculator to multiply 2387 by 361. No rounding.", limit=128)
+        result = turn(dict(query, tool=tool))
+        expected = str(2387 * 361)
+        assert expected == result["tool_result"] and expected in result["text"].replace(",", "")
+    elif tool == "search_document":
+        code = key()[:8]
+        query = question("Search the file for the lighthouse code. Reply with the code.", limit=128)
+        result = turn(dict(query, tool=tool, document=f"The lighthouse code is {code}."))
+        assert code in result["tool_result"] and code in result["text"]
+    else:
+        topic = "current weather" if tool == "weather" else "local time"
+        query = question(f"Look up the {topic} in Kyoto, Japan. Reply briefly.", limit=128)
+        result = turn(dict(query, tool=tool))
+        assert "Kyoto" in result["tool_result"]
+    print("PASS hosted", tool, flush=True)
 
 
 def test_limits():
@@ -152,11 +197,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf", action="store_true", help="Use the caller's free ZeroGPU quota")
     parser.add_argument("--lite", action="store_true")
-    parser.add_argument("mode", choices=("limits", "chat", "all", "nemotron"), default="all", nargs="?")
+    tools = ("web_search", "read_result", "search_document", "calculate", "weather", "local_time")
+    parser.add_argument("mode", choices=("limits", "chat", "all", "nemotron", *tools), default="all", nargs="?")
     args = parser.parse_args()
     if args.lite:
         HOST = LITE
-    if args.mode == "nemotron" and args.lite:
+    if args.mode in ("nemotron", *tools) and args.lite:
         parser.error("Nemotron runs on the default Space. Use --lite all for Qwen.")
     hybrid = not args.lite
     if args.hf:
@@ -166,10 +212,13 @@ if __name__ == "__main__":
         if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (90 if hybrid else 135):
             raise SystemExit("Requires sufficient included free quota")
         headers["X-HF-Authorization"] = "Bearer " + get_token()
-    if args.mode != "chat":
-        test_limits()
-    if args.mode != "limits":
-        if hybrid:
-            test_nemotron()
-        else:
-            test_chat()
+    if args.mode in tools:
+        test_tool(args.mode)
+    else:
+        if args.mode != "chat":
+            test_limits()
+        if args.mode != "limits":
+            if hybrid:
+                test_nemotron()
+            else:
+                test_chat()

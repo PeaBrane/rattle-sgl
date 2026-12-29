@@ -55,8 +55,10 @@ ecosystem, GPU kernels, communication libraries and profiling tools.
 [Qwen3-0.6B Lite](https://huggingface.co/spaces/PeaBrane/rattle-sgl-lite)
 
 The [Spaces](demo/README.md) use a separate chat adapter, a checked scheduler
-and Transformers on shared ZeroGPU. Nemotron replays the conversation each
-turn. Lite can reuse Qwen KV pages. Quota and availability vary.
+and Transformers on shared ZeroGPU. Nemotron has [optional tools](demo/README.md#optional-tools-on-nemotron)
+for search, reading a result, calculations, file questions, weather and local time.
+It rebuilds model state on each pass. Lite can reuse Qwen KV pages. Quota
+and availability vary.
 
 ### Stream a request on Linux
 

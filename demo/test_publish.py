@@ -26,9 +26,11 @@ class Publish(TestCase):
         for hybrid in (False, True):
             artifacts = release(hybrid)
             self.assertEqual(set(artifacts), set(PUBLIC))
-            for name in ("app.py", "chat.py"):
+            for name in (f for f in artifacts if f.endswith(".py")):
                 ast.parse(artifacts[name])
             self.assertIn(f"HYBRID = {hybrid}".encode(), artifacts["app.py"])
             self.assertEqual(b"Nemotron 3" in artifacts["index.html"], hybrid)
             self.assertEqual(b"NVIDIA-Nemotron" in artifacts["README.md"], hybrid)
             self.assertEqual(b'data-ephemeral hidden' in artifacts["index.html"], hybrid)
+            self.assertEqual(b'id="search-control" hidden' in artifacts["index.html"], not hybrid)
+            self.assertNotIn(b"TAVILY_API_KEY", b"".join(artifacts.values()))

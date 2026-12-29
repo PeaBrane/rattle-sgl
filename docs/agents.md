@@ -6,7 +6,9 @@ Qwen3-0.6B generates the full tool envelope with automatic selection.
 The SDK owns the agent loop and executes one in-memory fixture. The test
 offers one non-strict function with `/no_think` and a 128-token limit.
 The harness must authorize calls and validate arguments before execution.
-The public chat runs separately without tools.
+[Public Nemotron chat](../demo/README.md#optional-tools-on-nemotron) has
+a separate one-call Python adapter. It exposes only the read-only tool chosen
+in the composer.
 
 ## Run the real-model smoke test
 

@@ -10,14 +10,53 @@ for the visitor ticket handoff. The bare app uses the anonymous pool.
 
 Assistant replies render a Markdown subset as text nodes and fixed DOM
 elements. Bold, emphasis, headings, lists, tables, rules and code can
-update while streaming. HTML and links stay inert. History retains the
-original text and user messages remain plain text.
+update while streaming. Model HTML and links stay inert. Only provider links
+in the separate sources panel are clickable. History retains the original
+text and user messages remain plain text.
+
+## Optional tools on Nemotron
+
+Tools start off. Pick one in the composer and ask a self-contained question.
+The selection persists until changed or cleared by New chat. The app offers
+just that function to Nemotron. A direct answer is labeled as such.
+
+| Selection | Example | What leaves the Space |
+| --- | --- | --- |
+| Web search | When did Apollo 11 land? | A generated query goes to [Tavily keyless](https://docs.tavily.com/documentation/keyless), with English Wikipedia as a limited fallback. |
+| Read top result | Read about hydrogen and explain its atomic number. | The same query route requests page text or a Wikipedia introduction. The model receives one passage, up to 1,400 characters. The server never follows a supplied URL. |
+| Calculator | Convert 12 mi to km. Add 30 days to 2028-02-01. | Nothing. One bounded decimal expression, conversion or ISO date calculation per turn. |
+| Search file | What is the lighthouse code? | Nothing. The browser sends the text to this Space. Keyword matching selects up to two passages. |
+| Weather or local time | What time is it in Kyoto, Japan? | A city goes to [Open-Meteo](https://open-meteo.com/). Weather also sends the resolved coordinates. |
+
+File search takes a single UTF-8 TXT, Markdown, CSV or JSON file up to 128 KiB.
+The browser resends its text on each file question until switching tools or
+starting a new chat. The app keeps no file index. Answer text can still quote
+the file in conversation history. Use public data only. Weather and local time
+are for this [noncommercial demo](https://open-meteo.com/en/terms). Summaries
+adapt Open-Meteo data and [GeoNames](https://www.geonames.org/) locations under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+The planner sees the latest question alone. The Python adapter buffers its
+output until the scheduler retires the request. A call needs EOS, a complete
+matching XML envelope and one printable argument. A malformed, truncated or
+substituted call cannot start a tool. The adapter can restart the worker once
+in the same 45-second grant with fresh model state, the conversation, the
+matching assistant call and the result. The private socket carries the new
+prefill plan. The UI shows the source or raw result separately from the
+model's interpretation. Citations and generated answers can be wrong.
+
+Provider requests have fixed HTTPS destinations, deadlines, cooldowns and
+response limits. They use no credentials. Stop ends the wait and suppresses
+the answer but cannot retract a query already sent. In-flight network threads
+keep their provider slot until they finish. The parser, tool dispatch, retrieval
+and two-step lifecycle are tested Python code outside the scheduler proof.
 
 ## Request and trust boundaries
 
 The Gradio Server application accepts one active turn and rejects overlap
-with HTTP 429. The body limit is 32 KiB, the conversation limit is six
-turns and 4,096 characters, and the token limits are 1,024 in and 128 out.
+with HTTP 429. The body limit is 32 KiB (288 KiB for file search including
+JSON escaping), the conversation limit is six turns and 4,096 characters,
+and the token limits per model pass are 1,024 in and 128 out.
 A visitor sends the whole conversation on each request. Random IDs are
 in-memory capabilities for Stop and session continuity. Avoid sensitive
 content. This public demo provides no user authentication or durable history.
@@ -31,7 +70,7 @@ acknowledgment and export. A finished request rejects late Stop.
 
 Nemotron processes the entire prompt on the first ticket. A single
 hybrid cache holds attention, convolution and recurrent state until the
-end of this grant. The next turn gets a fresh scheduler and full prefill.
+end of each pass. The next pass gets a fresh scheduler and full prefill.
 An attention-only snapshot cannot certify a hybrid continuation. There
 are no cross-turn hits and the Engine panel hides cache reuse.
 
@@ -75,7 +114,7 @@ client uses [the Hub's separate CLI header](https://huggingface.co/docs/hub/spac
 only on explicit request. That check cannot verify the signed-in iframe.
 
 Run the release commands from the project root with an already
-authenticated Hub client. Review the five rendered files from
+authenticated Hub client. Review the allowlisted files from
 `demo.publish.release`, including the model-specific card, and
 verify the current Space head before publishing. The allowlist excludes
 the publisher, tests, logs, server sources and binary. The checked
@@ -87,12 +126,20 @@ A binary upgrade requires a separately reviewed rotation. Pass
 
 ```sh
 node --test demo/*.test.mjs
-.venv/bin/python -m unittest demo.test_lifecycle demo.test_publish
+.venv/bin/python -m unittest discover -s demo -p 'test_*.py'
+RATTLE_CHAT_TEST_BINARY="$BINARY" .venv/bin/python -m unittest demo.test_webtool
 .venv/bin/python demo/publish.py --model nemotron --publish "$REVIEWED_SPACE_SHA"
 .venv/bin/python demo/publish.py --space PeaBrane/rattle-sgl-lite --model qwen --publish "$REVIEWED_LITE_SHA"
 .venv/bin/python demo/smoke.py --hf nemotron
+.venv/bin/python demo/smoke.py --hf web_search
 .venv/bin/python demo/smoke.py --lite --hf all
 ```
+
+The scheduler test uses scripted model output and an injected provider.
+Set `RATTLE_NEMOTRON_TEMPLATE` to the pinned Jinja template for an optional
+rendering check with Jinja2. Each hosted tool mode (`web_search`, `read_result`,
+`calculate`, `search_document`, `weather`, `local_time`) sends one request and
+uses the caller's included GPU quota. Run these separately from offline CI.
 
 ## Validation on the public Space
 

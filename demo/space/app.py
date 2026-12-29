@@ -17,7 +17,9 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import uvicorn
 
-from chat import KEY, Lane, MAX_PROMPT, PAGES, WIDTH, StopSignal, TurnResponse, install, validate
+import lookup
+import webtool
+from chat import KEY, Lane, MAX_DOCUMENT, MAX_PROMPT, PAGES, WIDTH, StopSignal, TurnResponse, install, validate
 
 if not spaces.zero.zerogpu_mode_enabled():
     raise RuntimeError("Free ZeroGPU is required")
@@ -112,7 +114,7 @@ def hybrid_forward(row):
 
 @spaces.GPU(**({"size": "xlarge", "duration": 45} if HYBRID else {"duration": 15}))
 def gpu_steps(address, filename, row):
-    worker = hybrid_forward(row) if HYBRID else forward(filename, row)
+    worker = webtool.cold_batches(hybrid_forward, row) if HYBRID else forward(filename, row)
     with socket.socket(socket.AF_UNIX) as peer, closing(worker) as model:
         peer.settimeout(15)
         peer.connect(address)
@@ -120,7 +122,7 @@ def gpu_steps(address, filename, row):
             token = next(model)
             while True:
                 yield token
-                line = reader.readline(8192)
+                line = reader.readline(16384)
                 if not line:
                     return
                 try:
@@ -188,12 +190,16 @@ async def read_body(request):
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
         raise HTTPException(415, "Send a JSON request.")
     data = bytearray()
+    limit = 32768 + 2 * MAX_DOCUMENT if HYBRID and request.url.path == "/chat" else 32768
     async for chunk in request.stream():
-        if len(data) + len(chunk) > 32768:
+        if len(data) + len(chunk) > limit:
             raise HTTPException(413, "Request too large.")
         data.extend(chunk)
     try:
-        return json.loads(data.decode("utf-8"))
+        body = json.loads(data.decode("utf-8"))
+        if len(data) > 32768 and (not isinstance(body, dict) or body.get("tool") != "search_document"):
+            raise HTTPException(413, "Request too large.")
+        return body
     except (ValueError, RecursionError):
         raise HTTPException(400, "Invalid JSON.") from None
 
@@ -221,7 +227,17 @@ async def produce(body, tokens, stop, events):
         turn = copy(original)
         turn.disconnect_detector = lambda: stop.is_set() or original.disconnected()
         with context.set_context_var(turn):
-            await asyncio.to_thread(lane.generate, body["session"], tokens, body["max_tokens"], stop, emit)
+            if "tool" in body:
+                await asyncio.to_thread(webtool.run, lane, TOKENIZER, body, tokens, MAX_PROMPT,
+                                        stop, emit, lookup)
+            else:
+                await asyncio.to_thread(lane.generate, body["session"], tokens, body["max_tokens"], stop, emit)
+    except webtool.InvalidTurn as exc:
+        lane.reset()
+        if stop._finish():
+            events.put_nowait(dict(type="done", reason="cancelled", text=""))
+        else:
+            events.put_nowait(dict(type="error", message=str(exc)))
     except ZeroGPUQuotaExceeded as exc:
         message = "ZeroGPU quota reached. Please try again later."
         if "runs limit" in str(exc):
@@ -243,16 +259,14 @@ async def produce(body, tokens, stop, events):
 async def chat(request: Request):
     body = await read_body(request)
     try:
-        validate(body)
+        validate(body, tools=webtool.TOOLS if HYBRID else ())
     except UnicodeError:
         raise HTTPException(400, "Use valid Unicode.") from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     if running:
         raise HTTPException(429, "Rattle is serving another turn. Please try again shortly.")
-    prompt = TOKENIZER.apply_chat_template(body["messages"], add_generation_prompt=True,
-                                            tokenize=False, enable_thinking=False)
-    tokens = TOKENIZER.encode(prompt, add_special_tokens=False)
+    tokens = webtool.prompt_ids(TOKENIZER, body["messages"], tool=body.get("tool"))
     if len(tokens) > MAX_PROMPT:
         raise HTTPException(413, "This chat exceeds 1,024 tokens. Shorten it or start a new chat.")
     if expiry is not None:

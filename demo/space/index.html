@@ -110,7 +110,12 @@
     .answer th, .answer td { min-width: 8em; padding: .45em .8em; vertical-align: top; }
     .answer th { background: var(--chip); }
     .answer td { border-top: 1px solid var(--line); }
-    .pending { margin-top: 8px; font-size: 13px; color: var(--sub); }
+    .sources { margin-top: 8px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
+    .sources ol { margin: 5px 0 12px; padding-left: 1.6em; }
+    .sources a { display: inline-block; padding-block: 3px; color: var(--brand); text-underline-offset: 3px; }
+    .sources small { margin-left: .5em; color: var(--sub); }
+    .tool-result { margin: 5px 0 12px; border-left: 2px solid var(--brand); border-radius: 0 8px 8px 0; background: var(--rail); color: var(--ink); padding: 8px 12px; max-height: 12em; overflow: auto; white-space: pre-wrap; }
+    .pending { margin-top: 8px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
     .metrics { margin-top: 9px; font-size: 12px; color: var(--sub); font-variant-numeric: tabular-nums; }
 
     .empty { margin: auto; text-align: center; padding: 12px 6px 20px; }
@@ -122,6 +127,12 @@
     .examples { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 12px; }
     .examples button { border: 1px solid var(--line); border-radius: 24px; padding: 7px 11px; color: var(--sub); font-size: 12px; }
     .examples button:hover { color: var(--brand); }
+    .search-control { flex-wrap: wrap; gap: 5px 10px; margin: 0 0 8px; font-size: 12px; color: var(--sub); line-height: 1.4; }
+    #tool { padding: 7px 10px; border: 1px solid var(--line); border-radius: 18px; font: inherit; font-weight: 550; background: var(--paper); color: var(--ink); }
+    #tool:has(option:checked:not([value=""])) { color: var(--brand); background: var(--pale); }
+    #tool-file { flex: 1 1 210px; min-width: 0; max-width: 100%; font: inherit; }
+    #tool-file::file-selector-button { border: 0; border-radius: 8px; padding: 8px; background: var(--chip); color: var(--ink); font: inherit; cursor: pointer; }
+    #search-disclosure { flex: 1 1 245px; }
     .input { display: flex; align-items: end; gap: 8px; padding: 8px 9px 8px 16px; border: 1px solid var(--line); border-radius: 17px; background: var(--paper); box-shadow: 0 2px 9px light-dark(#0a352609, #0002); }
     .input:focus-within { border-color: var(--brand); }
     textarea { min-width: 0; flex: 1; min-height: 36px; max-height: 112px; padding: 7px 0; border: none; outline: none; resize: none; background: transparent; color: var(--ink); font: inherit; line-height: 1.55; }
@@ -173,7 +184,8 @@
     }
 
     @media (pointer: coarse) {
-      .controls button, .send { min-height: 44px; min-width: 44px; }
+      .controls button, .send, #tool, #tool-file::file-selector-button { min-height: 44px; min-width: 44px; }
+      .sources a { padding-block: 8px; }
       .examples button { min-height: 35px; }
     }
   </style>
@@ -215,6 +227,20 @@
             <button type="button" data-prompt="Explain how sea otters keep warm in cold water in two short sentences.">Explain something</button>
           </div>
           <p id="notice" class="notice" hidden></p>
+          <div class="search-control row" id="search-control" hidden>
+            <label for="tool">Tool</label>
+            <select id="tool" aria-describedby="search-disclosure" autocomplete="off">
+              <option value="" selected>Off</option>
+              <option value="web_search">Web search</option>
+              <option value="read_result">Read top result</option>
+              <option value="calculate">Calculator</option>
+              <option value="search_document">Search file</option>
+              <option value="weather">Weather</option>
+              <option value="local_time">Local time</option>
+            </select>
+            <input id="tool-file" type="file" accept=".txt,.md,.csv,.json" aria-label="File to search" aria-describedby="search-disclosure" hidden>
+            <p id="search-disclosure" aria-live="polite" hidden></p>
+          </div>
           <div class="input">
             <textarea id="message" rows="1" placeholder="Message Rattle…" aria-label="Message Rattle" enterkeyhint="send" autocomplete="off"></textarea>
             <button id="send" class="send" type="submit" title="Send message" aria-label="Send message" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use id="send-icon" href="#arrow"/></svg></button>
@@ -265,6 +291,11 @@
   <template id="reply-template">
     <article>
       <h3 class="speaker row"><svg class="symbol" aria-hidden="true"><use href="#logo"/></svg>Rattle</h3>
+      <div class="sources" hidden>
+        <p></p>
+        <div class="tool-result" role="region" aria-label="Tool result" dir="auto" tabindex="0" hidden></div>
+        <ol hidden></ol>
+      </div>
       <p class="pending">Waiting for the engine…</p>
       <div class="answer" hidden></div>
       <p class="metrics" hidden></p>
@@ -345,6 +376,7 @@
     const ui = Object.fromEntries([
       "new-chat", "engine-toggle", "layout", "transcript", "messages", "empty", "composer",
       "examples", "notice", "message", "send", "send-icon", "engine", "engine-status", "rate",
+      "search-control", "tool", "tool-file", "search-disclosure",
       "spark", "spark-line", "usage", "cache", "cache-scope", "meter", "meter-label", "ticks", "scheduler", "announcement",
     ].map(id => [id, node(id)]));
     const fields = Array.from(ui.engine.querySelectorAll("[data-field]"), label => ({
@@ -385,13 +417,59 @@
       ui["engine-status"].classList.toggle("busy", busy);
     }
 
+    const webDisclosure = "A query derived from your current message may be sent to Tavily and Wikipedia.";
+    const cityDisclosure = "Enter a city, such as Kyoto, Japan. This Space sends the location to Open-Meteo.";
+    const tools = {
+      web_search: {hint: "Ask a factual question. " + webDisclosure, action: "Searching the web for", providers: ["Tavily", "Wikipedia"]},
+      read_result: {hint: "Enter search terms to read the top result. " + webDisclosure, action: "Looking up the top result for", providers: ["Tavily", "Wikipedia"]},
+      calculate: {hint: "Try arithmetic, unit conversions (12 mi to km) or date math (2024-02-28 + 1 day). Runs on this Space.", action: "Calculating", providers: ["Calculator"]},
+      search_document: {hint: "Enter keywords. Choose a UTF-8 .txt, .md, .csv or .json file up to 128 KiB. Each search sends its text only to this Space.", action: "Searching the file for", providers: ["Document"]},
+      weather: {hint: cityDisclosure, action: "Checking the weather in", providers: ["Open-Meteo"]},
+      local_time: {hint: cityDisclosure, action: "Checking local time in", providers: ["Open-Meteo"]},
+    };
+
+    function selectedTool() {
+      return !ui["search-control"].hidden && Object.hasOwn(tools, ui.tool.value) ? ui.tool.value : "";
+    }
+
+    function configureTool() {
+      const tool = selectedTool();
+      ui["tool-file"].value = "";
+      ui["tool-file"].hidden = tool !== "search_document";
+      ui["search-disclosure"].textContent = tools[tool]?.hint ?? "";
+      ui["search-disclosure"].hidden = !tool;
+      setNotice(hasUUID ? "" : secureContextNotice);
+      syncComposer();
+      scrollToLatest();
+    }
+
+    function fileNotice(file) {
+      if (!file || !/\.(txt|md|csv|json)$/i.test(file.name)) return "Choose a .txt, .md, .csv or .json file to search.";
+      if (file.size > 128 * 1024) return "Choose a file of 128 KiB or less.";
+      if (!file.size) return "Choose a file containing text.";
+      return "";
+    }
+
+    async function readDocument(file) {
+      try {
+        const bytes = await file.arrayBuffer();
+        const text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+        return text.trim() && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) ? text : "";
+      } catch {
+        return "";
+      }
+    }
+
     function syncComposer() {
       const busy = active !== null;
       const label = busy ? "Stop generating" : "Send message";
       ui.send.type = busy ? "button" : "submit";
       ui.send.setAttribute("aria-label", label);
       ui.send.title = label;
-      ui.send.disabled = !busy && (!hasUUID || !ui.message.value.trim());
+      const needsFile = selectedTool() === "search_document" && Boolean(fileNotice(ui["tool-file"].files[0]));
+      ui.send.disabled = !busy && (!hasUUID || !ui.message.value.trim() || needsFile);
+      ui.tool.disabled = busy;
+      ui["tool-file"].disabled = busy;
       ui["send-icon"].setAttribute("href", busy ? "#stop" : "#arrow");
       ui.message.readOnly = busy;
       ui.examples.hidden = ui.empty.hidden;
@@ -514,6 +592,7 @@
 
     function newChat() {
       if (active) abandon(active);
+      ui.tool.value = "";
       session = hasUUID ? crypto.randomUUID() : null;
       history = [];
       ui.messages.replaceChildren(ui.empty);
@@ -522,10 +601,9 @@
       following = true;
       ui.transcript.scrollTop = 0;
       resizeInput();
-      setNotice(hasUUID ? "" : secureContextNotice);
       setPhase("Idle");
       renderStats(null);
-      syncComposer();
+      configureTool();
       ui.announcement.textContent = "New chat started.";
       ui.message.focus({preventScroll: true});
     }
@@ -620,7 +698,76 @@
       root.replaceChildren(fragment);
     }
 
+    function sourceLinks(list, sources) {
+      list.hidden = true;
+      for (const [index, source] of sources.slice(0, 3).entries()) {
+        if (typeof source?.url !== "string" || !/^https:\/\/[^/]/i.test(source.url) ||
+            /[\s\\\x00-\x1f\x7f]/.test(source.url)) continue;
+        let url;
+        try { url = new URL(source.url); } catch { continue; }
+        if (url.protocol !== "https:" || url.username || url.password) continue;
+        const item = document.createElement("li");
+        // Never renumber later citations if we discard an unsafe link.
+        item.value = index + 1;
+        const link = document.createElement("a");
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const title = document.createElement("bdi");
+        title.textContent = typeof source.title === "string" && source.title.trim() || url.host;
+        link.append(title);
+        if (title.textContent !== url.host) {
+          const host = document.createElement("small");
+          host.textContent = url.host;
+          link.append(host);
+        }
+        item.append(link);
+        list.append(item);
+        list.hidden = false;
+      }
+    }
+
+    function handleSearch(request, frame) {
+      const tool = tools[request.tool];
+      if (!tool || request.searchEnded) throw new Error("Unexpected tool frame");
+      const {phase, provider, query, sources, result} = frame;
+      const summary = request.reply.querySelector(".sources");
+      let status;
+      if (phase === "planning") {
+        setPhase("Planning", true);
+        status = "Checking whether to use the selected tool…";
+      } else if (phase === "searching" && typeof query === "string") {
+        setPhase("Using tool", true);
+        status = `${tool.action} “${query}”…`;
+      } else {
+        if (phase === "skipped") {
+          status = "Answering without using the selected tool.";
+        } else if (phase === "sources" && tool.providers.includes(provider) &&
+                   typeof query === "string" && Array.isArray(sources)) {
+          const list = summary.querySelector("ol");
+          if (provider !== "Document" && provider !== "Calculator") sourceLinks(list, sources);
+          else list.hidden = true;
+          const output = summary.querySelector(".tool-result");
+          output.textContent = typeof result === "string" ? result : "";
+          output.hidden = !output.textContent;
+          const label = output.hidden ? (list.hidden ? "No links available" : "Sources") : "Tool result";
+          status = `${label} · ${provider} · “${query}”`;
+        } else {
+          throw new Error("Invalid tool frame");
+        }
+        request.searchEnded = true;
+        summary.querySelector("p").textContent = status;
+        summary.hidden = false;
+        setPhase("Waiting", true);
+      }
+      request.pending.textContent = request.searchEnded ? "Waiting for the model…" : status;
+      ui.announcement.textContent = status;
+      scrollToLatest();
+    }
+
     function handleFrame(request, frame) {
+      if (frame.type === "search") return handleSearch(request, frame);
+      request.searchEnded = true;
       if (typeof frame.text === "string") {
         request.text = frame.text;
         const visible = Boolean(frame.text.trim());
@@ -674,7 +821,7 @@
     function parseFrame(request, line) {
       if (!line.trim()) return;
       const frame = JSON.parse(line);
-      if (!frame || !["start", "update", "done", "error"].includes(frame.type)) throw new Error("Invalid stream frame");
+      if (!frame || !["search", "start", "update", "done", "error"].includes(frame.type)) throw new Error("Invalid stream frame");
       handleFrame(request, frame);
     }
 
@@ -709,6 +856,10 @@
     async function send() {
       const prompt = ui.message.value.trim();
       if (active || !prompt || !hasUUID) return;
+      const tool = selectedTool();
+      const file = tool === "search_document" ? ui["tool-file"].files[0] : null;
+      const fileError = tool === "search_document" && fileNotice(file);
+      if (fileError) return setNotice(fileError);
       const messages = [...history, {role: "user", content: prompt}];
       const characters = messages.reduce((total, message) => total + Array.from(message.content).length, 0);
       if (messages.length > MAX_MESSAGES || characters > MAX_CHARACTERS) {
@@ -722,6 +873,7 @@
       reply.setAttribute("aria-busy", "true");
       const request = {
         id: crypto.randomUUID(), controller: new AbortController(), prompt, question, reply,
+        tool,
         pending: reply.querySelector(".pending"), answer: reply.querySelector(".answer"),
         metrics: reply.querySelector(".metrics"), stats: {}, samples: [],
       };
@@ -741,9 +893,14 @@
 
       try {
         request.sentAt = performance.now();
-        const response = await submitTurn(request, {
-          messages, id: request.id, session, max_tokens: MAX_OUTPUT_TOKENS,
-        });
+        const body = {messages, id: request.id, session, max_tokens: MAX_OUTPUT_TOKENS};
+        if (tool) body.tool = tool;
+        if (file) {
+          body.document = await readDocument(file);
+          if (active !== request) return;
+          if (!body.document) return protocolFailure(request, "Choose a readable file containing plain UTF-8 text.");
+        }
+        const response = await submitTurn(request, body);
         if (active !== request) return;
         if (!response.ok) {
           const notice = await responseNotice(response);
@@ -758,6 +915,11 @@
     }
 
     ui["engine-toggle"].addEventListener("click", () => toggleEngine(ui.engine.hidden));
+    ui.tool.addEventListener("change", configureTool);
+    ui["tool-file"].addEventListener("change", () => {
+      setNotice(fileNotice(ui["tool-file"].files[0]));
+      syncComposer();
+    });
     ui["new-chat"].addEventListener("click", newChat);
     ui.transcript.addEventListener("scroll", () => {
       following = ui.transcript.scrollHeight - ui.transcript.scrollTop - ui.transcript.clientHeight < 80;
@@ -790,8 +952,8 @@
     });
 
     toggleEngine(!matchMedia("(max-width: 720px)").matches);
-    setNotice(hasUUID ? "" : secureContextNotice);
-    syncComposer();
+    ui.tool.value = "";
+    configureTool();
   </script>
 </body>
 </html>

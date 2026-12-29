@@ -71,8 +71,23 @@ def install(directory):
     return binary
 
 
-def validate(body):
-    if not isinstance(body, dict) or set(body) != {"id", "session", "messages", "max_tokens"}:
+MAX_DOCUMENT = 128 * 1024
+
+
+def validate(body, *, tools=()):
+    keys = {"id", "session", "messages", "max_tokens"}
+    if isinstance(body, dict) and "tool" in body:
+        tool = body["tool"]
+        if not isinstance(tool, str) or tool not in tools:
+            raise ValueError("Choose a supported tool.")
+        keys.add("tool")
+        if tool == "search_document":
+            text = body.get("document")
+            if (not isinstance(text, str) or not text.strip() or "\0" in text
+                    or len(text.encode("utf-8")) > MAX_DOCUMENT):
+                raise ValueError("Choose a nonempty UTF-8 text file up to 128 KiB.")
+            keys.add("document")
+    if not isinstance(body, dict) or set(body) != keys:
         raise ValueError("Invalid chat request.")
     for key in ("id", "session"):
         if not isinstance(body[key], str) or not KEY.fullmatch(body[key]):
@@ -181,7 +196,9 @@ class Lane:
             raise RuntimeError("Invalid scheduler plan")
         return ticket, (start, pages, data[n:])
 
-    def generate(self, session, prompt, limit, stop, emit):
+    def generate(self, session, prompt, limit, stop, emit, *, worker=None, intermediate=False):
+        if intermediate and self.kv_bytes is not None:
+            raise ValueError("Planning requires an isolated cold turn")
         self.serial += 1
         rid = self.serial
         cold = self.kv_bytes is None
@@ -230,7 +247,7 @@ class Lane:
                     prefix = row[0]
                     emit(dict(type="start", prompt_tokens=len(prompt), cached_tokens=prefix,
                               stats=self.live_stats(self.stats())))
-                    stream = self.worker(None if cold else str(self.file), row)
+                    stream = (worker or self.worker)(None if cold else str(self.file), row)
                 token = 0  # A cancelled ticket can be acknowledged without publishing the worker result.
                 if not stop.is_set():
                     try:
@@ -272,7 +289,9 @@ class Lane:
                 except Exception as exc:
                     finalization_error = exc
             # A Stop can win during the terminal acknowledgement, export or worker teardown.
-            if stop._finish():
+            # The same public Stop signal also covers lookup and answer generation.
+            cancelled = stop.is_set() if intermediate else stop._finish()
+            if cancelled:
                 reason = "cancelled"
             elif finalization_error is not None:
                 raise finalization_error
