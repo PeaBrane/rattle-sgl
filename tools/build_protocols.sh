@@ -8,7 +8,7 @@ prepare "$1" "$2"
 shift 2
 targets=()
 for name in "$@"; do
-    case $name in pd|hicache|spec|route|ranks|delta|dsa) ;; *) die "unknown protocol: $name";; esac
+    case $name in pd|hicache|spec|route|ranks|delta|dsa|agent) ;; *) die "unknown protocol: $name";; esac
     lane="$workspace/pilot/$name"
     mkdir "$lane"
     cmp "$repo/protocols/$name/BUILD.bazel" "$package/BUILD.bazel"
@@ -63,4 +63,12 @@ if [[ ${RATTLE_ROUTE_CONTROL:-0} == 1 ]]; then
         '    !active && epoch == retired_epoch' \
         coherence-reclaim returns-clause-exact '' '' //pilot/route:sgl
     (cd "$package" && sha256sum --check --quiet "$out/route.inputs.sha256")
+fi
+if [[ ${RATTLE_AGENT_CONTROL:-0} == 1 ]]; then
+    package="$workspace/pilot/agent"
+    check_rejection late_epoch turn \
+        '    if epoch != t.epoch { return false; }' \
+        '    if epoch > t.epoch { return false; }' \
+        turn-step returns-clause-fenced '' '' //pilot/agent:sgl
+    (cd "$package" && sha256sum --check --quiet "$out/agent.inputs.sha256")
 fi

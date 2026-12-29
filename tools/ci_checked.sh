@@ -77,8 +77,8 @@ fi
 (cd "$out/checked" && sha256sum --check outputs.sha256)
 binary=$out/checked/sgl
 
-if ! RATTLE_ROUTE_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" \
-    route pd hicache spec ranks delta dsa; then
+if ! RATTLE_ROUTE_CONTROL=1 RATTLE_AGENT_CONTROL=1 tools/build_protocols.sh "$upstream" "$out/protocols" \
+    route pd hicache spec ranks delta dsa agent; then
     for log in "$out/protocols/"*.log; do
         if [[ -f $log ]]; then proof_failure "$log"; fi
     done
@@ -107,6 +107,7 @@ run_case() {
 
 run_case unit -m unittest tests.test_compute_worker tests.test_split_peer tests.native_bench tests.engine_resources tests.scale
 run_case route-index -m protocols.route.test_index "$route"
+run_case agent-turn protocols/agent/test_turn.py "$out/protocols/agent"
 run_case spec-batch -m tests.spec_batch "$binary" "$out/protocols/spec"
 run_case delta-guard -m tests.delta_guard_smoke "$out/protocols/delta"
 run_case crtc -m tests.crtc "$route"

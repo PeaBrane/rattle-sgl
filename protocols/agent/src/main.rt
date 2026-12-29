@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod turn;
+
+use std::io::{stdin, stdout, Read, Write};
+
+fn decimal(s: &str) -> Option<u8> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    s.parse().ok()
+}
+
+fn parse(line: &[u8]) -> Option<(u8, u8, u8)> {
+    let mut words = std::str::from_utf8(line).ok()?.split(' ');
+    let epoch = decimal(words.next()?)?;
+    let op = decimal(words.next()?)?;
+    let value = decimal(words.next()?)?;
+    if words.next().is_some() { return None; }
+    Some((epoch, op, value))
+}
+
+// Private LF-delimited pipe. Drain a malformed frame before replying once,
+// so an oversized line cannot smuggle a second command into its suffix.
+fn main() {
+    let mut state = turn::idle(1);
+    let mut out = stdout().lock();
+    let mut line = [0u8; 32];
+    let mut used = 0;
+    for byte in stdin().lock().bytes() {
+        let byte = byte.unwrap();
+        if byte != b'\n' {
+            if used < line.len() { line[used] = byte; }
+            used = (used + 1).min(line.len() + 1);
+            continue;
+        }
+        let accepted = match line.get(..used).and_then(parse) {
+            Some((epoch, op, value)) => turn::step(&mut state, epoch, op, value),
+            None => false,
+        };
+        writeln!(out, "{} {} {}", accepted as u8, state.epoch, state.phase).unwrap();
+        out.flush().unwrap();
+        used = 0;
+    }
+}
