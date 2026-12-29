@@ -15,7 +15,7 @@ DESCRIPTION = (
 )
 
 _NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-_CONVERSION = re.compile(rf"([+-]?{_NUMBER}) *([a-z°/]+) +to +([a-z°/]+)", re.ASCII | re.I)
+_CONVERSION = re.compile(rf"([+-]?{_NUMBER}) *([a-z°/]+) +(?:to|in) +([a-z°/]+)", re.ASCII | re.I)
 _ISO_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 _DATE_START = re.compile(_ISO_DATE)
 _DATE_DIFFERENCE = re.compile(rf"({_ISO_DATE}) *- *({_ISO_DATE})")
@@ -41,6 +41,18 @@ _UNIT_GROUPS = (
     {"ms": "0.001", "s": "1", "min": "60", "h": "3600", "day": "86400", "days": "86400"},
     {"m/s": "3.6", "km/h": "1", "mph": "1.609344", "kn": "1.852"},
 )
+_ALIASES = {
+    alias: unit
+    for unit, aliases in {
+        "mi": "mile miles", "km": "kilometer kilometers kilometre kilometres",
+        "m": "meter meters metre metres", "ft": "foot feet", "in": "inch inches",
+        "cm": "centimeter centimeters centimetre centimetres", "yd": "yard yards",
+        "kg": "kilogram kilograms", "lb": "pound pounds lbs", "oz": "ounce ounces",
+        "h": "hour hours hr hrs", "min": "minute minutes", "s": "second seconds",
+        "c": "celsius", "f": "fahrenheit", "k": "kelvin",
+    }.items()
+    for alias in aliases.split()
+}
 _UNIT_LABELS = {
     "ml": "mL", "l": "L", "tsp": "US tsp", "tbsp": "US tbsp", "floz": "US fl oz",
     "cup": "US cup", "pt": "US pt", "qt": "US qt", "gal": "US gal",
@@ -79,7 +91,7 @@ def _expression(node: ast.expr, source: str, context: Context, depth: int = 0) -
 
 def _convert(raw: str, source: str, target: str, context: Context) -> str:
     value = context.create_decimal(raw)
-    source, target = source.lower(), target.lower()
+    source, target = (_ALIASES.get(unit, unit) for unit in (source.lower(), target.lower()))
     from_temp, to_temp = source.removeprefix("°"), target.removeprefix("°")
     if from_temp in _TEMPERATURES and to_temp in _TEMPERATURES:
         if from_temp != to_temp:

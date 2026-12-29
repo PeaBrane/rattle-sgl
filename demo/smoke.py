@@ -251,7 +251,7 @@ if __name__ == "__main__":
         from huggingface_hub import HfApi, get_token
 
         api = HfApi()
-        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (80 if hybrid else 135):
+        if api.whoami()["isPro"] or api.get_zero_gpu_quota().remaining < (70 if hybrid else 135):
             raise SystemExit("Requires sufficient included free quota")
         headers["X-HF-Authorization"] = "Bearer " + get_token()
     if args.mode == "auto":

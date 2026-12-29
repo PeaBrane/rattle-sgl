@@ -31,6 +31,10 @@ class Calculate(TestCase):
     def test_common_unit_and_temperature_conversions(self):
         cases = {
             "12 mi to km": "19.312128 km",
+            "1.609344 km in miles": "1 mi",
+            "2 kilometres to meters": "2000 m",
+            "24 in in feet": "2 ft",
+            "68 Fahrenheit in Celsius": "20 °C",
             "5ft to in": "60 in",
             "16 oz to lb": "1 lb",
             "1 gal to cup": "16 US cup",
@@ -66,7 +70,7 @@ class Calculate(TestCase):
             "[1] * 2", "1j", "0xff", "1_000", "True + 1", "2//3", "2...3",
             "1/0", "0**-1", "(-2)**0.5", "2**99999999", "9**9**9",
             "1e99999999999999", "1e-99999999999999", "+".join(["1"] * 22),
-            "12 mi to kg", "3 C to km", "1 NaN to m",
+            "12 mi to kg", "3 C to km", "1 NaN to m", "2 miles in hours", "1 mile in km extra",
             "2023-02-29 + 1 day", "2024-01-01 + 12345678", "0001-01-01 - 1",
             "9999-12-31 + 1 day", "2024-02-29 + 1 year",
         )

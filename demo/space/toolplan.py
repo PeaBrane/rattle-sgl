@@ -13,19 +13,20 @@ else:
     import weather
 
 
-PROMPT = """Choose tools for the latest message. Output only a JSON array of zero to four
-[tool, query] string pairs. Return [] for ordinary chat, writing, questions you can answer
-without tools or requests needing private context. No commentary. No private data.
-Choose all independent calls needed. Never invent arguments or repeat calls.
-calculate: decimal arithmetic, dates or units, e.g. "19 * 24", "12 mi to km", "2028-02-28 + 1 day".
-local_time: local clock. weather: current conditions and two-day forecast. Use a city name.
-currency: amount and ISO codes, e.g. "350 EUR to USD".
-taxi: standard daytime Tokyo taxi estimate only. Give Tokyo, distance in km and target currency,
-e.g. "Tokyo 5 km EUR". It includes conversion. No other call needed for the fare.
-web_search: short public search terms. read_result: read a page by search terms.
-Use at most one web_search OR read_result. Never give a URL.
-Example for time and weather in Paris plus miles to km:
-[["local_time","Paris"],["weather","Paris"],["calculate","3 mi to km"]]"""
+PROMPT = """Route the latest user message to functions. Finish a JSON array, one pair of strings per operation.
+Format [["name","input"],["name","input"]]. No Markdown, no explanation. For normal conversation return [].
+Use each independent operation required, up to 4 calls. Do not disclose private data.
+Allowed function names and example inputs:
+local_time = Paris
+weather = Paris
+calculate = 243 * 79
+currency = 350 EUR to GBP
+taxi = Tokyo 7 km EUR  (standard Tokyo taxi estimate in target currency, conversion included)
+web_search = latest public information
+read_result = public search terms
+Never supply URLs. Choose at most one of web_search or read_result.
+Example: Time and weather in Madrid, and convert 12 mi to km.
+Output: [["local_time","Madrid"],["weather","Madrid"],["calculate","12 mi to km"]]"""
 
 WEB = ("web_search", "read_result")
 CITY = ("local_time", "weather")
@@ -34,6 +35,28 @@ UNSAFE = re.compile(
     r"@|://|\b(?:password|passphrase|secret|bearer|api[ _-]?key|access[ _-]?token)\b"
     r"|\b(?:sk-|hf_|ghp_|tvly-)[\w-]{5,}|(?:\d[ .()-]?){10}", re.I
 )
+
+
+# These shortcuts can only remove tool access. All actual calls need a validated plan.
+_NO_TOOLS = re.compile(
+    r"\b(?:no (?:tools?|web|search|browsing|internet)|(?:don't|don’t|do not|never) "
+    r"(?:search|browse|look (?:it |this )?up|use (?:any |the )?(?:tools?|web|internet)))\b", re.I
+)
+_WRITING = re.compile(
+    r"(?:(?:can|could|would|will) you )?(?:please )?"
+    r"(?:write|rewrite|translate|compose|brainstorm|draft|paraphrase|proofread|rephrase|edit)\b", re.I
+)
+_LOOKUP = re.compile(
+    r"\b(?:search|sources?|citations?|cite|look up|research|current|latest|forecast|weather|"
+    r"local time|calculate|convert|exchange rate)\b", re.I
+)
+
+
+def direct_only(message):
+    text = " ".join(normalize("NFKC", message).split())
+    if _NO_TOOLS.search(text) or re.fullmatch(r"(?:hi|hello|hey|thanks|thank you)[!. ]*", text, re.I):
+        return True
+    return bool(_WRITING.match(text) and not _LOOKUP.search(text))
 
 
 class InvalidTurn(Exception):
@@ -52,28 +75,27 @@ class Call:
 
 def parse(text, reason, latest):
     # Pairs keep the grammar small and cannot contain duplicate object keys.
-    error = "Invalid tool plan. Try a simpler question or choose a tool."
     if reason != "stop" or len(text) > 2048:
-        raise InvalidTurn(error)
+        raise InvalidTurn("The tool plan was cut short. Try fewer tasks.")
     try:
         rows = json.loads(text)
     except (ValueError, RecursionError):
-        raise InvalidTurn(error) from None
+        raise InvalidTurn("Auto returned malformed JSON. Choose a tool or try again.") from None
     if not isinstance(rows, list) or len(rows) > 4:
-        raise InvalidTurn(error)
+        raise InvalidTurn("Auto needs a list of up to four calls. Try fewer tasks.")
     calls = []
     seen = set()
     web = False
     for row in rows:
         if not isinstance(row, list) or len(row) != 2 or not all(isinstance(s, str) for s in row):
-            raise InvalidTurn(error)
+            raise InvalidTurn("Malformed tool call. Ask for one task or choose a tool.")
         name, raw = row
         query = normalize("NFKC", raw).strip()
         if not 1 <= len(query) <= 200 or not query.isprintable() or "<" in query or ">" in query:
-            raise InvalidTurn(error)
+            raise InvalidTurn("Tool inputs must be short, printable text.")
         key = name, " ".join(query.casefold().split())
         if key in seen:
-            raise InvalidTurn(error)
+            raise InvalidTurn("Auto repeated a call. Try asking for each item once.")
         seen.add(key)
         if name in WEB + CITY and (UNSAFE.search(query) or UNSAFE.search(normalize("NFKC", latest))):
             raise InvalidTurn("External lookup blocked. Remove sensitive details or turn tools off.")
@@ -85,12 +107,20 @@ def parse(text, reason, latest):
                 weather.validate(query)
             elif name in RATES:
                 rates.validate(name, query)
-            elif name in WEB and not web:
+            elif name in WEB:
+                if web:
+                    raise InvalidTurn("Choose only one web search or page read per question.")
                 web = True
             else:
-                raise InvalidTurn(error)
+                raise InvalidTurn("Auto requested an unsupported tool. Choose a tool instead.")
         except ValueError:
-            raise InvalidTurn(error) from None
+            if name == "calculate":
+                raise InvalidTurn("I couldn’t verify the calculation. Try a specific expression or conversion.") from None
+            if name in CITY:
+                raise InvalidTurn("Please give the city name, optionally followed by the country.") from None
+            if name == "taxi":
+                raise InvalidTurn("Taxi estimates cover Tokyo’s 23 wards and journeys up to 20 km.") from None
+            raise InvalidTurn("For currency conversion, give an amount and two currencies.") from None
         calls.append(Call(name, query, value))
     return calls
 

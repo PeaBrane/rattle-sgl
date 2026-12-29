@@ -32,7 +32,10 @@ Off survives New chat on the same page. Reloading restores Auto.
    unavailable items. It answers once. It cannot use a result to start
    another call. An empty plan goes straight to the original conversation.
 
-There are two model passes in Auto. The tool picker also lets you choose
+Auto normally uses two model passes. For common English greetings, writing
+requests without a lookup and phrases such as “do not use tools”, the server
+skips planning and answers directly. These shortcuts can miss other phrasings.
+Use **Off** to guarantee no tools. The tool picker also lets you choose
 one function explicitly. In that mode, the Space prefills the opening XML
 tags and requires the model to generate the argument and closing tags.
 File search always requires an explicit selection. HTTP clients opt into
@@ -63,7 +66,7 @@ adapt Open-Meteo data and [GeoNames](https://www.geonames.org/) locations under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 A malformed or truncated plan cannot start a lookup. The adapter restarts the
-worker at most once in a 40-second grant with fresh model state. The private
+worker at most once in a 35-second grant with fresh model state. The private
 socket carries the new prefill plan. Auto screens some common sensitive
 patterns before web and city lookups. This filter can miss private information.
 Never send secrets. Verify citations, city matches and estimates against the
@@ -119,7 +122,7 @@ is a comparison against another engine.
 
 The hosted app requires ZeroGPU mode. It has no owner inference API key,
 Modal route, payment automation or hardware upgrade. Nemotron requests
-40 seconds at xlarge, which uses quota at twice the standard rate.
+35 seconds at xlarge, which uses quota at twice the standard rate.
 Lite requests 15 seconds at standard size. [Free quotas](https://huggingface.co/docs/hub/spaces-zerogpu)
 and available hardware constrain service. Authenticated visitors are subject
 to their own plan. On exhaustion the UI displays the error and preserves

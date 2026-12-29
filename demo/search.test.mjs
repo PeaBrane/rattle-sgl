@@ -205,6 +205,22 @@ test("Auto folds mixed outputs and safe sources into one summary that flags part
   assert.equal(next.reply.querySelector(".tool-batch").children.length, 3);
 });
 
+test("Auto groups repeated tools while retaining distinct results for each city", async () => {
+  const {nodes, ask} = page();
+  const turn = await ask("What time is it in Denver and London?");
+  const calls = ["Denver", "London"].map(query => ({tool: "local_time", query}));
+  await turn.push(planning, {...batch, calls});
+  assert.equal(nodes.announcement.textContent.match(/local time/gi).length, 1);
+  const rows = calls.map((call, i) => ({...call, provider: "Open-Meteo", sources: [],
+    result: ["Denver 07:30 AM", "London 02:30 PM"][i]}));
+  await turn.push({...results, results: rows}, start, done);
+  await turn.finished;
+  const details = turn.reply.querySelector(".tool-batch");
+  assert.equal(details.querySelector("summary").textContent, "Local time");
+  assert.deepEqual(details.children.map(row => row.querySelector(".tool-result").textContent),
+    rows.map(row => row.result));
+});
+
 test("Auto refuses unexpected tools, extra calls and unpaired or out-of-order results", async () => {
   for (const frames of [
     [{...batch, calls: [{tool: "search_document", query: "private"}]}],

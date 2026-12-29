@@ -70,6 +70,17 @@ class Envelope(TestCase):
         self.assertNotIn("Previous", prompt)
         self.assertIn(body["messages"][-1]["content"], prompt)
 
+    def test_auto_avoids_unrequested_search_for_writing_and_respects_no_tools(self):
+        for prompt in ("Write a haiku about the ocean.", "Could you please translate this text?",
+                       "Hello!", "Tell me the local time, but don’t use tools.",
+                       "Please rewrite this with citations. No web search."):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(toolplan.direct_only(prompt))
+        for prompt in ("Write a report with sources", "Hi, what is the weather in Paris?",
+                       "Draft a note about the current exchange rate.", "Find an ocean haiku"):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(toolplan.direct_only(prompt))
+
     def test_auto_plan_rejects_invalid_or_sensitive_operations(self):
         chat.validate(dict(request(), tool="auto"), tools=webtool.MODES)
         with self.assertRaises(ValueError):
@@ -225,6 +236,19 @@ class RealLane(TestCase):
             self.assertIsNone(self.lane.proc)
             self.prompts.clear()
             self.retired.clear()
+
+    def test_distance_is_not_money_and_invalid_fare_holds_back_city_lookups(self):
+        self.body["tool"] = "auto"
+        self.body["messages"][-1]["content"] = (
+            "What time is it in Tokyo, what’s the weather there, and about how much is a 10 km taxi ride in USD?"
+        )
+        # Replay the 30B planner's original response, including its well-formed but invalid last call.
+        self.plan = '[["local_time","Tokyo"],["weather","Tokyo"],["calculate","10 km to USD (taxi fare)"]]'
+        with patch.object(toolplan.weather, "batch") as cities, self.assertRaises(webtool.InvalidTurn):
+            self.drive()
+        cities.assert_not_called()
+        self.assertEqual(self.retired, [0])
+        self.assertIsNone(self.lane.proc)
 
     def test_auto_mixed_concurrent_results_are_ordered_and_consumed(self):
         self.body["tool"] = "auto"

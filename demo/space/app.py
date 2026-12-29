@@ -20,6 +20,7 @@ import uvicorn
 import lookup
 import webtool
 from chat import KEY, Lane, MAX_DOCUMENT, MAX_PROMPT, PAGES, WIDTH, StopSignal, TurnResponse, install, validate
+from toolplan import direct_only
 
 if not spaces.zero.zerogpu_mode_enabled():
     raise RuntimeError("Free ZeroGPU is required")
@@ -112,7 +113,7 @@ def hybrid_forward(row):
         row = yield token
 
 
-@spaces.GPU(**({"size": "xlarge", "duration": 40} if HYBRID else {"duration": 15}))
+@spaces.GPU(**({"size": "xlarge", "duration": 35} if HYBRID else {"duration": 15}))
 def gpu_steps(address, filename, row):
     worker = webtool.cold_batches(hybrid_forward, row) if HYBRID else forward(filename, row)
     with socket.socket(socket.AF_UNIX) as peer, closing(worker) as model:
@@ -266,6 +267,8 @@ async def chat(request: Request):
         raise HTTPException(400, str(exc)) from None
     if running:
         raise HTTPException(429, "Rattle is serving another turn. Please try again shortly.")
+    if body.get("tool") == "auto" and direct_only(body["messages"][-1]["content"]):
+        del body["tool"]
     tokens = webtool.prompt_ids(TOKENIZER, body["messages"], tool=body.get("tool"))
     if len(tokens) > MAX_PROMPT:
         raise HTTPException(413, "This chat exceeds 1,024 tokens. Shorten it or start a new chat.")

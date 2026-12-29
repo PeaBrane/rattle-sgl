@@ -784,7 +784,7 @@
         }
         return row;
       });
-      const status = labels.join(" · ");
+      const status = [...new Set(labels)].join(" · ");
       details.querySelector("summary").textContent = status;
       details.append(...rows);
       details.hidden = false;
@@ -808,14 +808,14 @@
         }
         request.calls = calls;
         setPhase("Using tools", true);
-        const labels = calls.map(call => autoLabels[call.tool].toLowerCase());
+        const labels = new Set(calls.map(call => autoLabels[call.tool].toLowerCase()));
         status = `Checking ${new Intl.ListFormat("en").format(labels)}…`;
       } else if (!auto && phase === "searching" && typeof query === "string") {
         setPhase("Using tool", true);
         status = `${tool.action} “${query}”…`;
       } else {
         if (auto && phase === "direct" && request.planning && !request.calls) {
-          status = "Waiting for Rattle’s reply.";
+          status = "Thinking…";
         } else if (auto && phase === "results") {
           status = showBatch(request, frame.results);
         } else if (!auto && phase === "sources") {
@@ -826,9 +826,14 @@
         request.searchEnded = true;
         setPhase("Waiting", true);
       }
-      request.pending.textContent = request.searchEnded ? "Waiting for the model…" : status;
+      request.pending.textContent = request.searchEnded ? replyStatus(request) : status;
       ui.announcement.textContent = status;
       scrollToLatest();
+    }
+
+    function replyStatus(request) {
+      if (request.tool !== "auto") return "Waiting for the model…";
+      return request.calls ? "Putting it together…" : "Thinking…";
     }
 
     function handleFrame(request, frame) {
@@ -865,7 +870,7 @@
       const waiting = request.stats.waiting > 0 && request.stats.active === 0;
       const generating = !waiting && frame.type === "update";
       setPhase(generating ? "Generating" : "Waiting", true);
-      request.pending.textContent = generating ? "Generating…" : "Waiting for the model…";
+      request.pending.textContent = generating ? "Generating…" : replyStatus(request);
       renderReplyMetrics(request);
       scrollToLatest();
     }
