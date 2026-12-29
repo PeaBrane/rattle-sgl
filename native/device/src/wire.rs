@@ -105,7 +105,12 @@ struct Page {
     written: bool,
 }
 
-fn read_rows(r: &mut impl Read, layout: Layout, count: usize) -> DeviceResult<Vec<Row>> {
+fn read_rows(
+    r: &mut impl Read,
+    layout: Layout,
+    count: usize,
+    mut slots: Option<&mut Vec<u32>>,
+) -> DeviceResult<Vec<Row>> {
     let mut rows = Vec::with_capacity(count);
     let mut ids = Identities::default();
     let mut access = vec![Page::default(); layout.pages];
@@ -149,15 +154,77 @@ fn read_rows(r: &mut impl Read, layout: Layout, count: usize) -> DeviceResult<Ve
             }
             tokens.push(token);
         }
-        rows.push(Row {
+        let row = Row {
             rid,
             ticket,
             start,
             pages,
             tokens,
-        });
+        };
+        if let Some(slots) = slots.as_deref_mut() {
+            for pos in start..end {
+                let slot = word(r)?;
+                if slot as usize != row.slot(layout.width, pos) {
+                    return Err(Protocol("incorrect physical input slot"));
+                }
+                slots.push(slot);
+            }
+        }
+        rows.push(row);
     }
     Ok(rows)
+}
+
+/// One SGL3 batch validated against its negotiated layout. Only the wire
+/// decoder constructs this value. The host still owns cross-batch exclusion
+/// and prefix validity. The backend may not retain borrowed slices.
+pub struct Dispatch {
+    layout: Layout,
+    pub(super) rows: Vec<Row>,
+    slots: Vec<u32>,
+    graph_bucket: usize,
+}
+
+impl Dispatch {
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+
+    pub fn graph_bucket(&self) -> usize {
+        self.graph_bucket
+    }
+}
+
+pub(super) fn read_dispatch(r: &mut impl Read, layout: Layout) -> DeviceResult<Dispatch> {
+    let count = word(r)? as usize;
+    if !(1..=layout.limit).contains(&count) {
+        return Err(Protocol("invalid device batch count"));
+    }
+    let graph_bucket = word(r)? as usize;
+    let mut slots = Vec::new();
+    let rows = read_rows(r, layout, count, Some(&mut slots))?;
+    let expected = if rows.iter().all(|row| row.tokens.len() == 1) {
+        count
+    } else {
+        0
+    };
+    if graph_bucket != expected {
+        return Err(Protocol("incorrect graph bucket"));
+    }
+    Ok(Dispatch {
+        layout,
+        rows,
+        slots,
+        graph_bucket,
+    })
 }
 
 // Translate only the exact granted suffix of a logical span. Adjacent
@@ -178,22 +245,27 @@ fn reply(out: &mut Vec<u8>, rid: u64, ticket: u64, token: u32, eos: bool) {
     out.extend_from_slice(&u32::from(eos).to_le_bytes());
 }
 
-fn predictions(
-    backend: &dyn Backend,
-    device: usize,
-    rows: &[Row],
-    widths: &[usize],
-) -> DeviceResult<Vec<u32>> {
-    let tokens = backend
-        .forward(device, rows, widths)
-        .map_err(Error::Backend)?;
-    if tokens.len() != rows.len() + widths.iter().sum::<usize>() {
+fn validate_predictions(tokens: &[u32], count: usize) -> DeviceResult<()> {
+    if tokens.len() != count {
         return Err(Protocol("wrong prediction count"));
     }
     if tokens.iter().any(|&t| t >= VOCAB) {
         return Err(Protocol("prediction outside device vocabulary"));
     }
-    Ok(tokens)
+    Ok(())
+}
+
+pub(super) fn forward_reply(
+    out: &mut Vec<u8>,
+    backend: &dyn Backend,
+    rows: &[Row],
+    tokens: Vec<u32>,
+) -> DeviceResult<()> {
+    validate_predictions(&tokens, rows.len())?;
+    for (row, token) in rows.iter().zip(tokens) {
+        reply(out, row.rid, row.ticket, token, backend.eos(token));
+    }
+    Ok(())
 }
 
 struct Pending {
@@ -234,7 +306,8 @@ impl Spec {
             }
             self.serial = row.ticket;
         }
-        let tokens = predictions(backend, 0, &rows, widths)?;
+        let tokens = backend.forward(0, &rows, widths).map_err(Error::Backend)?;
+        validate_predictions(&tokens, rows.len() + widths.iter().sum::<usize>())?;
         let mut pos = 0;
         for (row, &draft) in rows.into_iter().zip(widths) {
             out.extend_from_slice(&row.rid.to_le_bytes());
@@ -366,7 +439,7 @@ impl Lane {
                     for w in &mut widths[..count] {
                         *w = word(&mut r)? as usize;
                     }
-                    let rows = read_rows(&mut r, layout, count)?;
+                    let rows = read_rows(&mut r, layout, count, None)?;
                     spec.forward(backend, rows, &widths[..count], &mut out)?;
                 }
                 Self::Tier { restore } => {
@@ -377,19 +450,19 @@ impl Lane {
                     backend.tier(restore, &pages).map_err(Error::Backend)?;
                 }
                 Self::Forward(device) => {
-                    let rows = read_rows(&mut r, layout, count)?;
+                    let rows = read_rows(&mut r, layout, count, None)?;
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
                     let widths = &[0; crate::MAX_BATCH][..count];
-                    let tokens = predictions(backend, device, &rows, widths)?;
-                    for (row, token) in rows.iter().zip(tokens) {
-                        reply(&mut out, row.rid, row.ticket, token, backend.eos(token));
-                    }
+                    let tokens = backend
+                        .forward(device, &rows, widths)
+                        .map_err(Error::Backend)?;
+                    forward_reply(&mut out, backend, &rows, tokens)?;
                 }
                 Self::Copy(source) => {
                     let mut spans = Vec::new();
-                    for row in read_rows(&mut r, layout, count)? {
+                    for row in read_rows(&mut r, layout, count, None)? {
                         ranges(&row, layout.width, row.start, &mut spans);
                         reply(&mut out, row.rid, row.ticket, 0, false);
                     }

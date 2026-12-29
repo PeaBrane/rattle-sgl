@@ -1,14 +1,16 @@
 //! A single-use device process. No request policy lives in the model plugin.
+#[cfg(feature = "native-gpu")]
+mod forward;
 #[cfg(feature = "gpu")]
 mod gpu;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(feature = "gpu", feature = "native-gpu", test))]
 mod pack;
 
 use sgl_device::{Backend, Layout, Mock, Mode};
 use std::{collections::BTreeMap, net::SocketAddr, process::ExitCode};
 
 const USAGE: &str =
-    "usage: sgl-executor --model mock|DIRECTORY [--mode compute|tier|spec|pd|peer|prefill|decode] [--port PORT]
+    "usage: sgl-executor --model mock|DIRECTORY [--backend native] [--mode compute|pipeline|tier|spec|pd|peer|prefill|decode] [--port PORT]
     peer and prefill (trusted private network): --peer-listen IP:PORT [--peer HOSTPORT=IP:PORT]...
     prefill also requires --decode-port TRANSFER_PORT";
 
@@ -40,6 +42,7 @@ impl Peers {
 
 enum Worker {
     Local(Mode),
+    Pipeline,
     Decode,
     Peer(SocketAddr, BTreeMap<u16, SocketAddr>, Option<u16>),
 }
@@ -53,6 +56,7 @@ impl Worker {
             }
             (_, None, None) if donors.is_empty() => match name {
                 "compute" => Ok(Self::Local(Mode::Compute)),
+                "pipeline" => Ok(Self::Pipeline),
                 "tier" => Ok(Self::Local(Mode::Tier)),
                 "spec" => Ok(Self::Local(Mode::Spec)),
                 "pd" => Ok(Self::Local(Mode::Pd)),
@@ -63,10 +67,11 @@ impl Worker {
         }
     }
 
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(any(feature = "gpu", feature = "native-gpu", test))]
     fn mode(&self) -> Mode {
         match self {
             Self::Local(mode) => *mode,
+            Self::Pipeline => Mode::Compute,
             Self::Decode | Self::Peer(..) => Mode::Tier,
         }
     }
@@ -78,6 +83,7 @@ impl Worker {
     ) -> Result<(), String> {
         match self {
             Self::Local(mode) => sgl_device::serve(mode, port, factory),
+            Self::Pipeline => sgl_device::serve_pipeline(port, factory),
             Self::Decode => sgl_device::serve_decode(port, factory),
             Self::Peer(listen, donors, None) => {
                 sgl_device::serve_peer(port, listen, donors, factory)
@@ -94,12 +100,14 @@ fn run() -> Result<(), String> {
     let mut mode = None;
     let mut port = 0;
     let mut model = None;
+    let mut native = false;
     let mut decode = None;
     let mut peers = Peers::default();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
-            "--model" if !value.is_empty() => model = Some(value),
+            "--model" if !value.is_empty() && model.is_none() => model = Some(value),
+            "--backend" if !native && value == "native" => native = true,
             "--port" => port = value.parse().map_err(|_| USAGE)?,
             "--peer-listen" if peers.listen.is_none() => peers.listen = Some(address(&value)?),
             "--peer" => peers.add(&value)?,
@@ -111,7 +119,32 @@ fn run() -> Result<(), String> {
     let worker = Worker::parse(mode.as_deref().unwrap_or("compute"), peers, decode)?;
     let model = model.ok_or(USAGE)?;
     if model == "mock" {
+        if native {
+            return Err("native backend requires a model directory".into());
+        }
         return worker.serve(port, |layout| Ok(Box::new(Mock::new(layout))));
+    }
+    #[cfg(any(feature = "gpu", feature = "native-gpu"))]
+    {
+        // A panic can interrupt submission before the fence. Never unwind
+        // past the owners of buffers still reachable from another stream.
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            report(info);
+            std::process::abort();
+        }));
+    }
+    if native {
+        #[cfg(not(feature = "native-gpu"))]
+        return Err("build with --features native-gpu for --backend native".into());
+        #[cfg(feature = "native-gpu")]
+        {
+            let mode = worker.mode();
+            if mode != Mode::Compute {
+                return Err("native backend supports compute and pipeline only".into());
+            }
+            return worker.serve(port, |layout| forward::start(&model, mode, layout));
+        }
     }
     #[cfg(not(feature = "gpu"))]
     return Err("build with --features gpu to load a model".into());
@@ -122,16 +155,10 @@ fn run() -> Result<(), String> {
         if mode == Mode::Pd {
             return Err("PD requires --features nixl".into());
         }
-        worker.serve(port, |layout| {
-            // A panic can interrupt the plugin between submission and its
-            // fence. No unwinding may release live buffers on another lane.
-            let report = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                report(info);
-                std::process::abort();
-            }));
-            gpu::start(&model, mode, layout)
-        })
+        if matches!(worker, Worker::Pipeline) {
+            return worker.serve(port, |layout| gpu::start_pipeline(&model, layout));
+        }
+        worker.serve(port, |layout| gpu::start(&model, mode, layout))
     }
 }
 

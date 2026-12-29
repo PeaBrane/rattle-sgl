@@ -1,4 +1,4 @@
-use crate::{Backend, CPU_PAGES, Layout, Row};
+use crate::{Backend, CPU_PAGES, Dispatch, Layout, MAX_BATCH, Pending, Row};
 use std::sync::Mutex;
 
 const CHECKSUM_MODULUS: u32 = 65521;
@@ -29,7 +29,21 @@ impl Mock {
     }
 }
 
+struct Completed(Vec<u32>);
+
+impl Pending for Completed {
+    fn wait(self: Box<Self>) -> Result<Vec<u32>, String> {
+        Ok(self.0)
+    }
+}
+
 impl Backend for Mock {
+    fn submit_forward(&self, plan: &Dispatch) -> Result<Box<dyn Pending>, String> {
+        let rows = plan.rows();
+        let widths = &[0; MAX_BATCH][..rows.len()];
+        Ok(Box::new(Completed(self.forward(0, rows, widths)?)))
+    }
+
     fn forward(&self, device: usize, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String> {
         let store = &mut self.stores.lock().unwrap().gpu[device];
         let mut out = Vec::with_capacity(rows.len() + widths.iter().sum::<usize>());

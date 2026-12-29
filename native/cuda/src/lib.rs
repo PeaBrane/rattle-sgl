@@ -1,6 +1,6 @@
 //! Native execution boundary for scheduler-authorized KV operations.
-//! Successful calls wait for the specific stream's completion event. There is
-//! no device-wide synchronization. Errors never authorize a worker reply.
+//! Synchronous calls and deferred event waits fence one stream, never the
+//! entire device. Submission alone never authorizes a worker reply.
 
 mod driver;
 mod staging;
@@ -107,26 +107,58 @@ impl Drop for Current<'_> {
     }
 }
 
-struct Batch<'a> {
+struct Recording<'a> {
     driver: &'a Driver,
     stream: Handle,
     event: Handle,
-    complete: bool,
+    recorded: bool,
 }
 
-impl Drop for Batch<'_> {
+impl Drop for Recording<'_> {
     fn drop(&mut self) {
-        // Includes event creation/record failure, partial enqueue and unwinding.
-        if !self.complete {
-            require(check("cuStreamSynchronize", unsafe {
-                (self.driver.drain)(self.stream)
-            }));
+        if self.recorded {
+            return;
         }
+        // Includes event creation/record failure, partial enqueue and unwinding.
+        require(check("cuStreamSynchronize", unsafe {
+            (self.driver.drain)(self.stream)
+        }));
         if !self.event.is_null() {
             require(check("cuEventDestroy", unsafe {
                 (self.driver.event_destroy)(self.event)
             }));
         }
+    }
+}
+
+fn wait_and_destroy(driver: &Driver, event: Handle) {
+    require(check("cuEventSynchronize", unsafe {
+        (driver.event_wait)(event)
+    }));
+    require(check("cuEventDestroy", unsafe {
+        (driver.event_destroy)(event)
+    }));
+}
+
+/// An owned stream position. Moving it to a reply thread retains the primary
+/// context. Dropping it there also waits, even if the caller abandoned a reply.
+#[must_use = "dropping the event waits for completion"]
+pub struct Event {
+    cuda: Cuda,
+    handle: usize,
+}
+
+impl Event {
+    /// Consume the event once. An unconfirmed completion is process-fatal.
+    pub fn wait(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        let _current = self.cuda.enter();
+        wait_and_destroy(self.cuda.0.driver, self.handle as Handle);
     }
 }
 
@@ -179,7 +211,16 @@ impl Cuda {
             return Err(Error::Invalid("expected an explicit CUDA stream"));
         }
         let _current = self.enter();
-        let stream = stream as Handle;
+        let event = self.record_current(stream as Handle, enqueue)?;
+        wait_and_destroy(self.0.driver, event);
+        Ok(())
+    }
+
+    fn record_current(
+        &self,
+        stream: Handle,
+        enqueue: impl FnOnce(&Driver, Handle) -> Result<()>,
+    ) -> Result<Handle> {
         let driver = self.0.driver;
         let mut context = null_mut();
         let mut capture = 0;
@@ -194,11 +235,11 @@ impl Cuda {
                 "wrong CUDA context or active stream capture",
             ));
         }
-        let mut batch = Batch {
+        let mut batch = Recording {
             driver,
             stream,
             event: null_mut(),
-            complete: false,
+            recorded: false,
         };
         const DISABLE_TIMING: u32 = 2;
         let mut event = null_mut();
@@ -210,11 +251,26 @@ impl Cuda {
         check("cuEventRecord", unsafe {
             (driver.event_record)(event, stream)
         })?;
-        require(check("cuEventSynchronize", unsafe {
-            (driver.event_wait)(event)
-        }));
-        batch.complete = true;
-        Ok(())
+        batch.recorded = true;
+        Ok(event)
+    }
+
+    /// Record an event after previously submitted work without waiting.
+    ///
+    /// # Safety
+    /// Meet [Self::fence]'s stream contract and keep every owner alive until
+    /// the event is waited or dropped. Failed stream validation cannot prove
+    /// quiescence. Event creation/record errors drain the validated stream.
+    pub unsafe fn defer(&self, stream: u64) -> Result<Event> {
+        if stream <= 2 {
+            return Err(Error::Invalid("expected an explicit CUDA stream"));
+        }
+        let _current = self.enter();
+        let handle = self.record_current(stream as Handle, |_, _| Ok(()))?;
+        Ok(Event {
+            cuda: self.clone(),
+            handle: handle as usize,
+        })
     }
 
     /// Fence all previously submitted work on the explicit forward stream.

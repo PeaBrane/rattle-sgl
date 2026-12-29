@@ -43,6 +43,16 @@ class _Decode:
     logits: torch.Tensor | None = None
 
 
+@dataclass
+class _PlanBank:
+    prefill: BatchPrefillWithPagedKVCacheWrapper
+    decode: dict[int, _Decode]
+    packed: torch.Tensor
+    lengths: torch.Tensor
+    device_indices: torch.Tensor
+    predictions: torch.Tensor
+
+
 def _layer(weights, index, cache_shape):
     def w(name):
         return weights.pop(f"model.layers.{index}.{name}.weight")
@@ -106,11 +116,38 @@ class Qwen:
         self.stream.wait_stream(torch.cuda.current_stream())
         self.last_logits: torch.Tensor | None = None
 
-    def _decode(self, size: int) -> _Decode | None:
-        if size in self.decode:
-            return self.decode[size]
+    @torch.inference_mode()
+    def prepare_pipeline(self, max_rows: int) -> str:
+        """Two banks, leased by Rust until each stream event completes."""
+        rows = min(max_rows, self.num_pages)
+        pages_per_row = min(self.num_pages, (self.max_context + self.page_size - 1) // self.page_size)
+        # Writes are exclusive, prefix reads may repeat. Three input vectors,
+        # two indptrs, page indices, last-page lengths and one tail per row.
+        tokens = min(rows * self.max_context, self.num_pages * self.page_size)
+        indices = rows * pages_per_row
+        words = 3 * tokens + indices + 4 * rows + 2
+
+        def bank(prefill, decode):
+            return _PlanBank(
+                prefill, decode,
+                torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True),
+                torch.empty(rows, dtype=torch.int32, device="cpu", pin_memory=True),
+                torch.empty(indices, dtype=torch.int32, device=self.stream.device),
+                torch.empty(rows, dtype=torch.int64, device="cpu", pin_memory=True),
+            )
+
+        # The stream orders all device accesses, including the shared float
+        # workspace. plan() can rewrite host staging before that stream catches up.
+        with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
+            second = BatchPrefillWithPagedKVCacheWrapper(self.workspace, backend="fa2")
+            self._pipeline = (bank(self.prefill, self.decode), bank(second, {}))
+        return "qwen-pipeline-v1"
+
+    def _decode(self, size: int, cache: dict[int, _Decode]) -> _Decode | None:
+        if size in cache:
+            return cache[size]
         # Bound graph memory. Larger or uncommon batches still use paged attention.
-        if size > 128 or len(self.decode) >= 12:
+        if size > 128 or len(cache) >= 12:
             return None
 
         def buffer(n):
@@ -127,8 +164,8 @@ class Qwen:
             paged_kv_indices_buf=buffer(size * min(per_row, self.num_pages)),
             paged_kv_last_page_len_buf=buffer(size),
         )
-        self.decode[size] = _Decode(attention, buffer((3, size)))
-        return self.decode[size]
+        cache[size] = _Decode(attention, buffer((3, size)))
+        return cache[size]
 
     def _pack(self, rows):
         tokens, positions, slots = [], [], []
@@ -212,14 +249,38 @@ class Qwen:
         decode.graph.replay()
         return decode.logits
 
-    def _logits(self, inputs, plan, tails=None):
+    def _logits(self, inputs, plan, tails=None, bank=None, graph_bucket=None):
         size = plan[3].numel()
         single = inputs.shape[1] == size
-        decode = self._decode(size) if single else None
-        attention = decode.attention if decode else self.prefill
+        prefill, cache = (self.prefill, self.decode) if bank is None else (bank.prefill, bank.decode)
+        if graph_bucket is None:
+            decode = self._decode(size, cache) if single else None
+        else:
+            # Never enter capture or silently fall back with work in flight.
+            if graph_bucket != (size if single else 0):
+                raise ValueError("invalid pipeline graph bucket")
+            decode = cache.get(graph_bucket) if single else None
+            if single and (decode is None or decode.graph is None):
+                raise ValueError("pipeline graph not warmed")
+        attention = decode.attention if decode else prefill
+        lengths = None
+        if bank is not None:
+            # Compute returns one tail per row. Keep the planner's lengths
+            # and indptrs on the host, including during graph replay.
+            lengths = bank.lengths[:size]
+            torch.index_select(inputs[1], 0, tails, out=lengths)
+            lengths.add_(1)
+            if decode is not None:
+                # FlashInfer 0.5.3 prefill.py:1685 forces a blocking graph
+                # copy for CPU page indices, even from a pinned allocation.
+                qo, kv, indices, last = plan
+                device = bank.device_indices[:indices.numel()]
+                device.copy_(indices, non_blocking=True)
+                plan = qo, kv, device, last
         attention.plan(
             *plan, 16, 8, 128, self.page_size,
             causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16,
+            seq_lens=lengths,
         )
         if decode is not None:
             return self._run_decode(decode, inputs)
@@ -240,13 +301,19 @@ class Qwen:
             return self.last_logits.argmax(dim=-1).tolist()
 
     @torch.inference_mode()
-    def launch(self, packed: bytearray, sizes: list[int]) -> torch.Tensor:
+    def launch(self, packed: bytearray, sizes: list[int], bank=None, graph_bucket=None) -> torch.Tensor:
         """Submit an already validated batch. Rust fences this stream before reading."""
         data = torch.frombuffer(packed, dtype=torch.int32)
+        buffers = self._pipeline[bank] if bank is not None else None
+        if buffers is not None:
+            data = buffers.packed[:data.numel()].copy_(data)
         inputs, qo, kv, indices, last, tails = data.split(sizes)
         with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
-            logits = self._logits(inputs.view(3, -1), (qo, kv, indices, last), tails)
-            result = torch.empty(tails.numel(), dtype=torch.int64, pin_memory=True)
+            logits = self._logits(inputs.view(3, -1), (qo, kv, indices, last), tails, buffers, graph_bucket)
+            if buffers is None:
+                result = torch.empty(tails.numel(), dtype=torch.int64, pin_memory=True)
+            else:
+                result = buffers.predictions[:tails.numel()]
             return result.copy_(logits.argmax(dim=-1), non_blocking=True)
 
 

@@ -1,13 +1,33 @@
-use sgl_device::{Layout, Row};
+use sgl_device::{Dispatch, Layout, Row};
 
-/// Contiguous int32 payload, consumed as views by the model. The first three
-/// slices form the decoder input. The last slice selects the logits to return.
+/// Six contiguous int32 sections shared by the PyTorch and CUDA adapters.
+/// Sizes and offsets count words. No pointers are transferred over SGL3.
 pub struct Batch {
     pub bytes: Vec<u8>,
     pub sizes: [usize; 6],
 }
 
 impl Batch {
+    pub fn pipeline(
+        layout: Layout,
+        plan: &Dispatch,
+        context: usize,
+        vocab: u32,
+    ) -> Result<Self, String> {
+        if layout != plan.layout() {
+            return Err("dispatch layout changed".into());
+        }
+        let rows = plan.rows();
+        Self::pack(
+            layout,
+            rows,
+            std::iter::repeat_n(0, rows.len()),
+            context,
+            vocab,
+            Some(plan.slots()),
+        )
+    }
+
     /// Wire validation has already fenced aliases, identities and page bounds.
     pub fn new(
         layout: Layout,
@@ -16,47 +36,79 @@ impl Batch {
         context: usize,
         vocab: u32,
     ) -> Result<Self, String> {
-        if rows.is_empty() || widths.len() != rows.len() {
+        Self::pack(layout, rows, widths.iter().copied(), context, vocab, None)
+    }
+
+    fn pack(
+        layout: Layout,
+        rows: &[Row],
+        widths: impl ExactSizeIterator<Item = usize> + Clone,
+        context: usize,
+        vocab: u32,
+        slots: Option<&[u32]>,
+    ) -> Result<Self, String> {
+        let n = rows.len();
+        if n == 0 || widths.len() != n {
             return Err("invalid prediction widths".into());
         }
-        let count = rows.iter().map(|r| r.tokens.len()).sum::<usize>();
-        let mut inputs = vec![0u32; count * 3];
-        let mut qo = vec![0];
-        let mut kv = vec![0];
-        let mut indices = Vec::new();
-        let mut last = Vec::with_capacity(rows.len());
-        let mut tails = Vec::with_capacity(rows.len());
-        let mut offset = 0;
-        for (row, &width) in rows.iter().zip(widths) {
-            let end = row.start + row.tokens.len();
+        let (mut count, mut pages, mut outputs) = (0, 0, 0);
+        for (row, width) in rows.iter().zip(widths.clone()) {
+            let end = row
+                .start
+                .checked_add(row.tokens.len())
+                .ok_or("row span overflow")?;
             if end > context || width >= row.tokens.len() {
                 return Err("invalid model span".into());
             }
-            let pages = end.div_ceil(layout.width);
-            for (i, &token) in row.tokens.iter().enumerate() {
+            let used = end.div_ceil(layout.width);
+            if used > row.pages.len() {
+                return Err("short model page table".into());
+            }
+            count += row.tokens.len();
+            pages += used;
+            outputs += width + 1;
+        }
+        // Fill the final buffer in place instead of allocating six temporary
+        // vectors. The two cumulative offsets both begin with a zero.
+        let sizes = [3 * count, n + 1, n + 1, pages, n, outputs];
+        let mut bytes = vec![0; 4 * sizes.iter().sum::<usize>()];
+        let (words, _) = bytes.as_chunks_mut::<4>();
+        let (inputs, rest) = words.split_at_mut(sizes[0]);
+        let (qo, rest) = rest.split_at_mut(sizes[1]);
+        let (kv, rest) = rest.split_at_mut(sizes[2]);
+        let (indices, rest) = rest.split_at_mut(sizes[3]);
+        let (last, tails) = rest.split_at_mut(sizes[4]);
+        let (mut offset, mut index, mut tail) = (0, 0, 0);
+        for (i, (row, width)) in rows.iter().zip(widths).enumerate() {
+            let end = row.start + row.tokens.len();
+            for (j, &token) in row.tokens.iter().enumerate() {
                 if token >= vocab {
                     return Err("token outside vocabulary".into());
                 }
-                let pos = row.start + i;
-                let slot = row.pages[pos / layout.width] * layout.width + pos % layout.width;
-                inputs[offset] = token;
-                inputs[count + offset] = pos as u32;
-                inputs[count * 2 + offset] = slot as u32;
+                let pos = row.start + j;
+                let slot = match slots {
+                    Some(bound) => bound[offset],
+                    None => {
+                        (row.pages[pos / layout.width] * layout.width + pos % layout.width) as u32
+                    }
+                };
+                inputs[offset] = token.to_ne_bytes();
+                inputs[count + offset] = (pos as u32).to_ne_bytes();
+                inputs[2 * count + offset] = slot.to_ne_bytes();
                 offset += 1;
             }
-            indices.extend(row.pages[..pages].iter().map(|&p| p as u32));
-            qo.push(offset as u32);
-            kv.push(indices.len() as u32);
-            last.push(((end - 1) % layout.width + 1) as u32);
-            tails.extend((offset - width - 1..offset).map(|t| t as u32));
+            for &page in &row.pages[..end.div_ceil(layout.width)] {
+                indices[index] = (page as u32).to_ne_bytes();
+                index += 1;
+            }
+            qo[i + 1] = (offset as u32).to_ne_bytes();
+            kv[i + 1] = (index as u32).to_ne_bytes();
+            last[i] = (((end - 1) % layout.width + 1) as u32).to_ne_bytes();
+            for selected in offset - width - 1..offset {
+                tails[tail] = (selected as u32).to_ne_bytes();
+                tail += 1;
+            }
         }
-        let slices = [inputs, qo, kv, indices, last, tails];
-        let sizes = slices.each_ref().map(Vec::len);
-        let bytes = slices
-            .into_iter()
-            .flatten()
-            .flat_map(u32::to_ne_bytes)
-            .collect();
         Ok(Self { bytes, sizes })
     }
 }

@@ -13,6 +13,7 @@ struct Fake {
     streams: usize,
     hosts: Vec<Vec<u8>>,
     pending: Vec<(*const u8, *mut u8, usize)>,
+    event_positions: Vec<usize>,
     captured: bool,
     pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -88,22 +89,32 @@ extern "C" fn free(host: Handle) -> i32 {
     call("free")
 }
 extern "C" fn event_create(out: *mut Handle, _: u32) -> i32 {
-    unsafe { *out = 20 as Handle };
+    state(|s| {
+        unsafe { *out = (20 + s.event_positions.len()) as Handle };
+        s.event_positions.push(0);
+    });
     call("event")
 }
 extern "C" fn event_destroy(_: Handle) -> i32 {
     call("destroy event")
 }
-extern "C" fn record(_: Handle, stream: Handle) -> i32 {
+extern "C" fn record(event: Handle, stream: Handle) -> i32 {
+    state(|s| s.event_positions[event as usize - 20] = s.pending.len());
     match stream as usize {
         101 => call("spill event"),
         102 => call("restore event"),
         _ => call("forward event"),
     }
 }
-fn finish(name: &'static str) -> i32 {
+fn finish(name: &'static str, event: Option<Handle>) -> i32 {
     state(|s| {
-        for (src, dst, n) in s.pending.drain(..) {
+        let count = event
+            .and_then(|e| s.event_positions.get(e as usize - 20).copied())
+            .unwrap_or(s.pending.len());
+        for pos in &mut s.event_positions {
+            *pos = pos.saturating_sub(count);
+        }
+        for (src, dst, n) in s.pending.drain(..count) {
             if src.is_null() {
                 unsafe { ptr::write_bytes(dst, 0, n) };
             } else {
@@ -113,15 +124,15 @@ fn finish(name: &'static str) -> i32 {
     });
     call(name)
 }
-extern "C" fn wait(_: Handle) -> i32 {
+extern "C" fn wait(event: Handle) -> i32 {
     if let Some((paused, resume)) = state(|s| s.pause.take()) {
         let _ = paused.send(());
         let _ = resume.recv_timeout(Duration::from_secs(5));
     }
-    finish("wait")
+    finish("wait", Some(event))
 }
 extern "C" fn drain(_: Handle) -> i32 {
-    finish("drain")
+    finish("drain", None)
 }
 extern "C" fn spill(host: Handle, src: u64, n: usize, _: Handle) -> i32 {
     state(|s| s.pending.push((src as *const u8, host.cast(), n)));
@@ -172,6 +183,64 @@ fn plane(buf: &mut [u8], slot_bytes: usize) -> Plane {
         bytes: buf.len(),
         slot_bytes,
         device: 0,
+    }
+}
+
+#[test]
+fn deferred_events_wait_only_through_their_own_submission_and_drop_fences() {
+    let cuda = cuda();
+    let (mut first, mut second) = ([7u8], [9u8]);
+    let submit = |buf: &mut [u8]| {
+        state(|s| s.pending.push((ptr::null(), buf.as_mut_ptr(), 1)));
+        unsafe { cuda.defer(99).unwrap() }
+    };
+    let a = submit(&mut first);
+    let b = submit(&mut second);
+    assert_eq!((first, second), ([7], [9]));
+    state(|s| assert_eq!(s.log, ["push", "event", "forward event", "pop"].repeat(2)));
+    a.wait();
+    assert_eq!((first, second), ([0], [9]));
+    drop(b);
+    assert_eq!((first, second), ([0], [0]));
+    state(|s| {
+        assert_eq!(
+            &s.log[8..],
+            ["push", "wait", "destroy event", "pop"].repeat(2)
+        );
+        assert!(s.pending.is_empty());
+    });
+}
+
+#[test]
+fn reply_thread_binds_and_releases_the_retained_context() {
+    let cuda = cuda();
+    let event = unsafe { cuda.defer(99).unwrap() };
+    drop(cuda);
+    state(|s| assert!(!s.log.contains(&"release")));
+    std::thread::spawn(move || {
+        event.wait();
+        state(|s| assert_eq!(s.log, ["push", "wait", "destroy event", "pop", "release"]));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn failed_deferred_record_drains_even_partial_external_work() {
+    for failure in ["event", "forward event"] {
+        let cuda = cuda();
+        let mut result = [7u8];
+        state(|s| {
+            s.pending.push((ptr::null(), result.as_mut_ptr(), 1));
+            s.fail = Some(failure);
+        });
+        assert!(unsafe { cuda.defer(99) }.is_err());
+        assert_eq!(result, [0]);
+        state(|s| {
+            assert!(s.pending.is_empty());
+            assert!(s.log.windows(2).any(|w| w == [failure, "drain"]));
+            assert_eq!(s.log.contains(&"destroy event"), failure == "forward event");
+        });
     }
 }
 

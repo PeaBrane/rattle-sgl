@@ -2,6 +2,8 @@ use super::*;
 use crate::{Mock, Row, STANDARD, VOCAB, wire::Lane};
 use std::sync::mpsc::{self, Receiver};
 
+mod pipeline;
+
 const WAIT: Duration = Duration::from_secs(3);
 const SMALL: Layout = Layout {
     pages: 4,
@@ -91,13 +93,22 @@ impl Server {
         factory: impl FnOnce(Layout) -> Result<Box<dyn Backend>, String> + Send + 'static,
     ) -> Self {
         let listeners = bind(mode, 0, peer.is_some()).unwrap();
+        Self::spawn(listeners, move |listeners| {
+            start(mode, listeners, peer, factory)
+        })
+    }
+
+    fn spawn(
+        listeners: Vec<TcpListener>,
+        run: impl FnOnce(Vec<TcpListener>) -> DeviceResult<()> + Send + 'static,
+    ) -> Self {
         let ports = listeners
             .iter()
             .map(|l| l.local_addr().unwrap().port())
             .collect();
         let (tx, done) = mpsc::channel();
         thread::spawn(move || {
-            let result = guarded(|| start(mode, listeners, peer, factory));
+            let result = guarded(|| run(listeners));
             tx.send(result).unwrap();
         });
         Self { ports, done }
@@ -682,6 +693,7 @@ fn speculative_grants_must_match_the_live_launch_and_serial() {
 fn reject_bad_startup_before_dispatch() {
     for cfg in [
         words(&[0x53474c31, 1, 1, 1]),
+        config(0x53474c33, SMALL),
         words(&[0x53474c32, 0, 2, 1]),
         words(&[0x53474c32, u32::MAX, u32::MAX, 1]),
         words(&[0x53474c32, 1, 1, 9]),

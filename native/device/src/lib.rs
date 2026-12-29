@@ -7,6 +7,7 @@
 
 mod mock;
 mod peer;
+mod pipeline;
 mod server;
 mod split;
 mod wire;
@@ -14,8 +15,10 @@ mod wire;
 use std::{fmt, io};
 
 pub use mock::Mock;
+pub use pipeline::serve_pipeline;
 pub use server::{serve, serve_peer};
 pub use split::{serve_decode, serve_prefill};
+pub use wire::Dispatch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -66,8 +69,15 @@ impl Row {
     }
 }
 
-/// Calls on distinct lanes may overlap. An Ok result certifies that *all*
-/// users of these regions have quiesced, including DMA on both devices.
+/// Own all staging and completion handles until the reply thread fences
+/// this submission. Success certifies quiescence and one prediction per row.
+/// On failure drain or quarantine every outstanding access before returning.
+pub trait Pending: Send {
+    fn wait(self: Box<Self>) -> Result<Vec<u32>, String>;
+}
+
+/// Calls on distinct lanes may overlap. Except for submission, Ok certifies
+/// that all users have quiesced, including DMA on both devices.
 /// Keep borrowed data local to the call, retain every staging allocation
 /// through completion and drain partially submitted work on error. An
 /// ambiguous failure must quarantine the affected resources. Termination
@@ -77,6 +87,14 @@ pub trait Backend: Send + Sync {
     /// past its end are inaccessible. Return the last `widths[i] + 1` causal
     /// predictions of each row, flattened in row order. Device 1 is PD decode.
     fn forward(&self, device: usize, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String>;
+    /// Pipeline only, device zero. Slots are validated input destinations
+    /// in row-major order. The host selects the exact row count as graph
+    /// bucket for all-single-token batches and zero otherwise. Use one
+    /// explicit ordered stream. A second submission may overlap the preceding wait.
+    /// Success only transfers ownership to Pending, never authorizes reuse.
+    fn submit_forward(&self, _plan: &Dispatch) -> Result<Box<dyn Pending>, String> {
+        Err("backend does not support pipelined compute".into())
+    }
     /// Copy (physical slot, length) ranges to matching slots on the other GPU.
     fn copy(&self, source: usize, ranges: &[(usize, usize)]) -> Result<(), String>;
     /// Each pair is (GPU page, CPU page). Restore copies CPU to GPU.

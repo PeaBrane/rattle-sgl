@@ -2,11 +2,15 @@
 //! lane per GPU. Physical addresses stay on this side of the device link.
 use crate::pack::Batch;
 use pyo3::{prelude::*, types::PyByteArray};
-use sgl_cuda::{Cuda, Plane, Staging, Tier};
-use sgl_device::{Backend, CPU_PAGES, Layout, Mode, Row, VOCAB};
+use sgl_cuda::{Cuda, Event, Plane, Staging, Tier};
+use sgl_device::{Backend, CPU_PAGES, Dispatch, Layout, Mode, Pending, Row, VOCAB};
+use std::sync::Arc;
 #[cfg(feature = "nixl")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 struct Model {
     python: Py<PyAny>,
@@ -26,7 +30,69 @@ fn fatal(reason: impl std::fmt::Display) -> ! {
     std::process::abort()
 }
 
+fn predictions(output: Py<PyAny>, count: usize) -> Result<Vec<u32>, String> {
+    let tokens: Vec<u32> = python(|py| output.call_method0(py, "tolist")?.extract(py))?;
+    if tokens.len() != count || tokens.iter().any(|&t| t >= VOCAB) {
+        return Err("invalid model predictions".into());
+    }
+    Ok(tokens)
+}
+
+#[derive(Default)]
+struct Pipeline {
+    busy: [AtomicBool; 2],
+    completed: AtomicU64,
+}
+
+impl Pipeline {
+    fn acquire(self: &Arc<Self>) -> Result<Bank, String> {
+        let index = self
+            .busy
+            .iter()
+            .position(|b| b.compare_exchange(false, true, Acquire, Relaxed).is_ok())
+            .ok_or("no free attention plan")?;
+        Ok(Bank {
+            pipeline: self.clone(),
+            index,
+        })
+    }
+}
+
+struct Bank {
+    pipeline: Arc<Pipeline>,
+    index: usize,
+}
+
+impl Drop for Bank {
+    fn drop(&mut self) {
+        self.pipeline.busy[self.index].store(false, Release);
+    }
+}
+
+struct Submission {
+    // Fields drop in order. Even an abandoned reply waits before releasing
+    // packed metadata, the pinned prediction tensor or the plan bank.
+    event: Event,
+    _input: Py<PyByteArray>,
+    output: Py<PyAny>,
+    bank: Bank,
+    count: usize,
+}
+
+impl Pending for Submission {
+    fn wait(self: Box<Self>) -> Result<Vec<u32>, String> {
+        self.event.wait();
+        let result = predictions(self.output, self.count)?;
+        self.bank
+            .pipeline
+            .completed
+            .fetch_add(self.count as u64, Relaxed);
+        Ok(result)
+    }
+}
+
 type Plugin = (Py<PyAny>, u64, usize, u32, Vec<(u64, usize)>);
+const PIPELINE_ABI: &str = "qwen-pipeline-v1";
 
 impl Model {
     fn load(path: &str, device: usize, layout: Layout) -> Result<Self, String> {
@@ -62,28 +128,45 @@ impl Model {
         })
     }
 
-    fn launch(&self, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String> {
-        let batch = Batch::new(self.layout, rows, widths, self.context, VOCAB)?;
-        let (_input, pending) = Python::with_gil(|py| {
+    fn issue(
+        &self,
+        batch: &Batch,
+        bank: Option<usize>,
+        graph_bucket: Option<usize>,
+    ) -> (Py<PyByteArray>, PyResult<Py<PyAny>>) {
+        Python::with_gil(|py| {
             let input = PyByteArray::new(py, &batch.bytes);
-            let output = self
-                .python
-                .call_method1(py, "launch", (&input, batch.sizes.to_vec()));
+            let sizes = batch.sizes.to_vec();
+            let output = match bank {
+                None => self.python.call_method1(py, "launch", (&input, sizes)),
+                Some(index) => {
+                    self.python
+                        .call_method1(py, "launch", (&input, sizes, index, graph_bucket))
+                }
+            };
             (input.unbind(), output)
-        });
-        // SAFETY: the plugin joins producers and the pinned result copy
-        // onto its stable stream. Retain both buffers through the event,
-        // with the GIL released. A partial launch gets no acknowledgement.
-        unsafe { self.cuda.fence(self.stream) }.unwrap_or_else(|e| fatal(e));
-        let output = pending.map_err(|e| e.to_string())?;
-        let tokens: Vec<u32> = python(|py| output.call_method0(py, "tolist")?.extract(py))?;
-        if tokens.len() != batch.sizes[5] || tokens.iter().any(|&t| t >= VOCAB) {
-            return Err("invalid model predictions".into());
-        }
-        Ok(tokens)
+        })
     }
 
-    fn warm(&self, mode: Mode) -> Result<(), String> {
+    fn fence(&self) {
+        // SAFETY: the plugin joins all producers to its stable explicit
+        // stream, including on partial launch. The caller retains all owners.
+        unsafe { self.cuda.fence(self.stream) }.unwrap_or_else(|e| fatal(e));
+    }
+
+    fn launch(
+        &self,
+        rows: &[Row],
+        widths: &[usize],
+        bank: Option<usize>,
+    ) -> Result<Vec<u32>, String> {
+        let batch = Batch::new(self.layout, rows, widths, self.context, VOCAB)?;
+        let (_input, pending) = self.issue(&batch, bank, None);
+        self.fence();
+        predictions(pending.map_err(|e| e.to_string())?, batch.sizes[5])
+    }
+
+    fn warm(&self, mode: Mode, bank: Option<usize>) -> Result<(), String> {
         let row = Row {
             rid: 1,
             ticket: 1,
@@ -91,7 +174,7 @@ impl Model {
             pages: (0..3usize.div_ceil(self.layout.width)).collect(),
             tokens: vec![100, 101, 102],
         };
-        self.launch(&[row], &[if mode == Mode::Spec { 2 } else { 0 }])?;
+        self.launch(&[row], &[if mode == Mode::Spec { 2 } else { 0 }], bank)?;
         // Finish graph capture before any other stream may be active.
         let mut rows = Vec::new();
         for i in 0..self.layout.limit.min(self.layout.pages) {
@@ -103,7 +186,7 @@ impl Model {
                 tokens: vec![100],
             });
             for _ in 0..2 {
-                self.launch(&rows, &vec![0; rows.len()])?;
+                self.launch(&rows, &vec![0; rows.len()], bank)?;
             }
         }
         Ok(())
@@ -129,14 +212,44 @@ struct Worker {
     #[cfg(feature = "nixl")]
     transfer: Option<Mutex<sgl_transfer::Transfer>>,
     models: Vec<&'static Model>,
+    pipeline: Option<Arc<Pipeline>>,
     counters: [AtomicU64; 9],
 }
 
 pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>, String> {
+    build(path, mode, layout, None)
+}
+
+pub fn start_pipeline(path: &str, layout: Layout) -> Result<Box<dyn Backend>, String> {
+    build(path, Mode::Compute, layout, Some(Arc::default()))
+}
+
+fn build(
+    path: &str,
+    mode: Mode,
+    layout: Layout,
+    pipeline: Option<Arc<Pipeline>>,
+) -> Result<Box<dyn Backend>, String> {
     let mut models = Vec::new();
     for device in 0..if mode == Mode::Pd { 2 } else { 1 } {
         let model = Model::load(path, device, layout)?;
-        model.warm(mode)?;
+        if let Some(plans) = &pipeline {
+            let ready = Python::with_gil(|py| {
+                model
+                    .python
+                    .call_method1(py, "prepare_pipeline", (layout.limit,))
+            });
+            model.fence();
+            let abi: String = python(|py| ready?.extract(py))?;
+            if abi != PIPELINE_ABI {
+                return Err("unsupported Qwen pipeline ABI".into());
+            }
+            for bank in 0..plans.busy.len() {
+                model.warm(mode, Some(bank))?;
+            }
+        } else {
+            model.warm(mode, None)?;
+        }
         // One-shot executable. Registration and any quarantined DMA must
         // outlive even a panic in a sibling lane. Never unload the plugin.
         let owner: &'static Model = Box::leak(Box::new(model));
@@ -179,15 +292,46 @@ pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>,
         #[cfg(feature = "nixl")]
         transfer,
         models,
+        pipeline,
         counters: Default::default(),
     }))
 }
 
 impl Backend for Worker {
     fn forward(&self, device: usize, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String> {
-        let result = self.models[device].launch(rows, widths)?;
+        if self.pipeline.is_some() {
+            return Err("pipeline requires an authorized plan".into());
+        }
+        let result = self.models[device].launch(rows, widths, None)?;
         self.counters[device].fetch_add(rows.len() as u64, Relaxed);
         Ok(result)
+    }
+
+    fn submit_forward(&self, plan: &Dispatch) -> Result<Box<dyn Pending>, String> {
+        let bank = self
+            .pipeline
+            .as_ref()
+            .ok_or("pipeline disabled")?
+            .acquire()?;
+        let model = self.models[0];
+        let batch = Batch::pipeline(model.layout, plan, model.context, VOCAB)?;
+        let (input, result) = model.issue(&batch, Some(bank.index), Some(plan.graph_bucket()));
+        let output = result.map_err(|e| {
+            // A Python exception may follow a partial enqueue. Keep even
+            // its traceback alive and fence outside the GIL before reporting.
+            model.fence();
+            e.to_string()
+        })?;
+        // SAFETY: launch joins the pinned output copy to the model's one
+        // stream. Submission holds every per-call owner through the event.
+        let event = unsafe { model.cuda.defer(model.stream) }.unwrap_or_else(|e| fatal(e));
+        Ok(Box::new(Submission {
+            event,
+            _input: input,
+            output,
+            bank,
+            count: plan.rows().len(),
+        }))
     }
 
     #[cfg(feature = "nixl")]
@@ -294,6 +438,11 @@ impl Drop for Worker {
             read,
             written,
         ] = self.counters.each_ref().map(|c| c.load(Relaxed));
+        let forward = forward
+            + self
+                .pipeline
+                .as_ref()
+                .map_or(0, |p| p.completed.load(Relaxed));
         if read != 0 || written != 0 {
             eprintln!(
                 "split receipts pid={} read_bytes={read} written_bytes={written}",
@@ -304,4 +453,20 @@ impl Drop for Worker {
             "device receipts forward={forward} decode={decode} pd={pd} dp={dp} spill={spill} restore={restore} scrub={scrub}"
         );
     }
+}
+
+#[test]
+fn banks_are_reused_only_after_their_individual_release() {
+    let pipeline = Arc::new(Pipeline::default());
+    let first = pipeline.acquire().unwrap();
+    let second = pipeline.acquire().unwrap();
+    assert_ne!(first.index, second.index);
+    assert!(pipeline.acquire().is_err());
+    let available = second.index;
+    std::thread::spawn(move || drop(second)).join().unwrap();
+    let replacement = pipeline.acquire().unwrap();
+    assert_eq!(replacement.index, available);
+    assert!(pipeline.acquire().is_err());
+    drop(first);
+    assert_ne!(pipeline.acquire().unwrap().index, replacement.index);
 }
