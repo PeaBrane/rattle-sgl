@@ -137,9 +137,10 @@ def test_tool(tool):
             current = re.search(r"CURRENT \([^)]+\) ([-.\d]+) °C, ([^.]+)\.", report)
             assert current and current[1] in result["text"] and current[2] in result["text"].lower()
         else:
-            hour, minute = map(int, re.search(r" (\d\d):(\d\d) ", report).groups())
-            times = (f"{hour}:{minute:02}", f"{hour % 12 or 12}:{minute:02}")
-            assert any(re.search(rf"(?<!\d)0?{value}\b", result["text"]) for value in times)
+            stamp = re.search(r" (\d\d:\d\d) (AM|PM) ", report)
+            assert stamp
+            clock = stamp[1].lstrip("0")
+            assert re.search(rf"(?<!\d)0?{clock}\s*{stamp[2]}\b", result["text"], re.I)
     assert result["reason"] == "stop", result["text"]
     print("PASS hosted", tool, flush=True)
 

@@ -76,10 +76,19 @@ class Weather(TestCase):
     def test_time_only_uses_iana_zone_and_country_filter_without_weather(self):
         self.client.getresponse.return_value = city(name="Kathmandu", country="Nepal", timezone="Asia/Kathmandu")
         result = self.lookup("काठमाडौं, np", time_only=True)
-        self.assertEqual(result, "Kathmandu, Nepal · 2026-10-25 07:15 (Asia/Kathmandu, UTC+0545).")
+        self.assertEqual(result, "Kathmandu, Nepal · 2026-10-25 07:15 AM (Asia/Kathmandu, UTC+0545).")
         self.client.request.assert_called_once()
         self.assertEqual(parse_qs(urlsplit(self.client.request.call_args.args[1]).query),
                          {"name": ["काठमाडौं"], "count": ["1"], "countryCode": ["NP"]})
+
+    def test_local_clock_distinguishes_noon_and_midnight(self):
+        for hour, marker in ((0, "AM"), (12, "PM")):
+            with patch.object(Clock, "now", return_value=datetime(2026, 12, 29, hour, 1, tzinfo=UTC)), \
+                    patch.object(weather, "_get", return_value={
+                        "results": [{"name": "London", "country": "UK", "timezone": "Europe/London"}]
+                    }):
+                report = weather._report({}, True, lambda: False)
+                self.assertIn(f"12:01 {marker}", report)
 
     def test_bad_queries_and_early_stop_never_connect(self):
         for query in (None, "", " ", ",", "a", "a" * 97, "Paris, ", "Paris, France, CA", "123 Main St",

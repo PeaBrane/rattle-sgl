@@ -97,9 +97,10 @@ def _report(params, time_only, expired):
             "daily": "temperature_2m_min,temperature_2m_max,weather_code",
         }, expired)
     now = datetime.now(zone)
-    parts = [f"{location} · {now:%Y-%m-%d %H:%M} ({key}, UTC{now:%z})."]
     if time_only:
-        return parts[0]
+        marker = "AM" if now.hour < 12 else "PM"
+        return f"{location} · {now:%Y-%m-%d %I:%M} {marker} ({key}, UTC{now:%z})."
+    parts = [f"{location} · {now:%Y-%m-%d %H:%M} ({key}, UTC{now:%z})."]
     current, daily = data["current"], data["daily"]
     stamp = datetime.fromisoformat(current["time"])
     if abs(stamp - now.replace(tzinfo=None)) > timedelta(hours=2):

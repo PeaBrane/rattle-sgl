@@ -99,10 +99,14 @@ def response_prompt(tokenizer, messages, tool, query, sources, capacity):
     call = {"type": "function", "id": "call1",
             "function": {"name": tool, "arguments": {"query": query}}}
     instructions = ANSWER
-    if tool in ("web_search", "read_result", "search_document"):
+    if tool == "web_search":
+        instructions += " Cite supporting excerpts by number like [1]."
+    elif tool in ("read_result", "search_document"):
         instructions += (" Give a single short answer in at most 40 words. Cite the supporting "
                          "excerpt number in brackets like [1] in the first sentence. "
                          "Omit headings, quotations, repetition and source lists.")
+    elif tool == "local_time":
+        instructions += " Repeat the city's local time with its AM or PM marker exactly as supplied."
     elif tool == "weather":
         instructions += (" For current weather, use only the temperature and sky description "
                          "labeled CURRENT. Copy both exactly. Daily forecasts are for questions "
