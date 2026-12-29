@@ -106,7 +106,7 @@ def _report(params, time_only, expired):
         raise ValueError(_ERROR)
     temp = _number(current["temperature_2m"], 120)
     sky = _CODES[_number(current["weather_code"], 99)]
-    parts.append(f"Model estimate at {stamp:%H:%M}, {temp:g} °C, {sky}.")
+    parts.append(f"CURRENT (model estimate at {stamp:%H:%M}) {temp:g} °C, {sky}.")
     for i in range(2):
         day = (now.date() + timedelta(days=i)).isoformat()
         if daily["time"][i] != day:

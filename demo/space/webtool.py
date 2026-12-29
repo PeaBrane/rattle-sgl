@@ -100,7 +100,13 @@ def response_prompt(tokenizer, messages, tool, query, sources, capacity):
             "function": {"name": tool, "arguments": {"query": query}}}
     instructions = ANSWER
     if tool in ("web_search", "read_result", "search_document"):
-        instructions += " Cite supporting excerpts by number like [1]."
+        instructions += (" Give a single short answer in at most 40 words. Cite the supporting "
+                         "excerpt number in brackets like [1] in the first sentence. "
+                         "Omit headings, quotations, repetition and source lists.")
+    elif tool == "weather":
+        instructions += (" For current weather, use only the temperature and sky description "
+                         "labeled CURRENT. Copy both exactly. Daily forecasts are for questions "
+                         "about the whole day or tomorrow.")
     # Only shrink passages. Truncating a number or forecast can change its meaning.
     sizes = [(3, 1400)]
     if tool in ("web_search", "read_result", "search_document"):

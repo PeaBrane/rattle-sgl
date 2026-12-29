@@ -53,7 +53,7 @@ class Weather(TestCase):
         self.client.getresponse.side_effect = [city(), forecast()]
         report = self.lookup()
         self.assertIn("Berlin, Germany · 2026-10-25 02:30 (Europe/Berlin, UTC+0100)", report)
-        self.assertIn("Model estimate at 02:15, 6.4 °C, light rain", report)
+        self.assertIn("CURRENT (model estimate at 02:15) 6.4 °C, light rain", report)
         self.assertIn("2026-10-26 forecast, clear, low -1 °C, high 10 °C", report)
         self.assertLessEqual(len(report), 600)
         self.assertEqual(self.connect.call_args_list, [

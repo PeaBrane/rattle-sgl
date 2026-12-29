@@ -131,7 +131,16 @@ def test_tool(tool):
         topic = "current weather" if tool == "weather" else "local time"
         query = question(f"Look up the {topic} in Kyoto, Japan. Reply briefly.", limit=128)
         result = turn(dict(query, tool=tool))
-        assert "Kyoto" in result["tool_result"]
+        report = result["tool_result"]
+        assert "Kyoto" in report
+        if tool == "weather":
+            current = re.search(r"CURRENT \([^)]+\) ([-.\d]+) °C, ([^.]+)\.", report)
+            assert current and current[1] in result["text"] and current[2] in result["text"].lower()
+        else:
+            hour, minute = map(int, re.search(r" (\d\d):(\d\d) ", report).groups())
+            times = (f"{hour}:{minute:02}", f"{hour % 12 or 12}:{minute:02}")
+            assert any(re.search(rf"(?<!\d)0?{value}\b", result["text"]) for value in times)
+    assert result["reason"] == "stop", result["text"]
     print("PASS hosted", tool, flush=True)
 
 
