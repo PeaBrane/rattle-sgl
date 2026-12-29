@@ -20,16 +20,19 @@ in the Actions log.
   They cannot establish live visitor quota attribution.
 * The end-to-end job checks [Rattle and AnTT formatting](#formatting)
   and verifies the host and all eight standalone protocol
-  binaries against their Rattle verdicts. It also runs the agent CLI and
-  Space bridge against loopback providers, including Stop, steering,
-  late replies and tool failures. It checks speculative batch
+  binaries against their Rattle verdicts. It runs the [CLI and stock Agents
+  SDK](agents.md#run-both-clients-on-cpu) through the Rust frontend and a
+  scripted device. It also checks the Space bridge and private provider
+  with the pinned Nemotron template, including Stop, steering, late replies
+  and tool failures. It checks speculative batch
   settlement and joint KV/recurrent checkpoint recovery on CPU.
   It exercises the scheduler and loopback HTTP server, holds real CPU
   worker replies across Stop, compares four executor modes against their
   checksum references, rejects five replay corruptions, checks peer and
   lane interleavings, and drives the Rust frontend with and without
-  tool parsing. It exercises local and remote CPU hits, mixed routing
-  pressure, a disconnect during a successful import, and lazy versus
+  tool parsing. It exercises local and remote CPU hits, a stalled CRTC
+  lookup with a full queue and concurrent cancellations, worker restarts,
+  a disconnect during a successful import, and lazy versus
   eager reverse copies. The [hardware checks](device.md#reproduce-the-checks)
   remain separate.
 

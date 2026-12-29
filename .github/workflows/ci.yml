@@ -111,6 +111,8 @@ jobs:
         timeout-minutes: 45
         run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
       - name: Replay the agent CLI and Space bridge against checked controllers
+        env:
+          HF_HUB_OFFLINE: "1"
         run: |
           export RUSTUP_TOOLCHAIN=1.100.1
           checked="$RUNNER_TEMP/rattle-sgl-checked"
@@ -122,8 +124,14 @@ jobs:
           cargo test --locked --manifest-path native/agent/Cargo.toml --all-targets -- --include-ignored
           .venv/bin/python -B native/agent/tests/provider.py \
             --binary native/agent/target/debug/rattle-agent --controller "$RATTLE_AGENT_CONTROLLER"
-          uv pip install --python .venv/bin/python starlette==1.11.2 huggingface-hub==2.8.0
-          .venv/bin/python -B -m unittest demo.test_agent_e2e demo.test_webtool
+          uv pip install --python .venv/bin/python starlette==1.11.2 huggingface-hub==2.8.0 jinja2==3.1.6 markupsafe==3.0.4
+          export RATTLE_NEMOTRON_TEMPLATE="$checked/chat_template.jinja"
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 30 \
+            https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/resolve/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/chat_template.jinja \
+            -o "$RATTLE_NEMOTRON_TEMPLATE"
+          printf '%s  %s\n' ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862 \
+            "$RATTLE_NEMOTRON_TEMPLATE" | sha256sum -c -
+          .venv/bin/python -B -m unittest -v demo.test_agent_e2e demo.test_provider.Inference demo.test_webtool
       - name: Exercise HTTP, SSE, tool calls and OpenEngine gRPC against the checked host
         run: |
           export RUSTUP_TOOLCHAIN=1.100.1
@@ -140,6 +148,14 @@ jobs:
           timeout -k 10s 180s .venv/bin/python -B -m tests.peer_cache "$checked/checked/sgl" "$checked/mock-executor" \
             "$checked/protocols/route" --frontend native/frontend/target/debug/rattle-dynamo
           .venv/bin/python -B -m native.frontend.tests.indexed_tools "${engine[@]}" native/frontend/target/debug/rattle-dynamo
+      - name: Run the real CLI and OpenAI Agents SDK through the Rust frontend on CPU
+        timeout-minutes: 5
+        run: |
+          checked="$RUNNER_TEMP/rattle-sgl-checked"
+          uv pip install --python .venv/bin/python 'openai-agents==0.30.0' 'openai==3.69.1' 'httpx2==2.12.0'
+          .venv/bin/python -B -m tests.agent_stack \
+            --binary "$checked/checked/sgl" --controller "$checked/protocols/agent" \
+            --frontend native/frontend/target/debug/rattle-dynamo --agent native/agent/target/debug/rattle-agent
       - name: Sweep new split-peer schedules and replay independent PD controls
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         timeout-minutes: 8

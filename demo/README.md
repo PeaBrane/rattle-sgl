@@ -196,16 +196,19 @@ node --test demo/*.test.mjs
 RATTLE_SPACE_TEST_BINARY="$SPACE_BRIDGE" \
   RATTLE_AGENT_TEST_BINARY="$CONTROLLER" \
   RATTLE_CHAT_TEST_BINARY="$BINARY" \
-  .venv/bin/python -B -m unittest demo.test_agent_e2e demo.test_webtool
+  .venv/bin/python -B -m unittest demo.test_agent_e2e demo.test_provider.Inference demo.test_webtool
 ```
 
 `SPACE_BRIDGE`, `CONTROLLER` and `BINARY` point to `rattle-space`, the
 Rattle `agent` controller and the `sgl` scheduler, respectively. Replay
 uses real subprocesses and loopback HTTP with a scripted model and a
 simulated visitor grant. It exercises tool result binding, reasoning
-budget, Stop, late ticket retirement and recovery. Set
-`RATTLE_NEMOTRON_TEMPLATE` to the pinned Jinja template for an optional
-rendering check with Jinja2. Hosted model behavior and Hub quota attribution
+budget, Stop, late ticket retirement and recovery. The checked CI job
+downloads only the pinned Nemotron chat template from the model repository
+and verifies its SHA-256 before rendering it with Jinja2. To exercise the
+same path locally, install Jinja2 and set `RATTLE_NEMOTRON_TEMPLATE` to
+that file. Without it, local tests use a JSON fixture. Token counts remain
+synthetic in both cases. Hosted model behavior and Hub quota attribution
 require separate checks.
 
 ## Real model replay on an A100
