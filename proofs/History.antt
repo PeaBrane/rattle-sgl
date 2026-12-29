@@ -46,7 +46,7 @@ abbrev pub Visit : Type 0
 Visit = Bool × ℕ × ℕ × ℕ × ℕ
 
 abbrev pub waiting : ℕ → Bool → ℕ → List Visit → Type 0
-waiting bound credit ahead [] = 0 ≡ 0
+waiting bound credit ahead [] = interference credit credit 0 0 bound
 waiting bound credit ahead (e ∷ es) =
     interference credit e.0 e.1 e.2 bound ×
     (e.3 + e.4 ≤ ahead + e.2) × waiting bound e.0 e.4 es
