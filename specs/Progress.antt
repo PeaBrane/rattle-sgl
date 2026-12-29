@@ -1,0 +1,19 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.sgl.specs.Accounting use sumBy
+from std.List use List, [], foldl, ◌∷◌
+
+abbrev pub remaining {ℓ} : {E : Type ℓ} → (E → ℕ) → ℕ → List E → ℕ
+remaining after = foldl λ _ e. after e
+
+mod _ {ℓ} {E : Type ℓ} (spent credit after : E → ℕ) where
+  -- Slack permits discarded work. A step may also stutter without spending or adding work.
+  abbrev pub balanced : ℕ → List E → Type 0
+  balanced before [] = Unit {0}
+  balanced before (e ∷ es) = (spent e + after e ≤ before + credit e) × balanced (after e) es
+
+  -- A bound on work over any finite trace, independent of how many idle steps occur.
+  pub work_bound : (initial : ℕ) (es : List E)
+      → balanced initial es
+      → sumBy spent es + remaining after initial es ≤ initial + sumBy credit es
+  work_bound initial [] ok = omega
+  work_bound initial (e ∷ es) ok = omega (ok.0, work_bound (after e) es ok.1)

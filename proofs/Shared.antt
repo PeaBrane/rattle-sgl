@@ -1,6 +1,6 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Shared ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_bound, at_end, at_front, at_set_other, at_set_same
@@ -8,6 +8,8 @@ from Rattle.sgl.crate.needs use
     ledger-close-returns-clause-survivor-goal, ledger-close-returns-clause-survivor_funded-goal,
     ledger-grow-returns-clause-survivor-goal, ledger-reserve-returns-clause-survivor-goal
 from Rattle.sgl.specs use copinned, granted, live, occupied, releasable, released
+from Rattle.sgl.specs.Accounting use sumBy-set
+from Rattle.sgl.specs.Ownership use preserve
 from RattleGenerated.Prelude use
     List, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-set, set
@@ -16,10 +18,7 @@ from std.Path use ap, sym, ◌∙◌
 pub occupancy_write : (xs : List ℕ) (p old new : ℕ)
     → get_elem? xs p ≡ Some old
     → occupied (set xs p new) + live old ≡ occupied xs + live new
-occupancy_write [] zero old new present = grind
-occupancy_write [] (suc p) old new present = grind
-occupancy_write (n ∷ xs) zero old new present = grind
-occupancy_write (n ∷ xs) (suc p) old new present = omega (occupancy_write xs p old new present)
+occupancy_write = sumBy-set live
 
 -- A fresh page is absent from the old row. In the extended row it occurs
 -- at exactly the new last index, and no old member moves.
@@ -67,8 +66,7 @@ pub exchange : (refs row peer : List ℕ) → copinned refs row peer → copinne
 exchange refs row peer both =
     (both.1, both.0, λ i j p bound here limit there. both.2 j i p limit there bound here)
 
--- If a peer pin became zero, it cannot have been in the acquired row,
--- so the off-row frame would force it to have been zero beforehand.
+-- Every peer pin survives an increment. Shared pins now have at least two readers.
 pub after_grant : (before after row peer : List ℕ)
     → length after ≡ length before
     → granted before after row (length row)
@@ -76,11 +74,7 @@ pub after_grant : (before after row peer : List ℕ)
     → releasable before peer
     → copinned after row peer
 after_grant before after row peer size delta held prior = (held,
-    λ j p bound here.
-      let old = prior j p bound here in
-      (omega old.0,
-        λ dead. old.1 (sym (delta.1 p λ i limit there. (held i p limit there).1 dead) ∙ dead),
-        old.2),
+    preserve before after row (length row) (λ n. n + 1) peer 0 size delta prior grind,
     λ i j p limit there bound here.
       let old = prior j p bound here in
       let present = get_elem?-eq-get_or before 0 old.0 in
@@ -109,23 +103,14 @@ after_growth refs row peer p fresh both =
           | inr last ↦ absurd (apart last.1)
         ])
 
--- A zero after release rules out membership of the closed row: a
--- common pin had at least two readers and lost exactly one. The frame
--- then contradicts the peer's original pin, even on a disjoint page.
+-- At an intersection the old count excludes both zero and one.
 pub after_release : (before after row peer : List ℕ)
     → length after ≡ length before
     → released before after row (length row)
     → copinned before row peer
     → releasable after peer
-after_release before after row peer size delta both j p bound here =
-    let old = both.1 j p bound here in
-    let present = get_elem?-eq-get_or before 0 old.0 in
-    let shared : (i : ℕ) → i < length row → get_elem? row i ≡ Some p → get_elem? after p ≢ Some 0 =
-      λ i limit there.
-        let multiple = both.2 i j p limit there bound here in
-        let left = delta.0 i p (get_or before p 0) limit there present in grind old.1 in
-    (omega old.0, λ dead. old.1 (sym (delta.1 p λ i limit there. shared i limit there dead) ∙ dead),
-      old.2)
+after_release before after row peer size delta both =
+    preserve before after row (length row) (λ n. n - 1) peer 0 size delta both.1 (grind only both.2)
 
 -- Count distinct occupied slots by clearing the head in the proof only.
 -- Uniqueness ensures the remaining row still witnesses all its pins.

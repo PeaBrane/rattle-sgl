@@ -1,3 +1,6 @@
+pub mod Fencing
+pub mod Publication
+pub from Rattle.sgl.specs.Publication use publication
 from RattleGenerated.Prelude use Bool, cond, eqb, leb, ltb, not, ℕ, ◌&&◌, ◌+◌, ◌||◌
 
 abbrev pub Slots : Type 0

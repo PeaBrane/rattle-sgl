@@ -103,6 +103,8 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: false
+      - name: Compare the vendored AnTT proofs with the pinned library
+        run: tools/systems.sh --check
       - name: Prepare the Linux build dependencies
         run: |
           sudo apt-get update

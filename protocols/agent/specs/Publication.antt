@@ -1,0 +1,44 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.sgl.specs.Fencing use Frame, after_seal, history, step
+from native.Bool use eqb, leb
+from std.Bool use Bool, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- Both channels close during drain (4–6). Phase 7 permits text only.
+abbrev pub sealed : Bool → ℕ → Bool
+sealed reasoning phase = leb 4 phase && (reasoning || leb phase 6)
+
+-- DRAIN_STEER or DRAIN_STOP. Published DELTA or REASONING_DONE
+-- also closes the reasoning channel.
+abbrev pub closes : Bool → ℕ → ℕ → Bool
+closes reasoning op result =
+    eqb result 4 || eqb result 5 || (reasoning && eqb result 7 && (eqb op 4 || eqb op 12))
+
+abbrev pub publication : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+publication reasoning old p new q epoch op result =
+    step (old, sealed reasoning p)
+      ((new, sealed reasoning q), epoch, eqb result 7 && (not reasoning || eqb op 11))
+    × (closes reasoning op result ≡ true → (new ≡ old) × (sealed reasoning q ≡ true))
+
+-- The first and last frames come from turn.step. Project intervening
+-- calls to the same channel and turn, including refusals and QUIET.
+pub no_late_publication :
+    (reasoning : Bool) (old p new q epoch op grant : ℕ) (frames : List Frame)
+    (before r after s tag event result : ℕ)
+    → publication reasoning old p new q epoch op grant
+    → closes reasoning op grant ≡ true
+    → history (new, sealed reasoning q) frames (before, sealed reasoning r)
+    → publication reasoning before r after s tag event result
+    → tag ≤ old
+    → (reasoning ≡ true → event ≡ 11)
+    → result ≢ 7
+no_late_publication reasoning old p new q epoch op grant frames before r after s tag event result
+      first closed middle last stale channel =
+    let seal = first.1 closed in
+    let denied =
+      after_seal (new, sealed reasoning q) (before, sealed reasoning r) frames
+        ((after, sealed reasoning s), tag, eqb result 7 && (not reasoning || eqb event 11)) seal.1
+        middle last.0 (grind seal.0) in
+    grind

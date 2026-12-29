@@ -1,0 +1,31 @@
+-- Native natural-valued weights on arbitrary lists.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.List use drop, get_elem?, set, take, take-append-drop
+from std.List use List, [], foldr, ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ} {A : Type ℓ} (f : A → ℕ) where
+  abbrev pub sumBy : List A → ℕ
+  sumBy xs = foldr (λ x total. f x + total) 0 xs
+
+  pub sumBy-append : (xs ys : List A) → sumBy (xs ++ ys) ≡ sumBy xs + sumBy ys
+  sumBy-append [] ys = omega
+  sumBy-append (x ∷ xs) ys = omega (sumBy-append xs ys)
+
+  pub sumBy-take-drop : (xs : List A) (i : ℕ) → sumBy xs ≡ sumBy (take i xs) + sumBy (drop i xs)
+  sumBy-take-drop xs i =
+      ap sumBy (sym (take-append-drop i xs)) ∙ sumBy-append (take i xs) (drop i xs)
+
+  -- The lookup ties the old weight to the updated slot and rules out a no-op out of bounds.
+  pub sumBy-set : (xs : List A) (i : ℕ) (old new : A)
+      → get_elem? xs i ≡ some old
+      → sumBy (set xs i new) + f old ≡ sumBy xs + f new
+  sumBy-set [] i old new h = absurd (none-ne-some old h)
+  sumBy-set (x ∷ xs) zero old new h = omega (ap f (some-injective x old h))
+  sumBy-set (x ∷ xs) (suc i) old new h = omega (sumBy-set xs i old new h)
+
+  pub weight-le-sumBy : (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → f x ≤ sumBy xs
+  weight-le-sumBy [] i x h = absurd (none-ne-some x h)
+  weight-le-sumBy (y ∷ ys) zero x h = omega (ap f (some-injective y x h))
+  weight-le-sumBy (y ∷ ys) (suc i) x h = omega (weight-le-sumBy ys i x h)

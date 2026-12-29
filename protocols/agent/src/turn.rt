@@ -164,6 +164,12 @@ pub fn step(t: &mut Turn, epoch: u8, op: u8, value: u8) -> u8
     ensures sealed {
         4 ≤ t.old.phase → t.new.epoch ≡ t.old.epoch → 4 ≤ t.new.phase
     }
+    ensures stream_history {
+        specs.publication false t.old.epoch t.old.phase t.new.epoch t.new.phase epoch op result
+    }
+    ensures reasoning_history {
+        specs.publication true t.old.epoch t.old.phase t.new.epoch t.new.phase epoch op result
+    }
     ensures answer { result ≡ 3 → t.new.phase ≡ 3 }
     ensures settling {
         ((result ≡ 6) ⊎ (result ≡ 10) ⊎ (result ≡ 11)) →

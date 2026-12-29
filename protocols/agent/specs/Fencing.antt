@@ -1,0 +1,46 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- One logical owner. Project its state to (epoch, sealed). Epochs may
+-- skip but must never wrap or reset within a history.
+abbrev pub Gate : Type 0
+Gate = ℕ × Bool
+
+-- (gate after the step, event's epoch, effect granted). Use the epoch
+-- carried by the event, even for a rejected or delayed submission.
+abbrev pub Frame : Type 0
+Frame = Gate × ℕ × Bool
+
+abbrev pub advances : Gate → Gate → Type 0
+advances a b = (a.0 ≤ b.0) × (a.0 ≡ b.0 → a.1 ≡ true → b.1 ≡ true)
+
+-- A grant checks the gate before the step. The step itself may seal it.
+abbrev pub step : Gate → Frame → Type 0
+step a f = advances a f.0 × (f.2 ≡ true → (f.1 ≡ a.0) × (a.1 ≡ false))
+
+abbrev pub history : Gate → List Frame → Gate → Type 0
+history a [] b = a ≡ b
+history a (f ∷ fs) b = step a f × history f.0 fs b
+
+pub compose : (a b : Gate) (fs : List Frame) → history a fs b → advances a b
+compose a b [] same = grind
+compose a b (f ∷ fs) ok = let first = ok.0.0 in let rest = compose f.0 b fs ok.1 in grind
+
+-- Pick any earlier gate and any later grant. The intervening history
+-- may include rejections, repeated seals, and any number of restarts.
+pub fresh : (a b : Gate) (fs : List Frame) (f : Frame)
+    → history a fs b
+    → step b f
+    → f.2 ≡ true
+    → (a.0 ≤ f.1) × (a.1 ≡ true → a.0 < f.1)
+fresh a b fs f ok edge granted = let prior = compose a b fs ok in let gate = edge.1 granted in grind
+
+pub after_seal : (a b : Gate) (fs : List Frame) (f : Frame)
+    → a.1 ≡ true
+    → history a fs b
+    → step b f
+    → f.1 ≤ a.0
+    → f.2 ≡ false
+after_seal a b fs f sealed ok edge stale = let newer = fresh a b fs f ok edge in grind

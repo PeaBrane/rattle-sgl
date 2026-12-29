@@ -1,0 +1,61 @@
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use some, some-injective
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ} {A : Type ℓ} where
+  -- Indices are distinct within one row. Other rows can share any of them.
+  abbrev pub valid : List A → List ℕ → A → Type ℓ
+  valid slots row blocked =
+      (i p : ℕ)
+      → i < length row
+      → get_elem? row i ≡ some p
+      → (p < length slots)
+        × (get_elem? slots p ≢ some blocked)
+        × ((j : ℕ) → j < length row → get_elem? row j ≡ some p → i ≡ j)
+
+  -- The visited prefix specifies the write set. Each update is relative
+  -- to the original value, so duplicate indices do not compound the change.
+  abbrev pub sparse_update : List A → List A → List ℕ → ℕ → (A → A) → Type ℓ
+  sparse_update before after writes stop step =
+      ((i p : ℕ) (x : A)
+        → i < stop
+        → get_elem? writes i ≡ some p
+        → get_elem? before p ≡ some x
+        → get_elem? after p ≡ some (step x))
+      × ((p : ℕ)
+          → ((i : ℕ) → i < stop → get_elem? writes i ≢ some p)
+          → get_elem? after p ≡ get_elem? before p)
+
+  -- Only intersections need a local safety argument. A blocked slot
+  -- would rule out every write to it, forcing its old value by the frame.
+  pub preserve :
+      (before after : List A) (writes : List ℕ) (stop : ℕ) (step : A → A) (row : List ℕ)
+      (blocked : A)
+      → length after ≡ length before
+      → sparse_update before after writes stop step
+      → valid before row blocked
+      → ((i j p : ℕ) (x : A)
+          → i < stop
+          → get_elem? writes i ≡ some p
+          → j < length row
+          → get_elem? row j ≡ some p
+          → get_elem? before p ≡ some x
+          → x ≢ blocked
+          → step x ≢ blocked)
+      → valid after row blocked
+  preserve before after writes stop step row blocked size change prior safe j p bound here =
+      let old = prior j p bound here in
+      let x = get_or before p blocked in
+      let present = get_elem?-eq-get_or before blocked old.0 in
+      let live : x ≢ blocked = λ eq. old.1 (present ∙ ap some eq) in
+      (rw size old.0,
+        λ dead.
+          let absent : (i : ℕ) → i < stop → get_elem? writes i ≢ some p = λ i limit there.
+            let updated = change.0 i p x limit there present in
+            safe i j p x limit there bound here present live
+              (some-injective (step x) blocked (sym updated ∙ dead)) in
+          old.1 (sym (change.1 p absent) ∙ dead),
+        old.2)
