@@ -224,7 +224,7 @@ class ColdLane(TestCase):
                 self.assertEqual((yield 4), (MAX_PROMPT, list(range(65)), [4]))
                 self.assertIsNone((yield 5))
 
-            lane = Lane(root / "scheduler", worker, str, {0}, None)
+            lane = Lane(root / "scheduler", worker, lambda ids: "".join(map(str, ids)), {0}, None)
             for rid in (1, 2):
                 child = scheduler(("80 16 1 1024", None), (f"S {rid} 2 {prompt_ids}", "1"),
                                   ("P", f"1 {rid} 1 0 64 1024 {pages} {prompt_ids}"),
@@ -236,6 +236,7 @@ class ColdLane(TestCase):
                 with patch("runtime.chat.subprocess.Popen", side_effect=child):
                     lane.generate("same-session", prompt, 2, StopSignal(), events.append)
                 self.assertEqual([e["type"] for e in events], ["start", "update", "update", "done"])
+                self.assertEqual([e["text"] for e in events[1:]], ["4", "45", "45"])
                 for event in events[:-1]:
                     self.assertEqual(set(event["stats"]), {"active", "waiting"})
                 self.assertEqual(events[0]["cached_tokens"], 0)

@@ -7,7 +7,7 @@ import subprocess
 from time import monotonic
 
 from .chat import MAX_GENERATION
-from .provider import Provider, answer_text
+from .provider import Provider
 from .webtool import InvalidTurn
 
 
@@ -82,11 +82,12 @@ class Stream:
                     or self.final["completion_tokens"] != frame["completion_tokens"]
                     or self.final["text_length"] != len(self.text)
                     or self.final["reasoning_length"] != len(self.reasoning)
-                    or (frame["text"] != self.text and frame["text"] != answer_text(self.text, final=False))
+                    or not self.text.startswith(frame["text"])
+                    or len(self.text) - len(frame["text"]) != self.final.get("final_chars", 0)
                     or frame.get("reasoning", "") != self.reasoning):
                 raise RuntimeError("Incomplete agent reply")
-            # A literal comparison can become unambiguous only on the final
-            # frame. It still requires the agent's committed delta and length.
+            # Deferred text still requires a matching final provider receipt
+            # and a delta committed by the agent.
             frame["text"] = self.text
             frame["reason"] = self.final["reason"]
         self.emit(frame)

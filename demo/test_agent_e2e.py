@@ -321,17 +321,111 @@ class SpaceAgent(IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1]["reasoning_end"], "budget")
         self.assertEqual(frames[-1]["text"], "answer")
 
-    async def test_unexpected_reasoning_is_fenced_on_direct_auto_and_tool_turns(self):
+    async def test_reopened_reasoning_is_private_on_direct_auto_and_tool_turns(self):
         for tool, plan, level, before in [(None, [], "off", ""), ("auto", ["]"], "off", "ok"),
                                           ("calculate", ["77*53</parameter></function></tool_call>"],
                                            "low", "first</think>ok")]:
             with self.subTest(tool=tool):
-                response = await self.begin(*plan, before + "<think>hidden</think>tail",
+                response = await self.begin(*plan, before + "<think>hidden<THINK>nested</think>"
+                                            "still hidden< / THINK >tail</think>",
                                             tool=tool, thinking=level)
-                frames = await self.finish(response, "error")
-                self.assertIn("unexpected reasoning tag", frames[-1]["message"])
-                self.assertTrue(all("ok".startswith(f.get("text", "")) for f in frames))
+                frames = await self.finish(response)
+                expected = "oktail" if before else "tail"
+                self.assertEqual(frames[-1]["text"], expected)
+                self.assertTrue(all(expected.startswith(f.get("text", "")) for f in frames))
                 self.assertNotIn("hidden", str(frames))
+                self.assertNotIn("nested", str(frames))
+
+    async def test_auto_low_forced_close_then_wrapped_answer_and_late_close(self):
+        self.force_close = 48
+        plan = '["calculate","77 * 53"]]'
+        reply = ("x" * 48 + "!unconfirmed notes\n<response>40<think>hidden</think>81"
+                 "</response>\n</think>")
+        frames = await self.finish(await self.begin(plan, reply, tool="auto", thinking="low"))
+        self.assertEqual([r["rattle_phase"] for r in self.wire], ["plan", "answer"])
+        self.assertEqual(frames[-1]["reasoning_end"], "budget")
+        self.assertEqual(frames[-1]["reasoning"], "x" * 48)
+        self.assertEqual(frames[-1]["completion_tokens"], len(reply))
+        self.assertEqual(frames[-1]["text"], "4081")
+        self.assertTrue(any(f.get("text") == "40" for f in frames))
+        self.assertTrue(all("4081".startswith(f.get("text", "")) for f in frames))
+        self.assertNotIn("hidden", str(frames))
+        self.assertNotIn("unconfirmed", str(frames))
+
+    async def test_hidden_only_or_unclosed_block_does_not_poison_next_turn(self):
+        for reply in ("<think>hidden", "<think>hidden</think>"):
+            frames = await self.finish(await self.begin(reply), "error")
+            self.assertIn("no answer", frames[-1]["message"])
+            self.assertNotIn("hidden", str(frames))
+        frames = await self.finish(await self.begin("OK<think>hidden"))
+        self.assertEqual(frames[-1]["text"], "OK")
+        self.assertNotIn("hidden", str(frames))
+        frames = await self.finish(await self.begin("Next", owner="second"))
+        self.assertEqual(frames[-1]["text"], "Next")
+
+    async def test_echo_then_nested_thought_and_truncated_closer(self):
+        reply = "<think><think>nested</think>outer</think>OK</thi"
+        frames = await self.finish(await self.begin(reply, thinking="high"))
+        self.assertEqual(frames[-1]["text"], "OK")
+        self.assertEqual(frames[-1]["reasoning"], "outer")
+        self.assertNotIn("nested", str(frames))
+        self.assertTrue(all("OK".startswith(f.get("text", "")) for f in frames))
+
+    async def test_late_close_replaces_unconfirmed_text_without_reopening_thinking(self):
+        self.force_close = 48
+        for tail in ("discard</think>42", "discard< / THINK >42", "<think>hidden</think>42",
+                     "<response>42</response>discard", "42"):
+            with self.subTest(tail=tail):
+                frames = await self.finish(await self.begin("x" * 48 + "!" + tail, thinking="low"))
+                self.assertEqual(frames[-1]["text"], "42")
+                self.assertEqual(frames[-1]["reasoning"], "x" * 48)
+                self.assertTrue(all("42".startswith(f.get("text", "")) for f in frames))
+                self.assertFalse(any(f.get("thinking") for f in frames if f.get("completion_tokens", 0) > 48))
+
+    async def test_stop_before_late_close_never_commits_unconfirmed_text(self):
+        self.force_close = 48
+        self.block = 54
+        updates = []
+        observe = self.app.gateway.Stream.observe
+
+        def capture(stream, frame):
+            if frame["type"] == "update":
+                updates.append(frame["text_length"])
+            observe(stream, frame)
+
+        self.enterContext(patch.object(self.app.gateway.Stream, "observe", capture))
+        response = await self.begin("x" * 48 + "!notes</think>answer", thinking="low")
+        self.assertTrue(await asyncio.to_thread(self.pending.wait, WAIT))
+        key = dict(id=self.body["id"])
+        self.assertTrue((await self.app.cancel(post(key, "/stop")))["accepted"])
+        self.resume.set()
+        frames = await self.finish(response, "cancelled")
+        self.assertEqual(updates, [0] * self.block)
+        self.assertFalse(any(f.get("text") for f in frames))
+        self.assertEqual(len(self.cancelled), 1)
+
+    async def test_visible_second_tool_call_is_still_rejected_after_recovery(self):
+        response = await self.begin('["calculate","4+6"]]', "10<think>hidden</think><tool_call>again",
+                                    tool="auto")
+        frames = await self.finish(response, "error")
+        self.assertIn("second round", frames[-1]["message"])
+        self.assertNotIn("hidden", str(frames))
+        self.assertEqual([row["rattle_phase"] for row in self.wire], ["plan", "answer"])
+
+    async def test_stop_inside_reopened_thought_drops_late_content_and_drains(self):
+        self.block = len("OK<think>hidden")
+        response = await self.begin("OK<think>hidden</think>late")
+        self.assertTrue(await asyncio.to_thread(self.pending.wait, WAIT))
+        key = dict(id=self.body["id"])
+        self.assertTrue((await self.app.cancel(post(key, "/stop")))["accepted"])
+        self.resume.set()
+        frames = await self.finish(response, "cancelled")
+        self.assertTrue(all("OK".startswith(f.get("text", "")) for f in frames))
+        self.assertNotIn("hidden", str(frames))
+        self.assertEqual(len(self.cancelled), 1)
+        self.block = None
+        frames = await self.finish(await self.begin("OK", owner="second"))
+        self.assertEqual(frames[-1]["text"], "OK")
 
     async def test_reasoning_without_answer_is_actionable_and_recovers(self):
         frames = await self.finish(await self.begin("idea</think>", thinking="low"), "error")

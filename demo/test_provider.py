@@ -42,13 +42,22 @@ def answer_messages(calls, *results):
 
 class Endpoint(TestCase):
     def test_reserved_reasoning_markers_are_withheld_across_every_split(self):
-        for marker in ("<think>", "</think>", "< THINK >", "< / think>"):
-            for split in range(1, len(marker)):
-                self.assertEqual(provider.answer_text("ok" + marker[:split], False), "ok")
-            with self.assertRaises(webtool.InvalidTurn):
-                provider.answer_text("ok" + marker + "hidden", True)
+        for reply in ("ok<think>hidden</think>tail", "ok</think>tail",
+                      "ok< THINK >hidden< / think>tail", "ok<think mode='on'>hidden</think>tail",
+                      "ok<think>hidden<think>inner</think>hidden</think>tail"):
+            for split in range(1, len(reply)):
+                pieces = [reply[:split], reply[split:]]
+                turn = chat.Completion(lambda ids: "".join(pieces[i] for i in ids), 2, "off")
+                turn.append(0)
+                self.assertTrue("oktail".startswith(turn.fields["text"]), (reply, split))
+                turn.append(1)
+                self.assertEqual(turn.fields["text"], "oktail")
         for literal in ("2 < 3", "<thread>", "<thinker>", "<", "x </", "x < t"):
-            self.assertEqual(provider.answer_text(literal, True), literal)
+            turn = chat.Completion(lambda ids: "".join(map(chr, ids)), 32, "off")
+            for char in literal:
+                turn.append(ord(char))
+            turn.finish()
+            self.assertEqual(turn.fields["text"], literal)
 
     def test_per_turn_capability_no_logs_and_bounded_input(self):
         log, lane = StringIO(), Mock()
@@ -59,7 +68,13 @@ class Endpoint(TestCase):
             self.assertEqual(post(server, key=key)[0], 401)
             self.assertEqual(post(server, key="")[0], 401)
             self.assertEqual(post(server, stream=False)[0], 400)
-            self.assertEqual(post(server, messages=["x" * 131072])[0], 413)
+            # The server must reject this length before reading the body.
+            # Writing the full rejected body can reset the connection on Linux.
+            with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as conn:
+                headers = {"Authorization": "Bearer " + server.key, "Content-Length": "131073"}
+                conn.request("POST", "/v1/chat/completions", headers=headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 413)
         self.assertEqual(log.getvalue(), "")
         lane.generate.assert_not_called()
         self.assertFalse(server.thread.is_alive())
