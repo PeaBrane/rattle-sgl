@@ -253,12 +253,14 @@ require separate checks.
 
 ## Real model replay on an A100
 
-The [pinned Rust library](space/device.py) matched all 30 greedy token IDs
-in [Nemotron parity](../tests/nemo_parity.py) on an A100 80 GB. The test
-used Transformers 5.5.4 and PyTorch 2.9.1 as an independent BF16 reference.
-It covered prompts of 1, 16 and 33 tokens, four fixed decode inputs per
-prompt, and a repeat after discarding a different history. This checks
-token choices on short sequences. It does not establish logit equality.
+The [pinned Rust library](space/device.py) matched all 50 greedy token IDs
+across two [Nemotron parity](../tests/nemo_parity.py) runs on an A100 80 GB.
+Transformers 5.5.4 and PyTorch 2.9.1 supplied the independent BF16 reference.
+One run covered 1, 16 and 33 tokens, the other 512 and 1,024. Each prompt
+had four fixed decode inputs and a repeat after discarding a different
+history. This checks token choices, with no claim of logit equality.
+A separate native capacity check advanced a 1,024-token prompt through
+577 more inputs to the 1,601-token state limit.
 
 With the checked scheduler, both models answered `Paris` twice. Lite
 reused 16 of 30 tokens on its second turn. Nemotron started cold each

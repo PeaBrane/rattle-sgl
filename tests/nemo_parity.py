@@ -19,8 +19,8 @@ from runtime.chat import WIDTH
 from runtime.engine import Engine, LIBRARY, NEMOTRON
 
 
-# Exercise a singleton, a page boundary and the tiled expert path. Continuations
-# are fixed by the text, so an incorrect prediction cannot change later inputs.
+# Cover the page boundary, tiled experts and the maximum chat prefill.
+# Fixed continuations keep incorrect predictions from changing later inputs.
 PROMPTS = (
     (1, "1, 2, 3, 4, 5, 6"),
     (16, "The days of the week are Monday, Tuesday, Wednesday, Thursday, Friday, Saturday and Sunday. "
@@ -28,6 +28,8 @@ PROMPTS = (
     (33, "The capital of France is Paris. The capital of Italy is Rome. "
          "The capital of Germany is Berlin. The capital of Japan is Tokyo. "
          "The capital of Spain is Madrid. The capital of Canada is Ottawa."),
+    (512, " ".join(f"The numbered card for shelf {i} is blue." for i in range(180))),
+    (1024, " ".join(f"Row {i} lists three cities: Rome, Berlin and Paris." for i in range(140))),
 )
 DECODE = 4
 
@@ -179,7 +181,7 @@ class TeacherForcing(unittest.TestCase):
                 end = start + len(inputs)
                 row = yield 999 if restarted and end == 34 else end
 
-        tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: list(range(40)))
+        tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: list(range(1028)))
         engine = SimpleNamespace(model_name="test", revision="123", directory=Path.cwd(),
                                  eos={0}, tokenizer=tokenizer, steps=steps)
         report = dict(model="test", revision="123", directory=str(Path.cwd()), eos=[0], cases=[])
@@ -188,7 +190,7 @@ class TeacherForcing(unittest.TestCase):
             report["cases"].append(dict(prompt=prompt, forced=forced, steps=expected))
         compare(engine, report)
         self.assertFalse(report["passed"])
-        self.assertEqual(report["predictions"], 30)
+        self.assertEqual(report["predictions"], 50)
         self.assertEqual(report["mismatches"], [
             dict(case=2, phase="restart", native=999, reference=dict(end=34, token=34)),
         ])
