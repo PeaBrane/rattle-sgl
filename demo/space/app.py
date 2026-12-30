@@ -3,7 +3,6 @@ import asyncio
 from contextlib import asynccontextmanager, closing, nullcontext
 from copy import copy
 import json
-import math
 from pathlib import Path
 import socket
 import tempfile
@@ -14,119 +13,38 @@ from spaces.zero import ZeroGPUMiddleware, ZeroGPUQuotaExceeded, ZeroGPUPendingC
 import gradio as gr
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 import uvicorn
 
-import webtool
-from chat import (CLOSE_THINK, KEY, Lane, MAX_DOCUMENT, MAX_GENERATION, MAX_PROMPT,
-                  PAGES, WIDTH, StopSignal, TurnResponse, install, validate)
-from toolplan import direct_only
+from device import executor
+from hosting import TurnResponse, install
+from runtime import webtool
+from runtime.chat import (KEY, Lane, MAX_DOCUMENT, MAX_GENERATION, MAX_PROMPT,
+                          StopSignal, validate)
+from runtime.engine import Engine
 
 if not spaces.zero.zerogpu_mode_enabled():
     raise RuntimeError("Free ZeroGPU is required")
 
 HYBRID = False
 if HYBRID:
-    import gateway
-    import helper
+    from runtime import gateway, helper
     from artifacts import install_agent
 
-    MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
-    REV = "bf77c3174f68ad409e1c2aa60daeb46e32d1c606"
-else:
-    MODEL = "Qwen/Qwen3-0.6B"
-    REV = "c1899de289a04d12100db370d81485cdf75e47ca"
 ROOT = tempfile.TemporaryDirectory(prefix="chat-")
 BINARY = install(ROOT.name)
 if HYBRID:
     AGENT = install_agent(ROOT.name)
     TOOLS = ROOT.name + "/tools.sock"
 INDEX = Path("index.html").read_text()
-TOKENIZER = AutoTokenizer.from_pretrained(MODEL, revision=REV, trust_remote_code=False)
-MODEL_GPU, loading = AutoModelForCausalLM.from_pretrained(
-    MODEL, revision=REV, dtype=torch.bfloat16, use_safetensors=True,
-    attn_implementation="sdpa", trust_remote_code=False, output_loading_info=True,
-)
-if any(loading.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
-    raise RuntimeError("Checkpoint does not match the model")
-CFG = MODEL_GPU.config
-if HYBRID:
-    if CFG.model_type != "nemotron_h" or CFG.num_hidden_layers != 52:
-        raise RuntimeError("Unexpected hybrid architecture")
-    if (TOKENIZER.encode("</think>", add_special_tokens=False) != [CLOSE_THINK]
-            or TOKENIZER.decode([CLOSE_THINK], skip_special_tokens=True) != "</think>"):
-        raise RuntimeError("Unexpected Nemotron thinking delimiter")
-    KV_BYTES = None
-else:
-    KV_SHAPE = (PAGES * WIDTH, CFG.num_hidden_layers, 2, CFG.num_key_value_heads, CFG.head_dim)
-    KV_BYTES = math.prod(KV_SHAPE) * 2
-MODEL_GPU.eval().to("cuda")
-print("Loaded", MODEL, REV, CFG.num_hidden_layers, "layers", flush=True)
-
-
-def slot_ids(table, length):
-    return torch.tensor([table[i // WIDTH] * WIDTH + i % WIDTH for i in range(length)],
-                        dtype=torch.long, device="cpu")
-
-
-def forward(filename, row):
-    # Each GPU grant has fresh device KV. Only a completed turn may update the host pages.
-    if row[0] and Path(filename).stat().st_size != KV_BYTES:
-        raise RuntimeError("Incomplete KV backing file")
-    host = torch.from_file(filename, shared=True, size=math.prod(KV_SHAPE),
-                           dtype=torch.bfloat16, device="cpu").view(KV_SHAPE)
-    past = DynamicCache(config=CFG)
-    start, pages, _ = row
-    if start:
-        block = host.index_select(0, slot_ids(pages, start)).to("cuda").permute(1, 2, 3, 0, 4)
-        for i, layer in enumerate(block):
-            past.update(layer[0:1], layer[1:2], i)
-    while row is not None:
-        pos, pages, tokens = row
-        if pos != past.get_seq_length():
-            raise RuntimeError("Cache boundary mismatch")
-        with torch.inference_mode():
-            inputs = torch.tensor([tokens], device="cuda")
-            result = MODEL_GPU(input_ids=inputs, past_key_values=past, use_cache=True,
-                               logits_to_keep=1)
-            token = result.logits[0, -1].argmax().item()
-        row = yield token
-    with torch.inference_mode():
-        end = past.get_seq_length()
-        indices = slot_ids(pages, end)[start:]
-        suffix = torch.stack([torch.cat((layer.keys, layer.values), dim=0)[:, :, start:]
-                              for layer in past.layers])
-        host.index_copy_(0, indices, suffix.permute(3, 0, 1, 2, 4).cpu())
-
-
-def hybrid_forward(row):
-    # A full prefill initializes convolution, SSM and attention together. Only
-    # single-token decode may extend that state within this GPU allocation.
-    past = None
-    position = 0
-    while row is not None:
-        start, _, tokens = row
-        if start != position or (position and len(tokens) != 1):
-            raise RuntimeError("Hybrid state boundary mismatch")
-        with torch.inference_mode():
-            inputs = torch.tensor([tokens], device="cuda")
-            result = MODEL_GPU(input_ids=inputs, past_key_values=past, use_cache=True,
-                               logits_to_keep=1)
-            past = result.past_key_values
-            position += len(tokens)
-            if past is None or past.get_seq_length() != position:
-                raise RuntimeError("Incomplete hybrid state")
-            logits = result.logits[0, -1]
-            if not torch.isfinite(logits).all().item():
-                raise RuntimeError("Nonfinite logits")
-            token = logits.argmax().item()
-        row = yield token
+ENGINE = Engine(HYBRID, library=executor(ROOT.name))
+MODEL = ENGINE.model_name
+TOKENIZER = ENGINE.tokenizer
+print("Rust executor ready", MODEL, ENGINE.revision, flush=True)
 
 
 @spaces.GPU(**({"size": "xlarge", "duration": 35} if HYBRID else {"duration": 15}))
 def gpu_steps(address, filename, row):
-    worker = webtool.cold_batches(hybrid_forward, row) if HYBRID else forward(filename, row)
+    worker = ENGINE.steps(filename, row)
     with socket.socket(socket.AF_UNIX) as peer, closing(worker) as model:
         peer.settimeout(15)
         peer.connect(address)
@@ -169,8 +87,7 @@ def decode(tokens):
     return TOKENIZER.decode(tokens, skip_special_tokens=True).rstrip("\ufffd")
 
 
-eos = MODEL_GPU.generation_config.eos_token_id
-lane = Lane(BINARY, steps, decode, set(eos if isinstance(eos, list) else [eos]), KV_BYTES)
+lane = Lane(BINARY, steps, decode, ENGINE.eos, ENGINE.kv_bytes)
 running = {}
 expiry = None
 
@@ -287,10 +204,7 @@ async def chat(request: Request):
         raise HTTPException(400, str(exc)) from None
     if running:
         raise HTTPException(429, "Rattle is serving another turn. Please try again shortly.")
-    if body.get("tool") == "auto" and direct_only(body["messages"][-1]["content"]):
-        del body["tool"]
-    tokens = webtool.prompt_ids(TOKENIZER, body["messages"], tool=body.get("tool"),
-                                thinking=body.get("thinking", "off") != "off")
+    tokens = webtool.prepare(TOKENIZER, body)
     if len(tokens) > MAX_PROMPT:
         raise HTTPException(413, "This chat exceeds 1,024 tokens. Shorten it or start a new chat.")
     if expiry is not None:

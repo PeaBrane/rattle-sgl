@@ -22,7 +22,9 @@ If the GPU is busy or quota runs out, try again later. There is no paid fallback
 
 The [Rattle-SGL server and companion](https://github.com/PeaBrane/rattle-sgl)
 run in separate processes. A Rattle scheduler issues each prefill and decode
-ticket. The agent uses streaming Chat Completions over a private connection.
+ticket. The same Rust executor as local chat runs attention, Mamba2
+convolution, recurrent updates and sparse experts. PyTorch stages the
+weights for the grant. The agent uses streaming Chat Completions over a private connection.
 Its own checked controller gates tool batches and output. The checks cover
 individual transitions. They exclude the network, model, tools and CUDA.
 Duplicates need a private scheduler release.

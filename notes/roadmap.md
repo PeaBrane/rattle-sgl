@@ -22,7 +22,7 @@ The Rust dialect connects the formal decisions to the registry and pool.
 The [Dynamo Rust frontend](../docs/native.md) adds HTTP, tokenization and
 OpenEngine gRPC to that executable. The [Qwen3-0.6B worker](../docs/device.md#python-free-qwen-worker)
 owns CUDA buffers, cuBLAS projections and graph replay directly in Rust.
-It and the optional PyTorch worker can accept a second batch while waiting
+It can accept a second batch while waiting
 for the first event.
 The [scheduler contracts](scheduler.md) and
 [protocol controllers](protocols.md) cover specific transitions.
@@ -57,7 +57,10 @@ Rust. Keep Python for reference models, tests, benchmarks and demos.
 The [native executor](../docs/device.md) now owns the device protocol,
 packing, CUDA fences, tier copies, speculative scrubs and local NIXL
 transfers. The Rust backend owns the Qwen3 weights and KV allocations
-in all eight worker modes. The current
+in eight worker modes. Both hosted models and the local chat client
+load that crate as a shared library. Nemotron runs a single sequence per
+pass with a fresh hybrid cache. TP2 currently exercises synthetic shards.
+The current
 row proof connects reservation, growth by one page, dispatch, Stop and
 late retirement without intervening peer changes. Extending that argument
 to shared tables under concurrent edits remains open.

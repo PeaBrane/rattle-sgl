@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
-from demo.space import lookup
+from runtime import lookup
 
 
 class Reply(BytesIO):

@@ -5,12 +5,7 @@ import json
 import re
 from unicodedata import normalize
 
-if __package__:
-    from . import calculate, rates, weather
-else:
-    import calculate
-    import rates
-    import weather
+from . import calculate, rates, weather
 
 
 PROMPT = """Route the latest user message to functions. Finish a JSON array, one pair of strings per operation.

@@ -49,8 +49,8 @@ See [how those proofs connect to the server](docs/systems.md).
 
 ## Try it
 
-The [public Spaces](demo/README.md) use a checked scheduler and Transformers
-on shared ZeroGPU. Nemotron uses a [pinned release of the shared harness](demo/README.md#shared-harness)
+The [public Spaces](demo/README.md) use the same [Rust executor and Rattle chat lane](demo/README.md#run-the-chat-lane-locally)
+as local chat. ZeroGPU supplies a temporary GPU grant. Nemotron uses a [pinned release of the shared harness](demo/README.md#shared-harness)
 for [Auto tools](demo/README.md#optional-tools-on-nemotron) and optional thinking.
 It rebuilds model state on each pass. Lite can reuse Qwen KV pages.
 See [hosted checks](demo/README.md#validation-on-the-public-space) and
@@ -123,12 +123,13 @@ the copies complete.
 
 For BF16 Qwen3-0.6B, the [Rust backend](docs/device.md#python-free-qwen-worker)
 loads the checkpoint, runs cuBLAS and CUDA graphs, and moves KV without
-Python. A separate build embeds PyTorch for comparison. Both workers can
-use the [two-batch pipeline](docs/device.md#two-batches-in-flight) with
+Python. Transformers provides an independent test reference. The worker
+supports the [two-batch pipeline](docs/device.md#two-batches-in-flight) with
 checked slot addresses and event-fenced replies. The [hybrid TP2](docs/hybrid-lab.md),
 [MLA](docs/mla.md) and [other architecture fixtures](docs/blocks.md)
-exercise selected blocks with synthetic weights. Full checkpoint support
-and arbitrary combinations of serving modes remain [open](notes/roadmap.md).
+exercise selected blocks with synthetic weights. Nemotron 3 Nano 30B uses
+a single BF16 lane with attention, convolution, recurrent state and routed experts.
+Batched hybrid serving and arbitrary combinations of serving modes remain [open](notes/roadmap.md).
 
 ## Measured performance
 

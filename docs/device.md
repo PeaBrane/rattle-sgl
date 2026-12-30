@@ -3,9 +3,8 @@
 The [Rattle token host](reactor.md) schedules requests and grants access to
 logical KV pages. `sgl-executor` is its Rust device process. It packs batches,
 runs the model, moves KV and acknowledges completion only after the
-required device fence. The [Python-free worker](#python-free-qwen-worker)
-implements all the modes below for BF16 Qwen3-0.6B. The
-[PyTorch plugin](../serving/qwen.py) is an optional comparison backend.
+required device fence. All modes in the table use the [Rust model](#python-free-qwen-worker)
+for BF16 Qwen3-0.6B. The executor has no Python dependency.
 
 Choose a worker topology below. Each executor session pairs with one
 host over trusted loopback. Peer modes also expose a separate private TCP
@@ -14,15 +13,20 @@ listener for raw KV.
 ## CPU quick start
 
 From the repository root, build with Rust 1.90 or later and set `BINARY` to
-the [checked host](build.md#local-build). The checksum worker needs no
+the [checked host](build.md#local-build). Running `--model mock` needs no
 Python, CUDA or NIXL. The optional regression uses the project's Python
 environment to start the host and worker itself.
 
 ```sh
 cargo build --release --locked --manifest-path native/executor/Cargo.toml
-DEVICE=native/executor/target/release/sgl-executor
+DEVICE="$PWD/native/executor/target/release/sgl-executor"
 .venv/bin/python -B -m tests.native_device "$BINARY" "$DEVICE"
 ```
+
+The default build supports checksums and real weights. For a checksum-only
+build, add `--no-default-features`. Most [test launchers](../tests/executor.py)
+use the release path above unless you pass an explicit worker path or set
+`SGL_EXECUTOR`.
 
 Run `"$DEVICE" --mode compute --model mock --port 9011` in one terminal,
 then `"$BINARY" --serve 9010 9011` in another. Send a request with the
@@ -44,66 +48,73 @@ after drain or failure.
 Both `peer` and `prefill` require `--peer-listen IP:PORT`. Configure any
 donors with `--peer HOSTPORT=IP:PORT`. The split worker's private transfer
 port goes to `prefill --decode-port`, outside the host port list.
-[TP2](tp_native.md) uses a separate rank fixture.
+For the synthetic two-rank fixture, use [TP2](tp_native.md) with
+`--mode tp`. The [architecture probes](blocks.md) also use the executor
+and have separate test harnesses.
+
+## Shared chat interface
+
+The same crate produces `sgl-executor` and `libsgl_executor.so`. The
+[local CLI and ZeroGPU clients](../demo/README.md#run-the-chat-lane-locally)
+use the library because a GPU grant belongs to the host process. Its
+[synchronous interface](../native/executor/src/bridge.rs) accepts one
+scheduler plan at a time on the opening thread. Close with commit only
+after the final ticket retires. Discard the file if export fails.
+
+* Qwen opens the compute backend. It restores only the Rattle-authorized
+  prefix from a session file, then exports the newly committed range.
+* [Nemotron-H Nano 30B BF16](../native/executor/src/forward/nemo.rs)
+  borrows the pinned checkpoint's 6,243 contiguous device tensors.
+  The caller owns those allocations until close. Rust validates the
+  tensor map and dispatches attention, Mamba2 and routed and shared experts.
+  Each pass begins at zero with up to 1,024 tokens. Decode advances one
+  token at a time. No scheduler prefix can restore convolution or recurrent
+  state on its own, so a fresh pass always replays the full prompt.
+  This backend supports the single chat lane only. The socket modes,
+  graph replay, tiering, speculative verification and multi-rank
+  checkpoint execution remain unavailable for Nemotron.
+
+Run `.venv/bin/python -B -m tests.nemo_parity --report parity.json` on a
+CUDA host with the pinned snapshot cached to compare native token IDs
+against a separate BF16 Transformers process. The reference uses the
+PyTorch Mamba implementation. The native scan uses the fused formulation,
+so floating-point rounding and very small time steps can differ.
 
 ## Qwen3-0.6B on Linux
 
-Set `MODEL` to a local BF16 Qwen3-0.6B checkpoint.
-
-### Optional PyTorch worker
-
-Build and run with the
-same Python environment containing PyTorch, FlashInfer and safetensors.
-Model parity tests also need Transformers. The embedded interpreter must
-find both the project and its packages. Use only trusted import directories.
-
-```sh
-export PYO3_PYTHON="$PWD/.venv/bin/python"
-export PYTHONPATH="$PWD:$("$PYO3_PYTHON" -c 'import site,os;print(os.pathsep.join(site.getsitepackages()))')"
-cargo build --locked --release --features gpu --manifest-path native/executor/Cargo.toml
-DEVICE=native/executor/target/release/sgl-executor
-"$DEVICE" --model "$MODEL" --mode compute --port 9011
-```
-
-The build needs a shared libpython matching that interpreter. If its
-reported library path points to a build machine, pass the real directory
-with `RUSTFLAGS="-L native=/path/to/lib"` and include it on the dynamic
-loader path at runtime. For single-process PD with PyTorch, build with `--features gpu,nixl`
-and follow the [NIXL setup](../native/transfer/README.md). The two-process
-split worker uses the GPU feature and [host-staged TCP](disagg.md#cross-process-peer-hicache).
-Start the host after the executor prints its port. The host listens for
-generation once the device reports ready.
+The default `native-gpu` feature supports compute, pipeline, spec, tier,
+peer and the two [split roles](disagg.md#cross-process-peer-hicache)
+over host-staged TCP. The `gpu` feature is a compatibility alias.
+For model directories `--backend native` is optional. The Python
+serving backend has been removed.
 
 ### Python-free Qwen worker
 
-Use a single unsharded BF16 Qwen3-0.6B checkpoint with tied embeddings.
-The [loader](../native/executor/src/forward/weights.rs) checks the configuration,
-tensor shapes and dtypes before allocating model tensors. The build needs
-Rust. Execution needs an SM80 or newer CUDA device, the NVIDIA driver and
+Set `MODEL` to a local, unsharded BF16 Qwen3-0.6B checkpoint with tied
+embeddings. The [loader](../native/executor/src/forward/weights.rs) checks
+configuration, tensor shapes and dtypes before allocating model tensors.
+Execution needs an SM80 or newer CUDA device, the NVIDIA driver and
 matching cuBLAS and NVRTC shared libraries (CUDA 12 or 13) on the loader path.
 
 ```sh
-cargo build --locked --release --features native-gpu --manifest-path native/executor/Cargo.toml \
-    --target-dir native/executor/target/native
-NATIVE=native/executor/target/native/release/sgl-executor
-"$NATIVE" --backend native --model "$MODEL" --mode pipeline --port 9011
+cargo build --locked --release --manifest-path native/executor/Cargo.toml
+DEVICE="$PWD/native/executor/target/release/sgl-executor"
+"$DEVICE" --model "$MODEL" --mode pipeline --port 9011
 # In a second terminal
 "$BINARY" --serve-pipeline 9010 9011
 ```
 
-Use `--mode compute` with `--serve` for one batch at a time. The explicit
-`--backend native` selects the Rust backend and fails if it is unavailable.
-The Rust [model](../native/executor/src/forward/model.rs) runs all 28 layers,
-using cuBLAS for projections and [NVRTC kernels](../native/executor/src/forward/kernels.cu)
-for operations including RoPE, paged attention and greedy selection.
-Decode graph warmup compares replay against eager execution. Native-only
-builds select Rust automatically. When the optional `gpu` feature is also
-enabled, pass `--backend native` explicitly to select Rust.
+Use `--mode compute` with `--serve` for one batch at a time. Start the
+host after the executor prints its port. The host listens for generation
+once the device reports ready. The Rust [model](../native/executor/src/forward/model.rs)
+runs all 28 layers using cuBLAS for projections and [NVRTC kernels](../native/executor/src/forward/kernels.cu)
+for RoPE, paged attention and greedy selection. Decode graph warmup compares
+replay against eager execution.
 
-Use `--features native-gpu` for spec, tier, peer and the two split roles.
-Use `--features nixl` for in-process PD with two GPUs. This adds NIXL
-without PyO3. Both registered pools remain live until process exit, even
-on registration failure. Restart the worker after any failed session.
+For two GPUs in one process, follow the [NIXL setup](../native/transfer/README.md)
+and build the executor with `--features nixl`. Both registered pools remain
+live until process exit, even on registration failure. Restart the worker
+after any failed session.
 
 Speculation warms up to eight ordinary decode graphs and eleven verification
 graphs. A single row can have one to four drafts. Larger captured batches
@@ -122,7 +133,7 @@ It needs `tokenizer.json` alongside the model. Substitute `--model mock`
 to exercise the same host protocol on CPU.
 
 ```sh
-.venv/bin/python -B -m tests.native_modes --binary "$BINARY" --worker "$NATIVE" \
+.venv/bin/python -B -m tests.native_modes --binary "$BINARY" --worker "$DEVICE" \
     --model "$MODEL" --out native-modes.json
 ```
 
@@ -157,11 +168,8 @@ The model ABI is private to the executor. The [packer](../native/executor/src/pa
 fills one buffer with six consecutive int32 sections. They contain the
 token, position and slot columns together, query offsets, page offsets,
 page IDs, final page lengths and output indices. Lengths are in words.
-Both backends consume that layout. The device link carries page and slot
-numbers, never process-local CUDA addresses. On the PyTorch path, pipeline
-startup requires `prepare_pipeline(max_rows)` to return `qwen-pipeline-v1`
-before warmup. Its `launch` call takes the packed buffer, sizes, bank index
-and graph bucket. Ordinary compute still uses the two-argument call.
+The device link carries page and slot numbers. CUDA addresses stay inside
+the executor.
 
 * The host [checks page access](../src/access.rt) before sending work.
   Shared prefix readers can coexist. A compute write needs an unpublished
@@ -176,7 +184,7 @@ and graph bucket. Ordinary compute still uses the two-argument call.
   requests so newly published prefixes can be reused.
 * One thread submits work, another waits for CUDA events and returns replies
   in order. Both batches use **one ordered stream**. The native backend
-  uses two pinned staging slots. PyTorch uses two attention planning banks.
+  uses two pinned staging slots.
   A waiting client can cancel while the GPU works. The host suppresses
   publication and retains the ticket until its own completion. A newer
   batch cannot extend the older batch's deadline.
@@ -195,15 +203,13 @@ parallel GPU execution or a throughput gain.
    checks the page table and rejects conflicting writes within a batch.
    Cross-lane exclusion and truthful request identity come from the host.
 2. The [packer](../native/executor/src/pack.rs) emits contiguous int32
-   token, position and physical slot arrays, FlashInfer page tables and
+   token, position and physical slot arrays, page tables and
    logit indices. Reserved suffix pages stay outside the attention plan.
 3. The model owns weights, fixed KV tensors, graph capture and launch.
    It submits a copy of greedy IDs to pinned memory on its explicit
-   stream. The [PyTorch adapter](../native/executor/src/gpu.rs) retains
-   input, output or exception through the stream event and waits outside
-   the GIL. The [native driver](../native/executor/src/forward/driver.rs)
-   keeps a lease on pinned staging through its event. Both read predictions
-   only after completion.
+   stream. The [native driver](../native/executor/src/forward/driver.rs)
+   retains the pinned staging slot through the CUDA event and reads
+   predictions only after completion.
 4. [CUDA](../native/cuda/src/lib.rs) also fences each spill, restore or
    granted speculative scrub. The host controls residency, eviction and
    the size of any rollback. [NIXL](../native/transfer/) registers both
@@ -215,13 +221,13 @@ parallel GPU execution or a throughput gain.
 5. A success reply permits the host to settle that exact ticket.
 
 The model must preserve addresses, plane order, device and dtype, keep its
-temporaries alive on exceptions and join every auxiliary producer to the
-reported stream. The process retains each model until exit, including on
-uncertain transfers. A timeout or lost connection cannot establish quiescence.
-Never attach a replacement worker to the old pool.
+temporaries alive after partial launches and join every auxiliary producer to the
+reported stream. For PD the process retains both models through exit,
+including on uncertain transfers. A timeout or lost connection cannot
+establish quiescence. Never attach a replacement worker to the old pool.
 The [row proofs](build.md#ordinary-row-lifecycle) rely
 on the adapter and driver for truthful completion and physical quiescence.
-PyTorch, CUDA, UCX, NIXL and their bindings remain outside the proofs.
+CUDA, cuBLAS, UCX, NIXL and their bindings remain outside the proofs.
 
 ## Reproduce the checks
 
@@ -235,17 +241,24 @@ Each wave checks streamed IDs, tokens, prefix hits and resource retirement.
 .venv/bin/python -B -m tests.pipeline --binary "$BINARY" --executor "$DEVICE"
 ```
 
-For the GPU comparison, the build commands above keep two release
-executables at distinct paths. Set `DEVICE` to the `gpu` build,
-`NATIVE` to the `native-gpu` build and use the same
-`PYO3_PYTHON` and `PYTHONPATH` as above. The test runs the whole checkpoint
-on a CUDA device and expects an existing local snapshot.
+For GPU checks, use a local checkpoint and the default release executor.
+The reference tests need PyTorch and Transformers in the project environment.
+The [direct wire check](../tests/gpu_correctness.py) compares the
+executor's greedy IDs with uncached Transformers on each complete
+prefix, including forks and reuse of dirty pages. It accepts up to 10%
+ID mismatches only if each chosen ID is within 0.5 of the highest
+reference logit. The logit differences come from Transformers.
+
+The short chat probe checks both native modes with exact token equality.
+Run the stress probe separately to investigate the
+[known mismatch](#l4-results-and-limits).
 
 ```sh
-"$PYO3_PYTHON" -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
-    --chat --native "$NATIVE" --out chat.json
-"$PYO3_PYTHON" -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
-    --executor "$DEVICE" --native "$NATIVE" --out stress.json
+.venv/bin/python -B -m tests.gpu_correctness "$MODEL" --worker "$DEVICE"
+.venv/bin/python -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
+    --chat --worker "$DEVICE" --out chat.json
+.venv/bin/python -B -m tests.runtime_gpu --binary "$BINARY" --model "$MODEL" \
+    --worker "$DEVICE" --out stress.json
 ```
 
 The chat probe sends eight templated prompts through the token HTTP API,
@@ -259,7 +272,7 @@ references. The native executable runs in a separate process.
 The stress probe compares 12 greedy tokens per completed request to uncached
 Transformers inference, including cold and warm prefill, a fork, concurrent
 requests and recovery after Stop. It checks that every submission has a
-fence and that both pipelines reached two outstanding replies. The native
+fence and that the pipeline reached two outstanding replies. The native
 worker also reports logical operations, captures and replays. These
 counters are software receipts, separate from a CUDA profiler trace.
 
@@ -273,20 +286,24 @@ Without a runner, use the same script directly on a trusted GPU machine.
 
 Prepare the [pinned Rattle build environment](build.md#prepare-the-toolchain)
 and the [Qwen environment](#qwen3-06b-on-linux). Export absolute paths
-`RATTLE`, `PYO3_PYTHON` and `MODEL` outside the checkout. Make the CUDA
-libraries available on the loader path. From the repository root run
-`tools/ci_gpu.sh /path/to/new-output`. It checks the host verdict, builds
-both workers, and uses the local snapshot offline. The native mode probe
-checks speculative acceptance, rejection and Stop separately. It compares
-restored KV and subsequent cache hits to a cold tier run, and checks the
-same tokens against the compute worker. The chat probe with
-`--executor` runs 24 requests plus one Stop per worker and mode, checking
-recovery, graph replay on native, submission and fence counts, and exact
-token parity against both references. The script keeps the JSON reports
-locally. Actions prints the results and removes the temporary directory.
-Add `--stress` to include the separate strict probe with known drift below.
+`RATTLE` and `MODEL` outside the checkout. By default the test uses
+`.venv/bin/python`. Set `PARITY_PYTHON` to an absolute interpreter path
+to override it. Make the CUDA libraries available on the loader path.
+From the repository root run `tools/ci_gpu.sh /path/to/new-output`.
+It checks the host verdict, builds the executor and uses the local
+snapshot offline. The native mode probe checks speculative acceptance,
+rejection and Stop. It compares restored KV and subsequent cache hits to
+a cold tier run and checks the tokens against the compute worker. The
+chat probe checks serial and pipelined execution against both references.
+The script keeps JSON reports locally. Actions prints the results and
+removes the temporary directory. Add `--stress` to include the separate
+strict probe with known drift below.
 
 ### L4 results and limits
+
+These measurements predate removal of the optional PyTorch serving
+backend. The current stress probe runs the Rust pipeline only and keeps
+the independent Transformers reference.
 
 On Qwen3-0.6B revision `c1899de2` with BF16 weights, native chat matched
 both references for all 48 requests (eight prompts, six runs each).
@@ -319,30 +336,23 @@ parity open. The test records the token IDs before failing.
 for crate in device cuda transfer executor; do
     cargo test --locked --release --manifest-path "native/$crate/Cargo.toml" || exit 1
 done
-"$PYO3_PYTHON" -B -m tests.device_failure --worker "$DEVICE"
-# Two GPUs and a plugin-enabled DEVICE built with --features gpu,nixl
-"$PYO3_PYTHON" -B -m tests.device_transfer --worker "$DEVICE"
-"$PYO3_PYTHON" -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
-    --model "$MODEL" --mode compute --rounds 1 --report results/compute-smoke.json
+mkdir -p results
+.venv/bin/python -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
+    --model mock --mode compute --rounds 1 --report results/compute-mock.json
 ```
 
-The failure test substitutes a tiny plugin, injects a Python exception
-while CUDA work is pending and checks that the worker fences the stream,
-withholds the reply and exits unsuccessfully. The transfer test copies
-noncontiguous slots in two planes and checks every slot on each destination,
-including untouched values. Neither test loads model weights.
+The [parity harness](../tests/device_parity.py) checks token IDs,
+cancellation, recovery and drain. Repeat with `--mode tier`, `spec` or
+`pd` and a fresh report. The CPU run holds a checksum worker reply
+across Stop to check that pages remain pinned. For a local checkpoint, substitute
+`--model "$MODEL"` and install Transformers for tokenization. Both runs
+then use the Rust executor with fresh pools to test reproducibility
+across schedules. Only compute times serial warm-prefix requests.
 
-The parity test runs the reference worker twice before comparing native
-token IDs, cancellation, recovery and drain. With a mock it holds a real
-worker reply across Stop and checks that the host keeps the pages pinned.
-On a GPU it sends Stop after reading the first token and compares every
-delivered ID to the recovery. The `pd` parity arm uses eager mode. The
+Eager PD with real weights uses two GPUs and a NIXL build. The
+[split replay](disagg.md#two-l4-validation-with-the-rust-nixl-worker)
+fixes the captured batches and compares every reply. The
 [reuse tests](../notes/protocols.md#peer-and-split-reuse-checks) compare
 lazy split with eager and cold controls and check peer transfers.
-Repeat with each supported parity mode, then five rounds and a fresh
-report. Only compute times balanced serial warm-prefix requests.
-The [split replay](disagg.md#two-l4-validation-with-the-rust-nixl-worker)
-compares workers on the same recorded batches.
-All arms share the same numerical implementation. This checks the device
-migration, independently of the [SGLang comparison](benchmark.md).
-See the [worker measurements](../notes/measurements.md#native-device-worker).
+Historical [worker measurements](../notes/measurements.md#native-device-worker)
+include comparisons with the retired Python implementation.

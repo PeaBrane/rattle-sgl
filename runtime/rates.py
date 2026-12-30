@@ -8,10 +8,7 @@ from threading import Lock, Thread
 from time import monotonic
 from xml.etree import ElementTree
 
-if __package__:
-    from .lookup import _backoff
-else:  # The Space runs app.py directly.
-    from lookup import _backoff
+from .lookup import _backoff
 
 _FARES = "https://www.taxi-tokyo.or.jp/english/call/pricelist.html"
 _ECB = "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html"

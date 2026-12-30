@@ -74,12 +74,11 @@ jobs:
       - name: Prepare the Rust and native toolchains
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev python3-dev
+          sudo apt-get install -y --no-install-recommends libclang-dev
           rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy
       - name: Test the CPU driver and transfer implementations
         env:
           RUSTUP_TOOLCHAIN: 1.90.0
-          PYO3_PYTHON: /usr/bin/python3
         run: |
           for crate in device cuda transfer executor; do
             manifest="native/$crate/Cargo.toml"
@@ -90,13 +89,14 @@ jobs:
       - name: Link the GPU workers and test native Qwen without a GPU
         env:
           RUSTUP_TOOLCHAIN: 1.90.0
-          PYO3_PYTHON: /usr/bin/python3
         run: |
-          cargo build --locked --manifest-path native/executor/Cargo.toml --features gpu
-          "$PYO3_PYTHON" -B tests/device_abi/check.py native/executor/target/debug/sgl-executor
-          cargo test --locked --manifest-path native/executor/Cargo.toml --features gpu,native-gpu
-          "$PYO3_PYTHON" -B tests/native_abi/check.py
-          for feature in native-gpu nixl; do
+          cargo test --locked --manifest-path native/executor/Cargo.toml --no-default-features
+          /usr/bin/python3 -B tests/native_abi/check.py
+          /usr/bin/python3 -B -m tests.nemo_base
+          /usr/bin/python3 -B -m tests.nemo_mamba
+          /usr/bin/python3 -B -m tests.nemo_moe
+          /usr/bin/python3 -B -m unittest tests.nemo_parity tests.test_validate
+          for feature in default nixl; do
             cargo build --locked --manifest-path native/executor/Cargo.toml --features "$feature"
             deps=$(ldd native/executor/target/debug/sgl-executor)
             if grep -Ei 'libpython|not found' <<<"$deps"; then
@@ -104,7 +104,7 @@ jobs:
               exit 1
             fi
           done
-      - name: Compile Qwen kernels to PTX for SM80, SM89 and SM90 on CPU
+      - name: Compile native CUDA kernels to PTX on CPU
         shell: bash
         env:
           RUSTUP_TOOLCHAIN: 1.90.0
@@ -136,7 +136,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools zstd libclang-dev protobuf-compiler
       - name: Check Rattle and AnTT formatting, verdicts, adversarial histories and mock devices
         timeout-minutes: 45
-        run: tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
+        run: |
+          tools/ci_checked.sh "$RUNNER_TEMP/rattle-sgl-checked" --frontend-follows
+          echo "SGL_EXECUTOR=$RUNNER_TEMP/rattle-sgl-checked/mock-executor" >> "$GITHUB_ENV"
       - name: Replay the agent CLI and Space bridge against checked controllers
         env:
           HF_HUB_OFFLINE: "1"

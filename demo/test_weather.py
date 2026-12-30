@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlsplit
 
-from demo.space import weather
+from runtime import weather
 from demo.test_lookup import Reply
 
 

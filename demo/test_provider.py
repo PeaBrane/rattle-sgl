@@ -9,7 +9,7 @@ from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
-from demo.space import chat, provider, webtool
+from runtime import chat, provider, webtool
 from demo.test_webtool import BINARY, Tokenizer, request
 
 

@@ -13,7 +13,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import ANY, patch
 from uuid import uuid4
 
-from demo.space import chat, document, gateway, helper, lookup, toolplan, webtool
+from runtime import chat, document, gateway, helper, lookup, toolplan, webtool
 
 
 QUERY = "public example"

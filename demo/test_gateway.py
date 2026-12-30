@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from demo.space import gateway
-from demo.space.chat import StopSignal
+from runtime import gateway
+from runtime.chat import StopSignal
 
 
 class Gateway(TestCase):

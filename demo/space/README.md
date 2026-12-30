@@ -16,8 +16,9 @@ short_description: Streaming Qwen3 chat with a checked Rattle scheduler
 # Rattle Chat
 
 This experimental chat runs Qwen3-0.6B on shared ZeroGPU. A checked Rattle
-scheduler plans each step and owns the prefix cache. Gradio Server, Python
-and PyTorch handle HTTP, tokenization and model execution. The scheduler
+scheduler plans each step and owns the prefix cache. The Rust executor
+runs BF16 CUDA kernels, captures decode graphs and transfers KV. Python
+handles the Gradio request, tokenizer and GPU grant. The scheduler
 checks cover individual transitions. They do not verify CUDA or the model.
 
 One chat turn can run at a time. Try again later if the Space is busy or

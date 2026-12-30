@@ -5,7 +5,7 @@ from time import monotonic
 from unittest import TestCase
 from unittest.mock import patch
 
-from demo.space import rates
+from runtime import rates
 from demo.test_lookup import Reply
 
 

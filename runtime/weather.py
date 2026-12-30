@@ -11,10 +11,7 @@ from unicodedata import category, normalize
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-if __package__:
-    from .lookup import _backoff
-else:  # The Space runs app.py directly.
-    from lookup import _backoff
+from .lookup import _backoff
 
 DESCRIPTION = ("Get local time or current weather and a two-day forecast. "
                "Use only a city or city, country (e.g. Kyoto, Japan). No addresses.")

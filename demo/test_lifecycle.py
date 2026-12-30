@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 
 from starlette.requests import ClientDisconnect
 
-from demo.space.chat import Lane, MAX_PROMPT, StopSignal, TurnResponse
+from demo.space.hosting import TurnResponse
+from runtime.chat import Lane, MAX_PROMPT, StopSignal
 
 
 RELEASED = "0 0 0 1 0 79 0"
@@ -65,7 +66,7 @@ class SchedulerBoundary(TestCase):
                                   ("M", RELEASED))
                 stop = StopSignal()
                 stop.set()
-                with patch("demo.space.chat.subprocess.Popen", side_effect=fresh) as spawn:
+                with patch("runtime.chat.subprocess.Popen", side_effect=fresh) as spawn:
                     lane.generate("session", [1, 2], 2, stop, lambda event: None)
                 old.wait.assert_called_once()
                 spawn.assert_called_once()
@@ -88,7 +89,7 @@ class SchedulerBoundary(TestCase):
             child = scheduler(("80 16 1 128", None), ("S 1 8 12 13", "1"),
                               ("P", "1 1 9 0 1 2 0 12 13"), ("M", "1 0 1 0 0 79 1"),
                               ("C 1", "1"), ("D 1 9 0 1", "3"), ("M", RELEASED))
-            with patch("demo.space.chat.subprocess.Popen", side_effect=child):
+            with patch("runtime.chat.subprocess.Popen", side_effect=child):
                 lane.generate("s", [12, 13], 8, stop, events.append)
             self.assertEqual([e["type"] for e in events], ["start", "done"])
             self.assertEqual(events[-1]["reason"], "cancelled")
@@ -107,8 +108,8 @@ class SchedulerBoundary(TestCase):
                 return child
 
             stop = StopSignal()
-            with (patch("demo.space.chat.subprocess.Popen", side_effect=spawn),
-                  patch("demo.space.chat.PIPE_TIMEOUT", 0.2)):
+            with (patch("runtime.chat.subprocess.Popen", side_effect=spawn),
+                  patch("runtime.chat.PIPE_TIMEOUT", 0.2)):
                 with self.assertRaisesRegex(TimeoutError, "Scheduler pipe timed out"):
                     lane.generate("s", [1, 2], 2, stop, lambda event: None)
             self.assertIsNotNone(child.poll())
@@ -121,7 +122,7 @@ class SchedulerBoundary(TestCase):
             stop = StopSignal()
             stop.set()
             events = []
-            with patch("demo.space.chat.subprocess.Popen", side_effect=fresh):
+            with patch("runtime.chat.subprocess.Popen", side_effect=fresh):
                 lane.generate("s", [1, 2], 2, stop, events.append)
             self.assertEqual(events[-1]["reason"], "cancelled")
 
@@ -164,7 +165,7 @@ class Finalization(TestCase):
                         pause()
                     return reply
 
-                with (patch("demo.space.chat.subprocess.Popen", side_effect=child),
+                with (patch("runtime.chat.subprocess.Popen", side_effect=child),
                       patch.object(lane, "rpc", side_effect=observe), ThreadPoolExecutor() as pool):
                     turn = pool.submit(lane.generate, "s", [1, 2], 1, stop, events.append)
                     try:
@@ -200,7 +201,7 @@ class Finalization(TestCase):
                               ("D 1 9 4 0", "2"), ("M", RELEASED))
             lane = Lane(Path(directory) / "scheduler", worker, str, {0}, 32)
             self.addCleanup(lane.reset)
-            with patch("demo.space.chat.subprocess.Popen", side_effect=child):
+            with patch("runtime.chat.subprocess.Popen", side_effect=child):
                 lane.generate("s", [1, 2], 1, stop, emit)
             self.assertEqual(events[-1]["reason"], "length")
             self.assertEqual(events[-1]["completion_tokens"], 1)
@@ -232,7 +233,7 @@ class ColdLane(TestCase):
                                   ("P", f"1 {rid} 2 1024 65 1 {pages} 64 4"),
                                   (f"D {rid} 2 5 0", "2"), ("M", RELEASED))
                 events = []
-                with patch("demo.space.chat.subprocess.Popen", side_effect=child):
+                with patch("runtime.chat.subprocess.Popen", side_effect=child):
                     lane.generate("same-session", prompt, 2, StopSignal(), events.append)
                 self.assertEqual([e["type"] for e in events], ["start", "update", "update", "done"])
                 for event in events[:-1]:
@@ -261,7 +262,7 @@ class ColdLane(TestCase):
                                       ("D 1 1 4 0", "1"), ("M", "1 0 1 0 0 79 1")))
                 child = scheduler(*admission, ("P", invalid))
                 lane = Lane(Path(directory) / "scheduler", worker, str, {0}, None)
-                with patch("demo.space.chat.subprocess.Popen", side_effect=child):
+                with patch("runtime.chat.subprocess.Popen", side_effect=child):
                     with self.assertRaisesRegex(RuntimeError, "Invalid cold scheduler plan"):
                         lane.generate("s", [1, 2], 2, StopSignal(), lambda event: None)
                 self.assertEqual(len(work), int(decoding))

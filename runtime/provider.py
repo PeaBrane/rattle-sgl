@@ -1,4 +1,4 @@
-"""One serialized, loopback-only OpenAI stream endpoint per Space turn."""
+"""One serialized, loopback-only OpenAI stream endpoint per chat turn."""
 from contextvars import copy_context
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -8,12 +8,7 @@ from select import POLLIN, poll
 from threading import Event, Thread
 from time import time
 
-if __package__:
-    from . import chat, toolplan, webtool
-else:
-    import chat
-    import toolplan
-    import webtool
+from . import chat, toolplan, webtool
 
 
 THINK_MARKER = re.compile(r"<\s*/?\s*think(?=[/>]|\s+\S)", re.I)

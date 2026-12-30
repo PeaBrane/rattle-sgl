@@ -1,17 +1,11 @@
 """One serialized chat lane. The model can only advance a ticket issued by Rattle."""
-import base64
 from contextlib import closing
-import hashlib
-import lzma
 import os
-from pathlib import Path
 import re
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import subprocess
 from threading import Lock
 from time import monotonic
-
-from starlette.responses import StreamingResponse
 
 PAGES, WIDTH, CHUNK = 80, 16, 128
 MAX_PROMPT, MAX_OUTPUT = 1024, 128
@@ -21,25 +15,28 @@ CLOSE_THINK = 13
 MAX_GENERATION = NEMOTRON_OUTPUT + max(THINKING.values()) + 1
 PIPE_TIMEOUT = 2
 MAX_REPLY = 16384
+MAX_DOCUMENT = 128 * 1024
 KEY = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 FIELDS = ("active", "waiting", "pinned", "cached", "hits", "free", "committed")
 LIVE_FIELDS = ("active", "waiting")
 RELEASE_FIELDS = (*LIVE_FIELDS, "pinned", "committed")
-DIGEST = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
 
 
 class StopSignal:
-    def __init__(self):
+    def __init__(self, *, timeout=28):
         self._lock = Lock()
         self._cancelled = self._finished = False
+        self._timeout = timeout
         self._deadline = None
 
     def remaining(self):
         # One producer across both passes. Start on the first token, after queuing.
         # Leave slack for initial prefill and teardown in the 35 s ZeroGPU grant.
+        if self._timeout is None:
+            return float("inf")
         now = monotonic()
         if self._deadline is None:
-            self._deadline = now + 28
+            self._deadline = now + self._timeout
         return self._deadline - now
 
     def set(self):
@@ -57,34 +54,6 @@ class StopSignal:
         with self._lock:
             self._finished = True
             return self._cancelled
-
-
-class TurnResponse(StreamingResponse):
-    def __init__(self, content, stop):
-        super().__init__(content, media_type="application/x-ndjson",
-                         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
-        self.stop = stop
-
-    async def __call__(self, scope, receive, send):
-        # A broken connection can fail the header write before the iterator starts.
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            self.stop.set()
-
-
-def install(directory):
-    encoded = "".join(os.environ.pop(f"SCHEDULER_{i}") for i in range(5))
-    release = lzma.decompress(base64.b64decode(encoded, validate=True))
-    if hashlib.sha256(release).hexdigest() != DIGEST:
-        raise RuntimeError("Unrecognized scheduler release")
-    binary = Path(directory) / "scheduler"
-    binary.write_bytes(release)
-    binary.chmod(0o700)
-    return binary
-
-
-MAX_DOCUMENT = 128 * 1024
 
 
 def validate(body, *, tools=(), nemotron=False):
@@ -191,8 +160,9 @@ class Completion:
 
 
 class Lane:
-    def __init__(self, binary, worker, decode, eos, kv_bytes):
+    def __init__(self, binary, worker, decode, eos, kv_bytes, *, cache_dir=None):
         self.binary = binary
+        self.cache_dir = cache_dir
         self.worker = worker
         self.decode = decode
         self.eos = eos
@@ -310,7 +280,7 @@ class Lane:
                 chunk = MAX_PROMPT if cold else CHUNK
                 init = f"{capacity} {WIDTH} 1 {chunk}\n"
                 if not cold:
-                    self.file = self.binary.parent / f"kv-{rid}"
+                    self.file = (self.cache_dir or self.binary.parent) / f"kv-{rid}"
                     self.session = session
             if self.rpc(f"{init}S {rid} {completion.reservation} " + " ".join(map(str, prompt))) != [1]:
                 raise RuntimeError("Rejected admission")

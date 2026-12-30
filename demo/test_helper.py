@@ -8,7 +8,7 @@ from threading import Event, Thread
 from unittest import TestCase
 from unittest.mock import patch
 
-from demo.space import helper, lookup, rates, weather
+from runtime import helper, lookup, rates, weather
 
 
 def request(tool="calculate", query="4 * 7", **extra):

@@ -2,7 +2,7 @@
 from decimal import Inexact, ROUND_DOWN, localcontext
 from unittest import TestCase
 
-from demo.space import calculate
+from runtime import calculate
 
 
 class Calculate(TestCase):

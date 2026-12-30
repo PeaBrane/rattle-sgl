@@ -6,14 +6,9 @@ from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import subprocess
 from time import monotonic
 
-if __package__:
-    from .chat import MAX_GENERATION
-    from .provider import Provider, answer_text
-    from .webtool import InvalidTurn
-else:
-    from chat import MAX_GENERATION
-    from provider import Provider, answer_text
-    from webtool import InvalidTurn
+from .chat import MAX_GENERATION
+from .provider import Provider, answer_text
+from .webtool import InvalidTurn
 
 
 TIMEOUT = 130
@@ -152,7 +147,7 @@ def exchange(proc, request, stream):
 
 
 def run(lane, tokenizer, body, stop, emit, binaries, socket_path, model, *, abort=None):
-    """Run under the visitor's ZeroGPU context. Retire the lane before terminal publication."""
+    """Run in the caller's context and retire the lane before publishing completion."""
     binary, controller = binaries
     stream = Stream(stop, emit, body.get("thinking", "off") != "off")
     if stop.is_set():

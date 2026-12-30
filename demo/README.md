@@ -1,8 +1,9 @@
 # Rattle Chat
 
-The public Spaces demonstrate chat with the checked Rattle scheduler. The
-repository also provides an independent [LLM serving stack](../README.md#serving-paths)
-and an optional [agent harness CLI](../native/agent/README.md). The CLI can use
+The public Spaces and local chat call the same [Rust executor](../native/executor)
+and [checked Rattle scheduler](../notes/scheduler.md). The repository also provides
+a [token server](../README.md#serving-paths) and an optional
+[agent harness CLI](../native/agent/README.md). The CLI can use
 the Rust frontend or another compatible streaming Chat Completions server.
 
 ## Try chat in your browser
@@ -15,8 +16,8 @@ the Rust frontend or another compatible streaming Chat Completions server.
   It offers direct chat and can reuse a recent session's authorized KV prefix.
 
 Open the Space on the Hub for the visitor ticket handoff. The direct app
-URL uses the anonymous pool. Both Spaces use pinned safetensors, native
-Transformers and greedy decoding. Each serves one fixed model.
+URL uses the anonymous pool. Both Spaces use pinned safetensors and
+native greedy decoding. Each serves one fixed model.
 
 Send a message to stream the answer. Use **Stop** to interrupt the turn or
 open **Engine** to see the current request's measurements. Nemotron's
@@ -28,6 +29,35 @@ answer enters the next turn's history.
 Replies render a Markdown subset as text nodes and fixed DOM elements.
 Model HTML and links stay inert. Only provider links in the separate
 sources panel are clickable. User messages render as plain text.
+
+## Run the chat lane locally
+
+Use a Linux x86-64 CUDA host with an SM80 or later GPU, PyTorch 2.9.1,
+Transformers 5.5.4, the Hub client and a [checked scheduler](../docs/build.md).
+Set `BINARY` to the scheduler. The first invocation downloads the pinned
+checkpoint. The Nemotron BF16 weights alone need about 60 GB of GPU memory.
+
+```sh
+cargo build --release --locked --manifest-path native/executor/Cargo.toml
+.venv/bin/python -m runtime --scheduler "$BINARY" --model qwen --prompt 'What is a prefix cache?'
+.venv/bin/python -m runtime --scheduler "$BINARY" --model nemotron --thinking low --prompt 'What is a prefix cache?'
+```
+
+For agent tools add `--bridge /path/to/rattle-space --controller /path/to/agent --tool auto`
+using a matching pair. The local CLI accepts a single turn. Applications can
+retain a [Lane](../runtime/chat.py) across turns for Qwen reuse. The CLI
+omits the hosted timeout. The [Space](space/app.py) connects the same
+[client](../runtime/engine.py) over a private socket during a GPU grant.
+
+The Rust crate builds both the worker executable and `libsgl_executor.so`.
+Qwen uses the standard compute backend in both. The Nemotron checkpoint
+currently requires the single-lane library interface. PyTorch places
+its immutable tensors on the GPU and keeps them alive. Rust validates
+their layout, owns mutable state and dispatches CUDA for all 52 layers.
+Python handles the tokenizers, ticket exchange, output policy, tool adapters
+and grant transport. No model forward runs in Python. The checked scheduler
+decides admission, page access, cancellation and publication. The
+[reference test](../tests/nemo_parity.py) runs Transformers in a separate process.
 
 ## Shared harness
 
@@ -193,7 +223,7 @@ The action protocol was exercised on Linux with the checked controller,
 the CLI and the Space bridge. A scripted device covered a calculator
 call, separate reasoning and answer streams, Stop, recovery and CLI
 steering. All eight scheduler requests retired cleanly. This run used
-synthetic tokens. The real-model test below covers the earlier release.
+synthetic tokens.
 
 Run from the repository root. Use the project `.venv` and existing binaries
 from the [scheduler build](../docs/build.md#local-build) and
@@ -222,6 +252,22 @@ synthetic in both cases. Hosted model behavior and Hub quota attribution
 require separate checks.
 
 ## Real model replay on an A100
+
+The [pinned Rust library](space/device.py) matched all 30 greedy token IDs
+in [Nemotron parity](../tests/nemo_parity.py) on an A100 80 GB. The test
+used Transformers 5.5.4 and PyTorch 2.9.1 as an independent BF16 reference.
+It covered prompts of 1, 16 and 33 tokens, four fixed decode inputs per
+prompt, and a repeat after discarding a different history. This checks
+token choices on short sequences. It does not establish logit equality.
+
+With the checked scheduler, both models answered `Paris` twice. Lite
+reused 16 of 30 tokens on its second turn. Nemotron started cold each
+time. With low thinking and the calculator selected, Nemotron called
+the helper for 77 × 53 and answered `4081`. All five turns ended with
+zero active, waiting, pinned and committed counts. These runs used
+the shared chat engine outside the ZeroGPU grant wrapper.
+
+### Earlier release
 
 The Linux release from [`36e2398`](https://github.com/PeaBrane/rattle-sgl/tree/36e2398)
 ran five cases against the 52-layer BF16 checkpoint on one A100 80 GB.
@@ -268,7 +314,10 @@ Run the release commands from the project root with an already
 authenticated Hub client. Review the allowlisted files from
 `demo.publish.release`, including the model-specific card, and
 verify the current Space head before publishing. The allowlist excludes
-the publisher, tests, logs, inference server sources and scheduler binary.
+the publisher, tests, logs, Rust and Rattle sources and scheduler binary.
+Set `EXECUTOR` to the reviewed Linux release library built above. The
+[pinned SHA-256](space/device.py) must match after stripping the library.
+Both Spaces install the same library and verify it before loading it.
 The checked scheduler is installed through private Space configuration.
 Verify its digest against the compiler verdict before changing the pin.
 The installation command fills missing parts of this particular release.
@@ -285,8 +334,8 @@ The CLI, server, weights and credentials stay out of this package.
 Lite has no agent dependency.
 
 ```sh
-.venv/bin/python demo/publish.py --model nemotron --agent-bundle "$AGENT_BUNDLE" --publish "$REVIEWED_SPACE_SHA"
-.venv/bin/python demo/publish.py --space PeaBrane/rattle-sgl-lite --model qwen --publish "$REVIEWED_LITE_SHA"
+.venv/bin/python demo/publish.py --executor "$EXECUTOR" --model nemotron --agent-bundle "$AGENT_BUNDLE" --publish "$REVIEWED_SPACE_SHA"
+.venv/bin/python demo/publish.py --executor "$EXECUTOR" --space PeaBrane/rattle-sgl-lite --model qwen --publish "$REVIEWED_LITE_SHA"
 .venv/bin/python demo/smoke.py --hf nemotron
 .venv/bin/python demo/smoke.py --hf auto
 .venv/bin/python demo/smoke.py --hf web_search

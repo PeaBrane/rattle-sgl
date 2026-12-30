@@ -10,19 +10,13 @@ import sys
 from time import monotonic
 from unicodedata import normalize
 
-if __package__:
-    from . import lookup, toolplan, webtool
-else:
-    if __name__ == "__main__":
-        # Isolated Python omits the script directory from its import path.
-        sys.path.append(str(Path(__file__).resolve().parent))
-    import lookup
-    import toolplan
-    import webtool
+if __name__ == "__main__" and not __package__:
+    # The isolated child starts with no site packages or script directory.
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+from runtime import lookup, toolplan, webtool
+from runtime.chat import MAX_DOCUMENT
 
-# Mirror the gateway's limits without loading its web stack in the isolated child.
-MAX_DOCUMENT = 128 * 1024
 MAX_REQUEST = 32768 + 2 * MAX_DOCUMENT
 
 

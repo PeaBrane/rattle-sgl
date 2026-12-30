@@ -4,13 +4,7 @@ import json
 import re
 import unicodedata
 
-if __package__:
-    from . import calculate, document, toolplan, weather
-else:
-    import calculate
-    import document
-    import toolplan
-    import weather
+from . import calculate, document, toolplan, weather
 
 
 TOOLS = {
@@ -53,6 +47,14 @@ def call_prefix(tool):
     if tool == "auto":
         return "["
     return f"<tool_call>\n<function={tool}>\n<parameter=query>\n"
+
+
+def prepare(tokenizer, body):
+    """Apply the Auto privacy gate before passing the same request to the agent."""
+    if body.get("tool") == "auto" and toolplan.direct_only(body["messages"][-1]["content"]):
+        del body["tool"]
+    return prompt_ids(tokenizer, body["messages"], tool=body.get("tool"),
+                      thinking=body.get("thinking", "off") != "off")
 
 
 def prompt_ids(tokenizer, messages, *, tool=None, thinking=False):

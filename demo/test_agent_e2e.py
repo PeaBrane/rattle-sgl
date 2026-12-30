@@ -76,8 +76,8 @@ def hosted_modules(visitor, tokenizer, binaries):
         ZeroGPUQuotaExceeded=type("Quota", (Exception,), {}),
         ZeroGPUPendingCreditsExceeded=type("Pending", (Exception,), {}),
     )
-    model = SimpleNamespace(config=SimpleNamespace(model_type="nemotron_h", num_hidden_layers=52),
-                            generation_config=SimpleNamespace(eos_token_id=0), eval=Mock())
+    engine = SimpleNamespace(model_name="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+                             revision="stub", tokenizer=tokenizer, eos={0}, kv_bytes=None)
     server = Mock()
     server.get.return_value = server.post.return_value = lambda handler: handler
     return {
@@ -87,12 +87,8 @@ def hosted_modules(visitor, tokenizer, binaries):
         "gradio": SimpleNamespace(Server=Mock(return_value=server)),
         "fastapi": SimpleNamespace(HTTPException=HTTPException, Request=Request),
         "fastapi.responses": SimpleNamespace(HTMLResponse=HTMLResponse),
-        "torch": SimpleNamespace(bfloat16=object()),
-        "transformers": SimpleNamespace(
-            AutoTokenizer=SimpleNamespace(from_pretrained=Mock(return_value=tokenizer)),
-            AutoModelForCausalLM=SimpleNamespace(from_pretrained=Mock(return_value=(model, {}))),
-            DynamicCache=object,
-        ),
+        "device": SimpleNamespace(executor=lambda _: None),
+        "runtime.engine": SimpleNamespace(Engine=Mock(return_value=engine)),
         "uvicorn": SimpleNamespace(),
     }
 
@@ -109,16 +105,17 @@ class SpaceAgent(IsolatedAsyncioTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(sys.modules, modules))
         for name, data in release(True).items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes(data)
             if name.endswith(".py") and name[:-3] not in modules:
                 sys.modules.pop(name[:-3], None)
         self.enterContext(patch.object(sys, "path", [str(root), *sys.path]))
-        self.chat = import_module("chat")
-        self.enterContext(patch.object(self.chat, "install", return_value=self.scheduler))
+        self.chat = import_module("runtime.chat")
+        self.enterContext(patch.object(import_module("hosting"), "install", return_value=self.scheduler))
         with chdir(root), redirect_stdout(StringIO()):
             self.app = import_module("app")
         self.assertTrue(self.app.HYBRID)
-        self.app.hybrid_forward = self.forward
+        self.app.ENGINE.steps = lambda _, row: self.app.webtool.cold_batches(self.forward, row)
         self.app.gpu_steps = Mock(wraps=self.app.gpu_steps)
         self.prompts, self.replies, self.owners, self.closed = [], [], [], []
         self.wire, self.children, self.retired, self.cancelled = [], [], {}, []
@@ -138,7 +135,7 @@ class SpaceAgent(IsolatedAsyncioTestCase):
 
     def observe(self):
         provider = self.app.gateway.Provider
-        handler = import_module("provider").Handler
+        handler = import_module("runtime.provider").Handler
         complete, spawn, rpc = provider.complete, subprocess.Popen, self.app.lane.rpc
         receive = handler.do_POST
 
