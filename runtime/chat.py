@@ -7,6 +7,8 @@ import subprocess
 from threading import Lock
 from time import monotonic
 
+from .answer import Answer
+
 PAGES, WIDTH, CHUNK = 80, 16, 128
 MAX_PROMPT, MAX_OUTPUT = 1024, 128
 NEMOTRON_OUTPUT = 384
@@ -103,7 +105,7 @@ def validate(body, *, tools=(), nemotron=False):
 
 class Completion:
     """Split cumulative decoded text. The Nemotron prompt already opened <think>."""
-    def __init__(self, decode, limit, level):
+    def __init__(self, decode, limit, level, *, nemotron=True):
         self.decode = decode
         self.limit = limit
         self.budget = THINKING[level]
@@ -113,6 +115,7 @@ class Completion:
         self.fields = {"text": ""}
         self.reasoning_end = None
         self.at_boundary = False
+        self.answer = Answer(bool(self.budget)) if nemotron else None
 
     @property
     def answer_full(self):
@@ -140,23 +143,30 @@ class Completion:
     def append(self, token):
         self.tokens.append(token)
         text = self.decode(self.tokens)
-        if not self.budget:
+        if self.answer is None:
             self.fields = {"text": text}
             return
-        thought, closed, answer = text.partition("</think>")
-        if closed and self.answer_start is None:
-            self.answer_start = len(self.tokens) - int(bool(answer))
+        self.answer.update(text, forced=self.answer.thinking and self.reasoning_end is not None)
+        if self.answer.thinking:
+            self.at_boundary = self.answer.reasoning.rstrip(" \t").endswith(("\n", ".", "!", "?", "。", "！", "？"))
+        elif self.answer_start is None:
+            self.answer_start = len(self.tokens) - int(bool(self.answer.text))
             self.reasoning_end = self.reasoning_end or "natural"
-        if not closed:
-            self.at_boundary = thought.rstrip(" \t").endswith(("\n", ".", "!", "?", "。", "！", "？"))
-        # Withhold partial delimiters, including when forcing a close mid-tag.
-        thought = thought.removeprefix("<think>")
-        tail = thought.rfind("<")
-        if tail >= 0 and any(tag.startswith(thought[tail:]) for tag in ("<think>", "</think>")):
-            thought = thought[:tail]
-        self.fields = dict(text=answer.lstrip(), reasoning=thought.strip(), thinking=not closed)
-        if closed:
+        self._render()
+
+    def _render(self):
+        if not self.budget:
+            self.fields = {"text": self.answer.text}
+            return
+        self.fields = dict(text=self.answer.text.lstrip(), reasoning=self.answer.reasoning.strip(),
+                           thinking=self.answer.thinking)
+        if self.reasoning_end:
             self.fields["reasoning_end"] = self.reasoning_end
+
+    def finish(self):
+        if self.answer is not None:
+            self.answer.finish()
+            self._render()
 
 
 class Lane:
@@ -252,7 +262,7 @@ class Lane:
         cold = self.kv_bytes is None
         if thinking != "off" and (not cold or intermediate):
             raise ValueError("Thinking requires a Nemotron answer pass")
-        completion = Completion(self.decode, limit, thinking)
+        completion = Completion(self.decode, limit, thinking, nemotron=cold and not intermediate)
         out = completion.tokens
         capacity = PAGES
         if cold:
@@ -364,6 +374,8 @@ class Lane:
                 stats = {key: stats[key] for key in RELEASE_FIELDS}
             if reason == "length" and code == 2:
                 publish(token, ended, stats)
+            if reason != "cancelled":
+                completion.finish()
             fields = completion.fields.copy()
             if "thinking" in fields:
                 fields["thinking"] = False

@@ -170,11 +170,19 @@ The answer keeps its own cap. Unused reasoning capacity never requires an
 extra forward after the last answer token. The cold scheduler grows to at
 most 101 logical pages. Lite keeps its 80-page backing.
 
-The Nemotron adapter withholds split reasoning tags and rejects an unexpected
-tag in the answer, including with thinking off. The current controller
-checks that classified reasoning cannot resume after a close or answer
-delta. Tag recognition, token limits and interpretation of untagged prose
-are outside the proof. The browser labels forced closes and pauses the
+Nemotron streams one reasoning span and one answer. The adapter holds
+incomplete tags across tokens, ignores redundant closing tags and suppresses
+reopened reasoning, including nested spans. An unclosed span stays hidden.
+Only the body of a response wrapper is shown. A turn with no usable answer
+reports an error.
+
+After a forced close the model can still write notes. The adapter buffers
+ambiguous text until the model opens a response wrapper or the turn finishes.
+A late reasoning close discards the preceding buffered text. Plain answers
+after a forced close can therefore appear all at once. Stop discards any
+unpublished text. The controller checks that classified reasoning cannot
+resume after a close or answer delta. Tag recognition and interpretation of
+untagged prose are outside the proof. The browser labels forced closes and pauses the
 animation after three seconds without new reasoning text. Only rendered
 answer content qualifies a turn for history and first-answer timing.
 

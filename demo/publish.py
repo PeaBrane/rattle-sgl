@@ -17,7 +17,7 @@ else:
 SPACE = "PeaBrane/rattle-sgl"
 LITE = "PeaBrane/rattle-sgl-lite"
 SHA = "89d679250cc4eae063fabb47091fe96ab45e2d1eca2e11215c1d2f266e9490b9"
-SHARED = ("__init__", "engine", "chat", "webtool", "document", "calculate", "lookup",
+SHARED = ("__init__", "engine", "chat", "answer", "webtool", "document", "calculate", "lookup",
           "toolplan", "rates", "weather")
 AGENT = ("gateway", "provider", "helper")
 PUBLIC = ("README.md", "requirements.txt", "app.py", "device.py", "hosting.py", "index.html",
@@ -102,7 +102,7 @@ def publish(api, space, head, model, binary=None, agent_bundle=None, executor=No
            for name, data in files.items()]
     # Remove only the old flat modules now shipped under runtime/.
     moved = {f"{module}.py" for module in (*SHARED, *AGENT)
-             if f"runtime/{module}.py" in files} - {"engine.py", "__init__.py"}
+             if f"runtime/{module}.py" in files} - {"engine.py", "answer.py", "__init__.py"}
     ops.extend(CommitOperationDelete(path_in_repo=name)
                for name in sorted(moved & {f.rfilename for f in info.siblings}))
     return api.create_commit(repo_id=space, repo_type="space", parent_commit=head,

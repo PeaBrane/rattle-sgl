@@ -2,31 +2,12 @@
 from contextvars import copy_context
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import re
 import secrets
 from select import POLLIN, poll
 from threading import Event, Thread
 from time import time
 
 from . import chat, toolplan, webtool
-
-
-THINK_MARKER = re.compile(r"<\s*/?\s*think(?=[/>]|\s+\S)", re.I)
-
-
-def answer_text(text, final):
-    """Reserve Nemotron's delimiters even with thinking off or after a close."""
-    if THINK_MARKER.search(text):
-        raise webtool.InvalidTurn("The model sent an unexpected reasoning tag. Please retry.")
-    # Decode is cumulative. Hold a possible marker until disambiguated, even
-    # when the opening bracket and every subsequent letter arrive separately.
-    start = text.rfind("<")
-    if start >= 0:
-        tail = text[start + 1:].strip().removeprefix("/").lstrip().lower()
-        # At EOF a short prefix may be a literal comparison such as x < t.
-        if "think".startswith(tail) and (not final or tail == "think"):
-            return text[:start]
-    return text
 
 
 class RequestStop:
@@ -238,8 +219,6 @@ class Provider(HTTPServer):
             if frame["type"] == "start":
                 self.emit(frame)
                 return
-            if self.lane.kv_bytes is None:
-                frame = dict(frame, text=answer_text(frame["text"], frame["type"] == "done"))
             if self.plan and self.plan[2] and webtool.MARKER.search(frame["text"]):
                 raise webtool.InvalidTurn("The answer cannot start a second round of tool calls.")
             delta = {}
@@ -256,6 +235,8 @@ class Provider(HTTPServer):
             if thinking and not frame.get("thinking"):
                 thinking = False
                 delta["rattle_reasoning_done"] = True
+            if frame["type"] == "done":
+                metadata["final_chars"] = len(delta.get("content", ""))
             self.emit(metadata)
             if delta:
                 send(delta)
