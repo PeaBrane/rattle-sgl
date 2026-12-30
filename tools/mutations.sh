@@ -15,6 +15,18 @@ check_rejection replay_busy graph_gate \
     '    if drained1 {' \
     '    if !drained1 {' \
     graph_gate-grant returns-clause-second
+check_rejection select_prefill_head graph_gate \
+    '    let first = plan.inputs + base.len() - 1;' \
+    '    let first = plan.inputs;' \
+    graph_gate-append returns-clause-selection
+check_rejection replay_mixed_prefill graph_gate \
+    '    if plan.inputs != plan.predictions {' \
+    '    if plan.inputs < plan.predictions {' \
+    graph_gate-finish returns-clause-eligible
+check_rejection swap_spec_launch spec_gate \
+    '    if owner == 0 || owner != id || current == 0 || current != launch {' \
+    '    if owner == 0 || owner != id || current == 0 {' \
+    spec_gate-bind returns-clause-identity
 check_rejection write_prefix packing \
     '    if pos < ready' \
     '    if false' \

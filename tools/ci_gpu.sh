@@ -23,6 +23,8 @@ for feature in gpu native-gpu; do
     cargo build --release --locked --manifest-path native/executor/Cargo.toml \
         --features "$feature" --target-dir "$out/$feature"
 done
+timeout -k 15s 600s "$PYO3_PYTHON" -B -m tests.native_modes --binary "$out/checked/sgl" \
+    --worker "$out/native-gpu/release/sgl-executor" --model "$MODEL" --out "$out/native-modes.json"
 probe=("$PYO3_PYTHON" -B -m tests.runtime_gpu --binary "$out/checked/sgl" --model "$MODEL"
        --executor "$out/gpu/release/sgl-executor" --native "$out/native-gpu/release/sgl-executor")
 timeout -k 15s 600s "${probe[@]}" --chat --out "$out/chat.json"

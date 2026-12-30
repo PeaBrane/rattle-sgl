@@ -95,8 +95,7 @@ impl Worker {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
+fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut mode = None;
     let mut port = 0;
     let mut model = None;
@@ -134,27 +133,24 @@ fn run() -> Result<(), String> {
             std::process::abort();
         }));
     }
-    if native {
+    #[cfg(any(feature = "gpu", feature = "native-gpu"))]
+    if worker.mode() == Mode::Pd && !cfg!(feature = "nixl") {
+        return Err("PD requires --features nixl".into());
+    }
+    if native || cfg!(all(feature = "native-gpu", not(feature = "gpu"))) {
         #[cfg(not(feature = "native-gpu"))]
         return Err("build with --features native-gpu for --backend native".into());
         #[cfg(feature = "native-gpu")]
         {
             let mode = worker.mode();
-            if mode != Mode::Compute {
-                return Err("native backend supports compute and pipeline only".into());
-            }
             return worker.serve(port, |layout| forward::start(&model, mode, layout));
         }
     }
     #[cfg(not(feature = "gpu"))]
-    return Err("build with --features gpu to load a model".into());
+    return Err("build with --features native-gpu to load a model".into());
     #[cfg(feature = "gpu")]
     {
         let mode = worker.mode();
-        #[cfg(not(feature = "nixl"))]
-        if mode == Mode::Pd {
-            return Err("PD requires --features nixl".into());
-        }
         if matches!(worker, Worker::Pipeline) {
             return worker.serve(port, |layout| gpu::start_pipeline(&model, layout));
         }
@@ -187,7 +183,7 @@ fn split_roles_require_distinct_options_and_single_device_backends() {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(std::env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("sgl-executor: {reason}");

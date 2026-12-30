@@ -5,7 +5,7 @@
 //! token. On transport failure the entire instance fails closed. Restart
 //! with a fresh worker and pool, never a partially completed old allocation.
 
-use crate::{rank_native, spec_native, tier, Scheduler};
+use crate::{graph_gate, rank_native, spec_native, tier, Scheduler};
 use std::io::{Read, Write, ErrorKind};
 use std::net::TcpStream;
 use std::time::Instant;
@@ -161,28 +161,27 @@ impl Device {
                 *slot = None;
             }
         }
-        crate::graph_gate::grant(slots[0].is_none(), slots[1].is_none()) < 2
+        graph_gate::grant(slots[0].is_none(), slots[1].is_none()) < 2
     }
 
     pub fn submit(&mut self, s: &mut Scheduler, count: usize, before: u64) {
         self.begin();
-        self.batch.extend_from_slice(&(count as u32).to_le_bytes());
+        // Fill graph and speculation headers from the serialized rows.
         if let Some(slots) = &mut self.flights {
-            let slot = crate::graph_gate::grant(slots[0].is_none(), slots[1].is_none());
+            let slot = graph_gate::grant(slots[0].is_none(), slots[1].is_none());
             assert_eq!(s.serial - before, count as u64);
             slots[slot] = Some(Flight {
                 before,
                 through: s.serial,
                 issued: self.issued,
             });
-            let inputs: usize = s
-                .active
-                .iter()
-                .filter(|r| r.ticket > before)
-                .map(|r| r.issued - r.ready)
-                .sum();
-            let bucket = crate::graph_gate::bucket(count, inputs);
-            self.batch.extend_from_slice(&(bucket as u32).to_le_bytes());
+            self.batch.resize(8, 0);
+        } else if let Some(spec) = &mut self.spec {
+            assert_eq!(count, s.active.len());
+            spec.issue(s);
+            self.batch.resize(4 * (1 + count), 0);
+        } else {
+            self.batch.extend_from_slice(&(count as u32).to_le_bytes());
         }
         if s.background(self.lane).is_some() {
             let side = if self.lane == tier::SPILL {
@@ -193,10 +192,6 @@ impl Device {
             side.as_mut().unwrap().submit(&mut self.batch);
             crate::access_host::check(s);
             return;
-        }
-        if let Some(spec) = &mut self.spec {
-            assert_eq!(count, s.active.len());
-            spec.issue(s, &mut self.batch);
         }
         crate::access_host::check(s);
         self.rows(
@@ -240,6 +235,11 @@ impl Device {
         assert!(!s.active.is_empty() && s.active.len() <= s.limit);
         let b = &mut self.batch;
         let mut rows = 0;
+        let mut plan = graph_gate::Plan {
+            rows: 0,
+            inputs: 0,
+            predictions: 0,
+        };
         for r in &s.active {
             if r.lane != logical_lane || r.ticket <= before {
                 continue;
@@ -268,17 +268,24 @@ impl Device {
                 b.extend_from_slice(&(cpu as u32).to_le_bytes());
                 continue;
             }
-            let draft = self
-                .spec
-                .as_ref()
-                .map_or(&[][..], |spec| spec.draft(rows - 1));
-            for size in [start, table.len(), end - start + draft.len()] {
+            let base = &r.tokens[start..end];
+            let (length, draft) = if let Some(spec) = &mut self.spec {
+                let offset = 4 * rows;
+                spec.pack(rows - 1, r, base, &mut plan, &mut b[offset..offset + 4])
+            } else if self.flights.is_some() {
+                let (length, _) = graph_gate::append(&mut plan, base, &[]);
+                assert!(length > 0, "invalid pipeline row");
+                (length, &[][..])
+            } else {
+                (base.len(), &[][..])
+            };
+            for size in [start, table.len(), length] {
                 b.extend_from_slice(&(size as u32).to_le_bytes());
             }
             for &page in table {
                 b.extend_from_slice(&(page as u32).to_le_bytes());
             }
-            for token in r.tokens[start..end].iter().chain(draft) {
+            for token in base.iter().chain(draft) {
                 b.extend_from_slice(&token.to_le_bytes());
             }
             if self.flights.is_some() {
@@ -286,6 +293,14 @@ impl Device {
             }
         }
         assert_eq!(rows, count);
+        if self.flights.is_some() || self.spec.is_some() {
+            let (n, bucket) = graph_gate::finish(plan, count, self.flights.is_some());
+            assert!(n > 0, "invalid packed batch");
+            b[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            if self.flights.is_some() {
+                b[4..8].copy_from_slice(&(bucket as u32).to_le_bytes());
+            }
+        }
     }
 
     pub fn poll(&mut self, s: &mut Scheduler) -> Option<spec_native::Event> {

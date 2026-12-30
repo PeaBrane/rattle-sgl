@@ -48,7 +48,12 @@ For the GPU check, use a local BF16 Qwen3-0.6B checkpoint and the
 .venv/bin/python -B -m tests.spec_reactor --binary "$BINARY" --model "$MODEL"
 ```
 
-The GPU trace uses the [Python reference adapter](../serving/spec_device.py)
+For the Rust model, the [native mode probe](device.md#python-free-qwen-worker)
+checks acceptance and rejection against greedy compute, holds a verification
+reply across Stop, and checks actual replay and scrub counters. See the
+[single-GPU results](../notes/protocols.md#native-qwen-verification-and-tier-recovery).
+
+The `spec_reactor` GPU trace uses the [Python reference adapter](../serving/spec_device.py)
 and compares cold and warm sequences with Transformers. The adapter warms
 prefill, decode and multi-position predictions before readiness. The test
 holds a synchronized cleanup receipt on a mixed batch, sends Stop,

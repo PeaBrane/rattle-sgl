@@ -124,8 +124,15 @@ fn read(dir: &Path, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[cfg(test)]
+include!("../../../../tests/native_abi/fixture.rs");
+
 impl Weights {
     pub(super) fn load(path: &str, device: &Device) -> Result<Self, String> {
+        #[cfg(test)]
+        if path == "native-abi" {
+            return Self::fixture(device);
+        }
         let dir = Path::new(path);
         check_config(&read(dir, "config.json", 1 << 20)?)?;
         let bytes = read(dir, "model.safetensors", 2 << 30)?;

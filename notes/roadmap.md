@@ -20,22 +20,22 @@ The [token server](../docs/reactor.md) runs the request registry,
 HTTP loop, bounded streams, scheduler, page tables and dispatch together.
 The Rust dialect connects the formal decisions to the registry and pool.
 The [Dynamo Rust frontend](../docs/native.md) adds HTTP, tokenization and
-OpenEngine gRPC to that executable. The default plugin uses PyTorch and
-FlashInfer. An [optional Qwen3-0.6B worker](../docs/device.md#python-free-qwen-worker)
+OpenEngine gRPC to that executable. The [Qwen3-0.6B worker](../docs/device.md#python-free-qwen-worker)
 owns CUDA buffers, cuBLAS projections and graph replay directly in Rust.
-Both can accept a second batch while waiting for the first event.
+It and the optional PyTorch worker can accept a second batch while waiting
+for the first event.
 The [scheduler contracts](scheduler.md) and
 [protocol controllers](protocols.md) cover specific transitions.
 The [upstream review](upstream.md) records design choices and potential
 native transport libraries.
 
-The target is a serving control plane that runs without Python. Keep a
+The target is an end-to-end serving path that runs without Python. Keep a
 checked Rattle executable in charge of admission, scheduling, request and
 cache lifetimes, handoffs, speculative commits, routing and publication.
 Use ordinary Rust libraries for HTTP, gRPC, templates, tokenization, parsing
-and instrumentation. Keep PyTorch as a replaceable worker that owns its
-tensors, allocator, streams and graphs. Prefer existing kernels and native
-bindings to project-specific C++. The measure of progress is how many
+and instrumentation. Keep PyTorch as an independent reference for model
+execution. Prefer existing kernels and native bindings to project-specific
+C++. The measure of progress is how many
 decisions on one real request preserve the same checked invariant.
 
 ## Migration priorities
@@ -50,13 +50,14 @@ decisions on one real request preserve the same checked invariant.
    and incremental detokenization.
 
 The order of preference for orchestration is checked Rattle, then native
-Rust. Keep Python for model plugins and test orchestration.
+Rust. Keep Python for reference models, tests, benchmarks and demos.
 
 ## Current checkpoint
 
 The [native executor](../docs/device.md) now owns the device protocol,
 packing, CUDA fences, tier copies, speculative scrubs and local NIXL
-transfers. A PyTorch plugin owns the model and its storage. The current
+transfers. The Rust backend owns the Qwen3 weights and KV allocations
+in all eight worker modes. The current
 row proof connects reservation, growth by one page, dispatch, Stop and
 late retirement without intervening peer changes. Extending that argument
 to shared tables under concurrent edits remains open.

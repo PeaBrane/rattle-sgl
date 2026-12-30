@@ -3,9 +3,9 @@
 The [Rattle token host](reactor.md) schedules requests and grants access to
 logical KV pages. `sgl-executor` is its Rust device process. It packs batches,
 runs the model, moves KV and acknowledges completion only after the
-required device fence. The default GPU path embeds a
-[PyTorch Qwen3-0.6B plugin](../serving/qwen.py). For single-GPU compute,
-you can also run the [Python-free worker](#python-free-qwen-worker).
+required device fence. The [Python-free worker](#python-free-qwen-worker)
+implements all the modes below for BF16 Qwen3-0.6B. The
+[PyTorch plugin](../serving/qwen.py) is an optional comparison backend.
 
 Choose a worker topology below. Each executor session pairs with one
 host over trusted loopback. Peer modes also expose a separate private TCP
@@ -48,7 +48,11 @@ port goes to `prefill --decode-port`, outside the host port list.
 
 ## Qwen3-0.6B on Linux
 
-Set `MODEL` to a local BF16 Qwen3-0.6B checkpoint. Build and run with the
+Set `MODEL` to a local BF16 Qwen3-0.6B checkpoint.
+
+### Optional PyTorch worker
+
+Build and run with the
 same Python environment containing PyTorch, FlashInfer and safetensors.
 Model parity tests also need Transformers. The embedded interpreter must
 find both the project and its packages. Use only trusted import directories.
@@ -64,7 +68,7 @@ DEVICE=native/executor/target/release/sgl-executor
 The build needs a shared libpython matching that interpreter. If its
 reported library path points to a build machine, pass the real directory
 with `RUSTFLAGS="-L native=/path/to/lib"` and include it on the dynamic
-loader path at runtime. For single-process PD, build with `--features nixl`
+loader path at runtime. For single-process PD with PyTorch, build with `--features gpu,nixl`
 and follow the [NIXL setup](../native/transfer/README.md). The two-process
 split worker uses the GPU feature and [host-staged TCP](disagg.md#cross-process-peer-hicache).
 Start the host after the executor prints its port. The host listens for
@@ -92,9 +96,35 @@ Use `--mode compute` with `--serve` for one batch at a time. The explicit
 The Rust [model](../native/executor/src/forward/model.rs) runs all 28 layers,
 using cuBLAS for projections and [NVRTC kernels](../native/executor/src/forward/kernels.cu)
 for operations including RoPE, paged attention and greedy selection.
-Decode graph warmup compares replay against eager execution. The native
-backend supports these two compute modes only. Continue using the PyTorch
-plugin for tiered caching, disaggregation and speculation.
+Decode graph warmup compares replay against eager execution. Native-only
+builds select Rust automatically. When the optional `gpu` feature is also
+enabled, pass `--backend native` explicitly to select Rust.
+
+Use `--features native-gpu` for spec, tier, peer and the two split roles.
+Use `--features nixl` for in-process PD with two GPUs. This adds NIXL
+without PyO3. Both registered pools remain live until process exit, even
+on registration failure. Restart the worker after any failed session.
+
+Speculation warms up to eight ordinary decode graphs and eleven verification
+graphs. A single row can have one to four drafts. Larger captured batches
+use four drafts per row. Each captured row has one pending input before
+the drafts. This selects every input and keeps captured pointers stable as
+page counts change. Other verification shapes use eager Rust execution.
+The host checks the selected suffix and reply length per launch. The
+worker derives replay eligibility again from SPC1. CUDA and the wire
+implementation remain trusted.
+
+Run the CPU driver mock with `.venv/bin/python -B tests/native_abi/check.py`.
+It checks launch arguments, replay and cleanup without computing logits.
+For a single GPU, the following probe compares speculative and tiered
+output to native greedy execution and checks cancellation and receipts.
+It needs `tokenizer.json` alongside the model. Substitute `--model mock`
+to exercise the same host protocol on CPU.
+
+```sh
+.venv/bin/python -B -m tests.native_modes --binary "$BINARY" --worker "$NATIVE" \
+    --model "$MODEL" --out native-modes.json
+```
 
 ## Two batches in flight
 
@@ -246,7 +276,10 @@ and the [Qwen environment](#qwen3-06b-on-linux). Export absolute paths
 `RATTLE`, `PYO3_PYTHON` and `MODEL` outside the checkout. Make the CUDA
 libraries available on the loader path. From the repository root run
 `tools/ci_gpu.sh /path/to/new-output`. It checks the host verdict, builds
-both workers, and uses the local snapshot offline. The chat probe with
+both workers, and uses the local snapshot offline. The native mode probe
+checks speculative acceptance, rejection and Stop separately. It compares
+restored KV and subsequent cache hits to a cold tier run, and checks the
+same tokens against the compute worker. The chat probe with
 `--executor` runs 24 requests plus one Stop per worker and mode, checking
 recovery, graph replay on native, submission and fence counts, and exact
 token parity against both references. The script keeps the JSON reports
@@ -287,7 +320,7 @@ for crate in device cuda transfer executor; do
     cargo test --locked --release --manifest-path "native/$crate/Cargo.toml" || exit 1
 done
 "$PYO3_PYTHON" -B -m tests.device_failure --worker "$DEVICE"
-# Two GPUs and the nixl feature only
+# Two GPUs and a plugin-enabled DEVICE built with --features gpu,nixl
 "$PYO3_PYTHON" -B -m tests.device_transfer --worker "$DEVICE"
 "$PYO3_PYTHON" -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
     --model "$MODEL" --mode compute --rounds 1 --report results/compute-smoke.json

@@ -19,8 +19,10 @@ in the Actions log.
   fence through a second submission and checks ABI and graph rejection.
   The production NVRTC compiler path builds all seven Qwen kernels for
   SM80, SM89 and SM90 and checks the PTX parameter layouts. The job also
-  checks native weights, graph layouts, Python-free linkage and the NIXL
-  build. Only the separate [manual L4 probe](device.md#manual-l4-probe)
+  checks native weights, graph layouts and Python-free linkage for both
+  native and NIXL builds. A [CPU CUDA driver](../tests/native_abi/check.py)
+  exercises native verification replay, mixed suffixes and scrub fences.
+  Only the separate [manual L4 probe](device.md#manual-l4-probe)
   executes kernels on hardware.
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated
   visitor handshake, disconnects, recovery and the release allowlist.
@@ -225,6 +227,9 @@ syntax error, wrong goal or unexpected success fails the run.
 | Change | Expected function | Expected goal |
 | --- | --- | --- |
 | Reissue a busy pipeline slot | `graph_gate-grant` | `returns-clause-second` |
+| Select the first prefill token instead of the last | `graph_gate-append` | `returns-clause-selection` |
+| Replay a batch with unselected prefill inputs | `graph_gate-finish` | `returns-clause-eligible` |
+| Accept another speculative launch ticket | `spec_gate-bind` | `returns-clause-identity` |
 | Pack a write before the issued suffix | `packing-slot` | `returns-clause-span` |
 | Permit a compute write to a page with another pin | `access-forward` | `returns-clause-exact` |
 | Leave single-bypass credit available | `backfill-pick` | `returns-clause-spent` |

@@ -77,6 +77,43 @@ It gives no wall-clock bound or starvation guarantee for arbitrary arrivals.
   General hybrid reuse needs the deepest compatible checkpoint on both
   ranks and replay from there. This remains open.
 
+### Native Qwen verification and tier recovery
+
+One L4 ran the checked host and the Python-free Rust worker with BF16
+Qwen3-0.6B revision `c1899de2`. [The mode probe](../tests/native_modes.py)
+compared completed generations to ordinary native compute. It then
+checked cancellation while a worker reply was held. The two prompts
+exercise repeated suffixes and counting.
+
+* Speculation accepted 15 of 15 drafts on the first request and rejected
+  13 of 18 on the counting request. Across these requests, Stop and
+  recovery, 15 of 17 verification batches replayed CUDA graphs. The
+  worker cleared 17 slots, accounting for 16 unaccepted drafts and one
+  pending input on Stop. The host drained with no stale replies or pins.
+* The tier worker spilled 19 pages and copied 10 pages back to the GPU.
+  Stop suppressed one publication. The nine published restores and
+  subsequent warm reuse produced the same IDs as the cold tier and
+  compute runs.
+* [Chat replay](../tests/runtime_gpu.py) matched Transformers BF16 eager
+  and SDPA on 24 serial and 24 pipelined requests, using eight prompts
+  three times per mode. The pipeline fenced all 189 submissions and
+  reached two pending replies. These checks cover short greedy sequences.
+  The [earlier stress mismatch](../docs/device.md#l4-results-and-limits)
+  remains open.
+
+The [CPU driver](../tests/native_abi/check.py) separately checks the
+40-prediction replay after workspace growth, KV plane order, partial
+copies and peer snapshots. The Linux CPU suites include split and lazy
+PD. This run did not exercise multi-GPU NIXL or remote peer transfers on
+hardware. The software counters give no throughput estimate.
+
+To repeat, use the [native mode probe](../docs/device.md#python-free-qwen-worker)
+and [chat command](../docs/device.md#reproduce-the-checks). The evidence is
+in `proofA`, `linuxB` and `gpuA/{modes,chat}.json` under the campaign
+artifact root. Host and worker SHA-256 prefixes are `d7f97fe0ffa4` and
+`efae786e0228`. Private worklog
+`2026/December/29/sgl-native-20261229-worklog.md`.
+
 ## Peer and split reuse checks
 
 The [reuse driver](../tests/reuse_parity.py) compares exact token IDs

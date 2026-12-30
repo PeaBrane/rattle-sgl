@@ -1,13 +1,16 @@
 //! Native BF16 Qwen3-0.6B. The checked host supplies initialized prefixes
-//! and holds every page grant until the single compute lane acknowledges.
+//! and holds every page grant until the corresponding lane acknowledges.
 mod driver;
 mod model;
+mod storage;
 mod weights;
 
 use crate::pack::Batch;
 use model::{Model, Submission};
 use sgl_device::{Backend, Layout, Mode, Pending, Row, VOCAB};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use storage::Storage;
 
 const SOURCE: &str = include_str!("kernels.cu");
 const LAYERS: usize = 28;
@@ -21,7 +24,15 @@ const MLP: usize = 3072;
 const EPS: f64 = 1e-6;
 const THETA: f64 = 1e6;
 
-struct Worker(Arc<Mutex<Model>>);
+const SPEC_WIDTH: usize = 4;
+
+struct Worker {
+    // Drop transfer lanes before the models backing their raw planes.
+    storage: Storage,
+    models: Vec<Arc<Mutex<Model>>>,
+    mode: Mode,
+    rows: [AtomicUsize; 2],
+}
 
 struct Reply {
     pending: Submission,
@@ -38,15 +49,19 @@ impl Pending for Reply {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Ok(model) = self.0.lock() {
-            model.report();
+        for model in &self.models {
+            if let Ok(model) = model.lock() {
+                model.report();
+            }
         }
+        self.storage
+            .report(self.rows[0].load(Relaxed), self.rows[1].load(Relaxed));
     }
 }
 
 pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>, String> {
-    if mode != Mode::Compute {
-        return Err("native Qwen supports only compute mode".into());
+    if mode == Mode::Pd && !cfg!(feature = "nixl") {
+        return Err("PD requires --features nixl".into());
     }
     // Match the wire bounds. All device element indices fit a signed int.
     if layout.width == 0
@@ -56,41 +71,101 @@ pub fn start(path: &str, mode: Mode, layout: Layout) -> Result<Box<dyn Backend>,
     {
         return Err("invalid native KV layout".into());
     }
-    let mut model = Model::load(path, layout)?;
-    model.warm()?;
-    Ok(Box::new(Worker(Arc::new(Mutex::new(model)))))
+    let mut models = Vec::new();
+    let mut pools = Vec::new();
+    for ordinal in 0..if mode == Mode::Pd { 2 } else { 1 } {
+        let mut model = Model::load(path, ordinal, layout)?;
+        model.warm()?;
+        if mode == Mode::Spec {
+            model.warm_spec()?;
+        }
+        pools.push((
+            model.device.context(),
+            model.device.stream(),
+            model.planes(),
+        ));
+        models.push(Arc::new(Mutex::new(model)));
+    }
+    if mode == Mode::Pd {
+        // Even failed NIXL registration may retain pointers. The single-use
+        // worker must keep both pools alive until process exit.
+        for owner in &models {
+            std::mem::forget(Arc::clone(owner));
+        }
+    }
+    // SAFETY: model warmup fences every stream. Plane addresses are stable
+    // for the life of the lanes. The host grants disjoint accesses.
+    let storage = unsafe { Storage::new(mode, layout, pools)? };
+    Ok(Box::new(Worker {
+        storage,
+        models,
+        mode,
+        rows: Default::default(),
+    }))
 }
 
 impl Backend for Worker {
     fn forward(&self, device: usize, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String> {
-        if device != 0 {
-            return Err("native Qwen requires device zero".into());
+        if self.mode != Mode::Spec && widths.iter().any(|&w| w != 0) {
+            return Err("draft predictions require speculative mode".into());
         }
-        self.0
+        let model = self.models.get(device).ok_or("invalid native device")?;
+        let result = model
             .lock()
             .map_err(|_| "native Qwen worker poisoned")?
-            .forward(rows, widths)
+            .forward(rows, widths)?;
+        self.rows[device].fetch_add(rows.len(), Relaxed);
+        Ok(result)
     }
 
     fn submit_forward(&self, plan: &sgl_device::Dispatch) -> Result<Box<dyn Pending>, String> {
-        let mut model = self.0.lock().map_err(|_| "native Qwen worker poisoned")?;
+        if self.mode != Mode::Compute {
+            return Err("pipeline requires compute mode".into());
+        }
+        let owner = &self.models[0];
+        let mut model = owner.lock().map_err(|_| "native Qwen worker poisoned")?;
         let pending = model.pipeline(plan)?;
+        self.rows[0].fetch_add(plan.rows().len(), Relaxed);
         Ok(Box::new(Reply {
             pending,
-            _owner: self.0.clone(),
+            _owner: owner.clone(),
         }))
     }
 
-    fn copy(&self, _: usize, _: &[(usize, usize)]) -> Result<(), String> {
-        Err("no disaggregated transfer in compute mode".into())
+    fn copy(&self, source: usize, ranges: &[(usize, usize)]) -> Result<(), String> {
+        self.storage.copy(source, ranges)
     }
 
-    fn tier(&self, _: bool, _: &[(usize, usize)]) -> Result<(), String> {
-        Err("no host tier in compute mode".into())
+    fn tier(&self, restore: bool, pages: &[(usize, usize)]) -> Result<(), String> {
+        self.storage.tier(restore, pages)
     }
 
-    fn clear(&self, _: &[(usize, usize)]) -> Result<(), String> {
-        Err("no speculative cleanup in compute mode".into())
+    fn clear(&self, ranges: &[(usize, usize)]) -> Result<(), String> {
+        self.storage.clear(ranges)
+    }
+
+    fn peer_format(&self) -> u64 {
+        self.storage.peer_format()
+    }
+
+    fn peer_size(&self) -> usize {
+        self.storage.peer_size()
+    }
+
+    fn read_kv(&self, ranges: &[(usize, usize)]) -> Result<Vec<u8>, String> {
+        self.storage.read_kv(ranges)
+    }
+
+    fn write_kv(&self, ranges: &[(usize, usize)], bytes: &[u8]) -> Result<(), String> {
+        self.storage.write_kv(ranges, bytes)
+    }
+
+    fn peer_export(&self, slot: usize) -> Result<Vec<u8>, String> {
+        self.storage.peer_export(slot)
+    }
+
+    fn peer_import(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
+        self.storage.peer_import(slot, bytes)
     }
 
     fn eos(&self, token: u32) -> bool {
@@ -131,8 +206,8 @@ fn check_pages(layout: Layout, rows: &[Row], context: usize) -> Result<(), Strin
 
 fn pack(layout: Layout, rows: &[Row], widths: &[usize], context: usize) -> Result<Batch, String> {
     check_pages(layout, rows, context)?;
-    if widths.iter().any(|&w| w != 0) {
-        return Err("speculative predictions unavailable in compute mode".into());
+    if widths.iter().any(|&w| w > SPEC_WIDTH) {
+        return Err("native draft exceeds speculative width".into());
     }
     Batch::new(layout, rows, widths, context, VOCAB)
 }
@@ -189,7 +264,7 @@ mod tests {
         ] {
             assert!(pack(LAYOUT, &[r], &[0], 10).is_err());
         }
-        assert!(pack(LAYOUT, &[row(0, &[0], &[1, 2])], &[1], 10).is_err());
+        assert!(pack(LAYOUT, &[row(0, &[0, 1], &[1; 6])], &[5], 10).is_err());
         assert!(start("", Mode::Pd, LAYOUT).is_err());
     }
 }

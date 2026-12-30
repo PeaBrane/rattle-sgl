@@ -95,13 +95,15 @@ jobs:
           cargo build --locked --manifest-path native/executor/Cargo.toml --features gpu
           "$PYO3_PYTHON" -B tests/device_abi/check.py native/executor/target/debug/sgl-executor
           cargo test --locked --manifest-path native/executor/Cargo.toml --features gpu,native-gpu
-          cargo build --locked --manifest-path native/executor/Cargo.toml --features native-gpu
-          deps=$(ldd native/executor/target/debug/sgl-executor)
-          if grep -Ei 'libpython|not found' <<<"$deps"; then
-            echo "Native-only worker has missing libraries or unexpectedly links Python" >&2
-            exit 1
-          fi
-          cargo build --locked --manifest-path native/executor/Cargo.toml --features nixl
+          "$PYO3_PYTHON" -B tests/native_abi/check.py
+          for feature in native-gpu nixl; do
+            cargo build --locked --manifest-path native/executor/Cargo.toml --features "$feature"
+            deps=$(ldd native/executor/target/debug/sgl-executor)
+            if grep -Ei 'libpython|not found' <<<"$deps"; then
+              echo "$feature worker has missing libraries or unexpectedly links Python" >&2
+              exit 1
+            fi
+          done
       - name: Compile Qwen kernels to PTX for SM80, SM89 and SM90 on CPU
         shell: bash
         env:

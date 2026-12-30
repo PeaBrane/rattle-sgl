@@ -1,5 +1,65 @@
 #![dialect(Rattle)]
 
+pub const WIDTH: usize = 4;
+
+#[derive(Copy, Clone)]
+pub struct Plan {
+    pub rows: usize,
+    pub inputs: usize,
+    pub predictions: usize,
+}
+
+/// Fold the very slices being packed, starting with three zero counts.
+/// Return (wire token count, first selected input in the flattened batch).
+/// A prefill gap cannot be cancelled by a later row, even with drafts.
+#[total]
+pub fn append(plan: &mut Plan, base: &[u32], draft: &[u32]) -> (usize, usize)
+    ensures accepted {
+        (0 < result.0) ↔ ((plan.old.rows < 8) × (plan.old.rows ≤ plan.old.predictions) ×
+        (plan.old.predictions ≤ plan.old.rows * 5) × (plan.old.predictions ≤ plan.old.inputs) ×
+        (plan.old.inputs ≤ plan.old.rows * 132) × (0 < length base.now) ×
+        (length base.now ≤ 128) × (length draft.now ≤ types.graph_gate-WIDTH))
+    }
+    ensures rejected { result.0 ≡ 0 → plan.new ≡ plan.old }
+    ensures advance {
+        0 < result.0 → (result.0 ≡ length base.now + length draft.now) ×
+        (plan.new.rows ≡ plan.old.rows + 1) × (plan.new.inputs ≡ plan.old.inputs + result.0) ×
+        (plan.new.predictions ≡ plan.old.predictions + length draft.now + 1)
+    }
+    ensures bounds {
+        0 < result.0 → (plan.new.rows ≤ 8) × (plan.new.rows ≤ plan.new.predictions) ×
+        (plan.new.predictions ≤ plan.new.rows * 5) × (plan.new.predictions ≤ plan.new.inputs) ×
+        (plan.new.inputs ≤ plan.new.rows * 132)
+    }
+    ensures selection {
+        0 < result.0 → (plan.old.inputs ≤ result.1) ×
+        (result.1 + 1 ≡ plan.old.inputs + length base.now) ×
+        (result.1 + length draft.now + 1 ≡ plan.new.inputs)
+    }
+    ensures dense {
+        0 < result.0 → ((plan.new.inputs ≡ plan.new.predictions) ↔
+        ((plan.old.inputs ≡ plan.old.predictions) × (length base.now ≡ 1)))
+    }
+{
+    if plan.rows >= 8
+        || plan.predictions < plan.rows
+        || plan.predictions > plan.rows * 5
+        || plan.inputs < plan.predictions
+        || plan.inputs > plan.rows * 132
+        || base.len() == 0
+        || base.len() > 128
+        || draft.len() > WIDTH
+    {
+        return (0, 0);
+    }
+    let count = base.len() + draft.len();
+    let first = plan.inputs + base.len() - 1;
+    plan.rows += 1;
+    plan.inputs += count;
+    plan.predictions += draft.len() + 1;
+    (count, first)
+}
+
 /// Each row contributes at least one input to the exact total. A positive
 /// bucket permits replay only if that exact graph was prewarmed. Keep plan
 /// updates, replay and consumption of shared outputs on the same stream.
@@ -12,6 +72,44 @@ pub fn bucket(rows: usize, inputs: usize) -> usize
         return 0;
     }
     rows
+}
+
+/// Return (validated rows, exact replay inputs). SPC1 derives this shape
+/// independently at the worker. Only SGL3 sends the second word explicitly.
+#[total]
+pub fn finish(plan: Plan, declared: usize, pipeline: bool) -> (usize, usize)
+    ensures valid {
+        (0 < result.0) ↔ ((0 < declared) × (declared ≤ 8) × (plan.rows ≡ declared) ×
+        (plan.rows ≤ plan.predictions) × (plan.predictions ≤ plan.rows * 5) ×
+        (plan.predictions ≤ plan.inputs) × (plan.inputs ≤ plan.rows * 132) ×
+        (pipeline ≡ true → plan.predictions ≡ plan.rows))
+    }
+    ensures count { 0 < result.0 → result.0 ≡ declared }
+    ensures eligible {
+        (0 < result.1) ↔ ((0 < result.0) × (plan.inputs ≡ plan.predictions))
+    }
+    ensures exact {
+        0 < result.1 → (result.1 ≡ plan.inputs) × (pipeline ≡ true → result.1 ≡ declared)
+    }
+{
+    if declared == 0
+        || declared > 8
+        || plan.rows != declared
+        || plan.predictions < plan.rows
+        || plan.predictions > plan.rows * 5
+        || plan.inputs < plan.predictions
+        || plan.inputs > plan.rows * 132
+        || (pipeline && plan.predictions != plan.rows)
+    {
+        return (0, 0);
+    }
+    if pipeline {
+        return (plan.rows, bucket(plan.rows, plan.inputs));
+    }
+    if plan.inputs != plan.predictions {
+        return (plan.rows, 0);
+    }
+    (plan.rows, plan.inputs)
 }
 
 /// Reserve the granted slot before the next decision. A slot is drained

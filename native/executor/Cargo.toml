@@ -7,7 +7,7 @@ publish = false
 [features]
 native-gpu = ["dep:safetensors", "dep:serde_json", "dep:sgl-cuda"]
 gpu = ["dep:pyo3", "dep:sgl-cuda"]
-nixl = ["gpu", "dep:sgl-transfer", "sgl-transfer/nixl"]
+nixl = ["native-gpu", "dep:sgl-transfer", "sgl-transfer/nixl"]
 
 [dependencies]
 safetensors = { version = "=0.8.0", optional = true }

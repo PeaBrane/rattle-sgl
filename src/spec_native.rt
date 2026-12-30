@@ -3,10 +3,10 @@
 //! Single packed device lane. The scheduler owns launch IDs, proposals,
 //! tentative pages, scrub grants and commits. Each row settles independently.
 
-use crate::{Request, Scheduler, spec_batch, spec_gate, wire};
+use crate::{Request, Scheduler, graph_gate, spec_batch, spec_gate, wire};
 
 pub const MAGIC: u32 = 0x53504331;
-const WIDTH: usize = 4;
+const WIDTH: usize = graph_gate::WIDTH;
 pub const REPLY: usize = 24 + 4 * (WIDTH + 2);
 
 pub enum Event {
@@ -43,6 +43,7 @@ struct Round {
     id: u64,
     launch: u64,
     draft: Vec<u32>,
+    expected: usize,
     grant: u64,
     end: usize,
     keep: usize,
@@ -95,7 +96,7 @@ impl Lane {
         Self { rounds: Vec::new() }
     }
 
-    pub fn issue(&mut self, s: &mut Scheduler, out: &mut Vec<u8>) {
+    pub fn issue(&mut self, s: &mut Scheduler) {
         assert!(self.rounds.is_empty() && s.active.len() <= s.limit);
         let committed = s.pool.committed;
         for r in &mut s.active {
@@ -120,11 +121,11 @@ impl Lane {
                 }
                 assert!(r.table.len() <= r.demand);
             }
-            out.extend_from_slice(&(draft.len() as u32).to_le_bytes());
             self.rounds.push(Round {
                 id: r.id,
                 launch: r.ticket,
                 draft,
+                expected: 0,
                 grant: 0,
                 end,
                 keep: r.ready,
@@ -135,8 +136,31 @@ impl Lane {
         assert_eq!(committed, s.pool.committed);
     }
 
-    pub fn draft(&self, row: usize) -> &[u32] {
-        &self.rounds[row].draft
+    pub fn pack(
+        &mut self,
+        row: usize,
+        r: &Request,
+        base: &[u32],
+        plan: &mut graph_gate::Plan,
+        width: &mut [u8],
+    ) -> (usize, &[u32]) {
+        let p = &mut self.rounds[row];
+        let (count, first) = graph_gate::append(plan, base, &p.draft);
+        p.expected = spec_gate::bind(
+            r.id,
+            p.id,
+            r.ticket,
+            p.launch,
+            r.ready,
+            p.end,
+            count,
+            first,
+            plan.inputs,
+            &p.draft,
+        );
+        assert!(p.expected > 0, "invalid speculative row");
+        width.copy_from_slice(&((p.expected - 1) as u32).to_le_bytes());
+        (count, &p.draft)
     }
 
     pub fn receive(&mut self, s: &mut Scheduler, b: &[u8], out: &mut Vec<u8>) -> Event {
@@ -156,7 +180,7 @@ impl Lane {
         };
         let r = &mut s.active[i];
         let quiet = if grant == 0 {
-            let n = p.draft.len() + 1;
+            let n = p.expected;
             words[0] as usize == n
                 && words[1..=n].iter().all(|&t| t < wire::VOCAB)
                 && words[n + 1..].iter().all(|&t| t == 0)
@@ -194,7 +218,7 @@ impl Lane {
                 self.rounds.swap_remove(j);
                 return Event::Ordinary((id, launch, words[1], spec_gate::eos(words[1])));
             }
-            let target = &words[1..=p.draft.len() + 1];
+            let target = &words[1..=p.expected];
             let accepted = p
                 .draft
                 .iter()

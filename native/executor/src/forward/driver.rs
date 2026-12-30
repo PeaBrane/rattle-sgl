@@ -31,6 +31,7 @@ unsafe impl Sync for Runtime {}
 
 pub struct Device {
     rt: Arc<Runtime>,
+    ordinal: usize,
     functions: RefCell<HashMap<String, usize>>,
     capturing: Cell<bool>,
 }
@@ -279,9 +280,22 @@ impl Device {
         })?;
         Ok(Self {
             rt: Arc::new(rt),
+            ordinal,
             functions: RefCell::default(),
             capturing: Cell::new(false),
         })
+    }
+
+    pub(super) fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    pub(super) fn context(&self) -> Cuda {
+        self.rt.context.clone()
+    }
+
+    pub(super) fn stream(&self) -> u64 {
+        self.rt.stream as u64
     }
 
     fn outside_capture(&self) -> Result<()> {

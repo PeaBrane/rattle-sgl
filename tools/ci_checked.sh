@@ -135,6 +135,8 @@ for suite in pd_qwen tier_qwen; do
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
 run_case native_device -m tests.native_device "$binary" "$worker"
+run_case native_modes -m tests.native_modes --binary "$binary" --worker "$worker" \
+    --model mock --out "$out/native-modes.json"
 run_case pipeline -m tests.pipeline --binary "$binary" --executor "$worker"
 run_case pd-lazy -m tests.pd_lazy --binary "$binary"
 run_case adaptive-split -m tests.adaptive_split "$binary"

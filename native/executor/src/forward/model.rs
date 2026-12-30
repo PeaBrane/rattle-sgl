@@ -1,5 +1,6 @@
 use super::{
-    Batch, EPS, HIDDEN, KV, KV_HEADS, LAYERS, Layout, MLP, Q, Q_HEADS, Row, SOURCE, THETA, VOCAB,
+    Batch, EPS, HIDDEN, KV, KV_HEADS, LAYERS, Layout, MLP, Q, Q_HEADS, Row, SOURCE, SPEC_WIDTH,
+    THETA, VOCAB,
     driver::{
         Arg::{self, F32, I32, Ptr},
         Buffer, Device, Graph, Predictions, Staging,
@@ -25,18 +26,57 @@ impl Submission {
     }
 }
 
-// Graphs reference only decode, weights and KV. Drop them first. A larger
-// prefill can replace its scratch space without invalidating any replay.
+// Drop graphs before the weights and KV. Each graph pins its scratch even
+// when a later prefill needs a larger allocation.
 pub(super) struct Model {
-    graphs: Vec<(Graph, Work)>,
-    decode: Arc<Workspace>,
+    graphs: Vec<Captured>,
+    verify: Vec<(Bucket, Captured)>,
     prefill: Arc<Workspace>,
     staging: Staging,
     cache: Vec<(Buffer, Buffer)>,
     weights: Weights,
     layout: Layout,
-    device: Device,
+    pub(super) device: Device,
     stats: Stats,
+}
+
+struct Captured {
+    graph: Graph,
+    work: Work,
+    scratch: Arc<Workspace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bucket {
+    Eager,
+    Decode(usize),
+    Verify { rows: usize, width: usize },
+}
+
+impl Bucket {
+    fn select(batch: &Batch, widths: &[usize]) -> Self {
+        let [inputs, _, _, _, rows, outputs] = batch.sizes;
+        if inputs == 3 * rows {
+            return Self::Decode(rows);
+        }
+        // Only an identity selection can skip the page-dependent tail
+        // offset. Keep mixed widths and all longer prefills eager.
+        let width = widths[0];
+        if inputs == 3 * outputs && widths.iter().all(|&w| w == width) {
+            return Self::Verify { rows, width };
+        }
+        Self::Eager
+    }
+}
+
+fn verify_shapes(layout: Layout, context: usize) -> impl Iterator<Item = (usize, usize)> {
+    // Warm short single-request drafts and full-width batches only.
+    (1..=SPEC_WIDTH)
+        .map(|width| (1, width))
+        .chain((2..=layout.limit).map(|rows| (rows, SPEC_WIDTH)))
+        .filter(move |&(rows, width)| {
+            width < context && rows * (width + 1).div_ceil(layout.width) <= layout.pages
+        })
 }
 
 #[derive(Default, Clone, Copy)]
@@ -49,12 +89,14 @@ struct Work {
 struct Stats {
     work: Work,
     batches: u64,
-    rows: u64,
     replays: u64,
+    verify_batches: u64,
+    verify_replays: u64,
 }
 
 struct Workspace {
     capacity: usize,
+    outputs: usize,
     input: Buffer,
     residual: Buffer,
     hidden: Buffer,
@@ -67,35 +109,42 @@ struct Workspace {
     predictions: Buffer,
 }
 
-fn input_bytes(layout: Layout, context: usize, tokens: usize) -> usize {
+fn input_bytes(layout: Layout, context: usize, tokens: usize, outputs: usize) -> usize {
     let pages = layout.pages.min(context.div_ceil(layout.width));
     // Three token columns, two indptr arrays, page IDs (including shared
-    // prefixes in every row), last-page lengths and one tail per row.
-    4 * (3 * tokens + 2 + layout.limit * (4 + pages))
+    // prefixes in every row), last-page lengths and one tail per prediction.
+    4 * (3 * tokens + 2 + layout.limit * (3 + pages) + outputs)
 }
 
 impl Workspace {
-    fn new(device: &Device, layout: Layout, context: usize, n: usize) -> Result<Self, String> {
+    fn new(
+        device: &Device,
+        layout: Layout,
+        context: usize,
+        n: usize,
+        outputs: usize,
+    ) -> Result<Self, String> {
         let bf16 = |elements| device.alloc(2usize * elements);
         Ok(Self {
             capacity: n,
-            input: device.alloc(input_bytes(layout, context, n))?,
+            outputs,
+            input: device.alloc(input_bytes(layout, context, n, outputs))?,
             residual: bf16(n * HIDDEN)?,
             hidden: bf16(n * HIDDEN)?,
             qkv: bf16(n * (Q + 2 * KV))?,
             context: bf16(n * Q)?,
             gate_up: bf16(n * 2 * MLP)?,
             activated: bf16(n * MLP)?,
-            selected: bf16(layout.limit * HIDDEN)?,
-            logits: bf16(layout.limit * VOCAB as usize)?,
-            predictions: device.alloc(layout.limit * 4)?,
+            selected: bf16(outputs * HIDDEN)?,
+            logits: bf16(outputs * VOCAB as usize)?,
+            predictions: device.alloc(outputs * 4)?,
         })
     }
 }
 
 impl Model {
-    pub(super) fn load(path: &str, layout: Layout) -> Result<Self, String> {
-        let device = Device::new(0, SOURCE)?;
+    pub(super) fn load(path: &str, device_index: usize, layout: Layout) -> Result<Self, String> {
+        let device = Device::new(device_index, SOURCE)?;
         let weights = Weights::load(path, &device)?;
         let slots = layout.pages * layout.width;
         let mut cache = Vec::with_capacity(LAYERS);
@@ -103,24 +152,42 @@ impl Model {
             let bytes = 2 * slots * KV;
             cache.push((device.alloc(bytes)?, device.alloc(bytes)?));
         }
-        let decode = Workspace::new(&device, layout, weights.context, layout.limit)?;
         let prefill = Workspace::new(
             &device,
             layout,
             weights.context,
             slots.min(128 * layout.limit),
+            layout.limit,
         )?;
+        let outputs = layout.limit * (SPEC_WIDTH + 1);
         Ok(Self {
             graphs: Vec::new(),
-            decode: Arc::new(decode),
+            verify: Vec::new(),
             prefill: Arc::new(prefill),
-            staging: device.staging(input_bytes(layout, weights.context, slots), layout.limit)?,
+            staging: device.staging(
+                input_bytes(layout, weights.context, slots, outputs),
+                outputs,
+            )?,
             cache,
             weights,
             layout,
             device,
             stats: Stats::default(),
         })
+    }
+
+    pub(super) fn planes(&self) -> Vec<sgl_cuda::Plane> {
+        let slot_bytes = 2 * KV;
+        self.cache
+            .iter()
+            .flat_map(|(key, value)| [key, value])
+            .map(|buffer| sgl_cuda::Plane {
+                address: buffer.addr(),
+                bytes: self.layout.pages * self.layout.width * slot_bytes,
+                slot_bytes,
+                device: self.device.ordinal(),
+            })
+            .collect()
     }
 
     fn fence(&self) {
@@ -148,67 +215,124 @@ impl Model {
             row.tokens = vec![200 + i as u32];
         }
         for n in 1..=count {
-            let rows = &mut seed[..n];
-            let widths = &widths[..n];
-            let mut eager = self.forward(rows, widths)?;
-            let batch = pack(self.layout, rows, widths, self.weights.context)?;
-            let mut work = Work::default();
-            // SAFETY: capture sees the warmed device allocations. All pointers
-            // survive replay and destruction. Launches use this stream alone.
-            let graph = unsafe {
-                self.device.capture(|| {
-                    work = self.run(&self.decode, &batch)?;
-                    Ok(())
-                })
-            };
-            self.fence();
-            self.graphs.push((graph?, work));
-            // Exercise changed metadata after capture. Poison the previous
-            // result so a missing graph write cannot match by accident.
-            rows.reverse();
-            eager.reverse();
-            self.device
-                .upload(&self.decode.predictions, &vec![0xff; 4 * n])?;
-            if self.forward(rows, widths)? != eager {
-                return Err("native eager and graph warmup disagree".into());
-            }
+            self.warm_graph(&mut seed[..n], &widths[..n])?;
         }
         self.stats = Stats::default();
         eprintln!("native Qwen3-0.6B BF16 ready graphs={}", self.graphs.len());
         Ok(())
     }
 
+    pub(super) fn warm_spec(&mut self) -> Result<(), String> {
+        let outputs = self.layout.limit * (SPEC_WIDTH + 1);
+        self.prefill = Arc::new(Workspace::new(
+            &self.device,
+            self.layout,
+            self.weights.context,
+            self.prefill.capacity,
+            outputs,
+        )?);
+        for (count, width) in verify_shapes(self.layout, self.weights.context) {
+            let pages = (width + 1).div_ceil(self.layout.width);
+            let mut rows: Vec<_> = (0..count)
+                .map(|i| Row {
+                    rid: i as u64 + 1,
+                    ticket: i as u64 + 1,
+                    start: 0,
+                    pages: (i * pages..(i + 1) * pages).collect(),
+                    tokens: (0..=width).map(|j| (300 + 10 * i + j) as u32).collect(),
+                })
+                .collect();
+            self.warm_graph(&mut rows, &vec![width; count])?;
+        }
+        self.stats = Stats::default();
+        Ok(())
+    }
+
+    fn warm_graph(&mut self, rows: &mut [Row], widths: &[usize]) -> Result<(), String> {
+        let eager = self.forward(rows, widths)?;
+        let batch = pack(self.layout, rows, widths, self.weights.context)?;
+        let bucket = Bucket::select(&batch, widths);
+        if bucket == Bucket::Eager {
+            return Err("invalid native graph shape".into());
+        }
+        let scratch = self.prefill.clone();
+        let mut work = Work::default();
+        // SAFETY: Captured owns this warmed scratch for every replay. Only
+        // fixed-offset columns are referenced and launches use one stream.
+        let graph = unsafe {
+            self.device.capture(|| {
+                work = self.run(&scratch, &batch)?;
+                Ok(())
+            })
+        };
+        self.fence();
+        let captured = Captured {
+            graph: graph?,
+            work,
+            scratch,
+        };
+        // Exercise changed metadata and poison every output. Reverse row
+        // groups without reversing the causal predictions within each row.
+        rows.reverse();
+        let expected: Vec<_> = eager
+            .chunks_exact(widths[0] + 1)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        self.device
+            .upload(&captured.scratch.predictions, &vec![0xff; 4 * eager.len()])?;
+        match bucket {
+            Bucket::Decode(_) => self.graphs.push(captured),
+            Bucket::Verify { .. } => self.verify.push((bucket, captured)),
+            Bucket::Eager => unreachable!(),
+        }
+        if self.forward(rows, widths)? != expected {
+            return Err("native eager and graph warmup disagree".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn forward(&mut self, rows: &[Row], widths: &[usize]) -> Result<Vec<u32>, String> {
         let batch = pack(self.layout, rows, widths, self.weights.context)?;
-        let bucket = if batch.sizes[0] == 3 * rows.len() {
-            rows.len()
-        } else {
-            0
-        };
+        let bucket = Bucket::select(&batch, widths);
         self.execute(batch, bucket)?.wait()
     }
 
     pub(super) fn pipeline(&mut self, plan: &sgl_device::Dispatch) -> Result<Submission, String> {
         let batch = Batch::pipeline(self.layout, plan, self.weights.context, VOCAB)?;
-        self.execute(batch, plan.graph_bucket())
+        let bucket = match plan.graph_bucket() {
+            0 => Bucket::Eager,
+            n if n <= self.graphs.len() => Bucket::Decode(n),
+            _ => return Err("pipeline requested an unwarmed graph".into()),
+        };
+        self.execute(batch, bucket)
     }
 
-    fn execute(&mut self, batch: Batch, bucket: usize) -> Result<Submission, String> {
+    fn execute(&mut self, batch: Batch, bucket: Bucket) -> Result<Submission, String> {
         let tokens = batch.sizes[0] / 3;
+        let outputs = batch.sizes[5];
+        if outputs > self.prefill.outputs {
+            return Err("too many native predictions".into());
+        }
         if tokens > self.prefill.capacity {
             self.prefill = Arc::new(Workspace::new(
                 &self.device,
                 self.layout,
                 self.weights.context,
                 tokens,
+                self.prefill.outputs,
             )?);
         }
-        let scratch = if bucket > 0 {
-            &self.decode
-        } else {
-            &self.prefill
+        let graph = match bucket {
+            Bucket::Decode(n) => self.graphs.get(n - 1),
+            Bucket::Verify { .. } => self
+                .verify
+                .iter()
+                .find_map(|(key, graph)| (*key == bucket).then_some(graph)),
+            Bucket::Eager => None,
         };
-        let graph = bucket.checked_sub(1).and_then(|i| self.graphs.get(i));
+        let scratch = graph.map_or(&self.prefill, |captured| &captured.scratch);
         // One stream orders input upload, kernels and result copy before
         // the next batch overwrites the same device scratch. The two pinned
         // host slots are independent and held until their events complete.
@@ -217,18 +341,21 @@ impl Model {
             &scratch.input,
             &batch.bytes,
             &scratch.predictions,
-            batch.sizes[5],
+            outputs,
             || match graph {
-                Some((graph, work)) => {
-                    self.device.replay(graph)?;
-                    Ok(*work)
+                Some(captured) => {
+                    self.device.replay(&captured.graph)?;
+                    Ok(captured.work)
                 }
                 None => self.run(scratch, &batch),
             },
         )?;
         self.stats.batches += 1;
-        self.stats.rows += batch.sizes[5] as u64;
         self.stats.replays += u64::from(graph.is_some());
+        if outputs > batch.sizes[4] {
+            self.stats.verify_batches += 1;
+            self.stats.verify_replays += u64::from(graph.is_some());
+        }
         self.stats.work.kernels += work.kernels;
         self.stats.work.gemms += work.gemms;
         Ok(Submission {
@@ -238,7 +365,7 @@ impl Model {
     }
 
     fn run(&self, s: &Workspace, batch: &Batch) -> Result<Work, String> {
-        let [inputs, qo, kv, indices, last, rows] = batch.sizes;
+        let [inputs, qo, kv, indices, rows, outputs] = batch.sizes;
         let n = inputs / 3;
         let mut work = Work::default();
         let mut kernel =
@@ -333,16 +460,15 @@ impl Model {
             linear(&s.activated, &layer.down, &s.hidden, n, MLP, HIDDEN)?;
         }
         kernel("add_norm", n, 1, 256, &norm(&self.weights.norm, 1))?;
-        // The tail offset varies as the page tables grow. Decode graph
-        // replays use only fixed-offset columns and already have one tail
-        // per row in the correct order, so skip the gather entirely.
-        let selected = if n == rows {
+        // Each row selects a suffix in order. Selecting every input makes
+        // the gather an identity regardless of the changing page tables.
+        let selected = if n == outputs {
             &s.hidden
         } else {
-            let tails = column(inputs + qo + kv + indices + last)?;
+            let tails = column(inputs + qo + kv + indices + rows)?;
             kernel(
                 "gather",
-                rows,
+                outputs,
                 1,
                 256,
                 &[ptr(&s.hidden), tails, ptr(&s.selected)],
@@ -353,13 +479,13 @@ impl Model {
             selected,
             &self.weights.embed,
             &s.logits,
-            rows,
+            outputs,
             HIDDEN,
             VOCAB as usize,
         )?;
         kernel(
             "greedy",
-            rows,
+            outputs,
             1,
             256,
             &[ptr(&s.logits), ptr(&s.predictions), I32(VOCAB as i32)],
@@ -371,36 +497,127 @@ impl Model {
         let Stats {
             work: Work { kernels, gemms },
             batches,
-            rows,
             replays,
+            verify_batches,
+            verify_replays,
         } = self.stats;
         // Logical calls in submitted batches, counting the captured work on
         // each replay. cuBLAS may implement a GEMM with several CUDA kernels.
+        let verify_captures = self.verify.len();
+        let captures = self.graphs.len() + verify_captures;
         eprintln!(
-            "native receipts batches={batches} kernels={kernels} gemms={gemms} captures={} replays={replays}",
-            self.graphs.len()
+            "native receipts batches={batches} kernels={kernels} gemms={gemms} captures={captures} replays={replays} verify_batches={verify_batches} verify_captures={verify_captures} verify_replays={verify_replays}"
         );
-        eprintln!("device receipts forward={rows} decode=0 pd=0 dp=0 spill=0 restore=0 scrub=0");
     }
 }
 
-#[test]
-fn decode_storage_includes_repeated_page_tables() {
-    let layout = Layout {
-        pages: 6,
-        width: 4,
-        limit: 2,
-    };
-    let rows = [0, 1].map(|page| Row {
-        rid: page + 1,
-        ticket: page + 1,
-        start: 16,
-        pages: vec![5, 3, 4, 2, page as usize],
-        tokens: vec![42],
-    });
-    let batch = pack(layout, &rows, &[0, 0], 17).unwrap();
-    // Four shared pages occur twice in attention's index tensor. The final
-    // two pages are private, so both writes can proceed in one replay.
-    assert_eq!(batch.sizes[3], 10);
-    assert_eq!(batch.bytes.len(), input_bytes(layout, 17, 2));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_storage_includes_repeated_page_tables() {
+        let layout = Layout {
+            pages: 6,
+            width: 4,
+            limit: 2,
+        };
+        let rows = [0, 1].map(|page| Row {
+            rid: page + 1,
+            ticket: page + 1,
+            start: 16,
+            pages: vec![5, 3, 4, 2, page as usize],
+            tokens: vec![42],
+        });
+        let batch = pack(layout, &rows, &[0, 0], 17).unwrap();
+        // Four shared pages occur twice in attention's index tensor. The final
+        // two pages are private, so both writes can proceed in one replay.
+        assert_eq!(batch.sizes[3], 10);
+        assert_eq!(batch.bytes.len(), input_bytes(layout, 17, 2, 2));
+    }
+
+    fn row(page: usize, n: usize) -> Row {
+        Row {
+            rid: page as u64 + 1,
+            ticket: page as u64 + 1,
+            start: 0,
+            pages: vec![page],
+            tokens: vec![42; n],
+        }
+    }
+
+    fn tails(batch: &Batch) -> Vec<u32> {
+        batch.bytes[batch.bytes.len() - 4 * batch.sizes[5]..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| u32::from_ne_bytes(word))
+            .collect()
+    }
+
+    #[test]
+    fn full_width_replay_survives_shared_page_table_growth() {
+        let layout = Layout {
+            pages: 10,
+            width: 16,
+            limit: 8,
+        };
+        let mut rows: Vec<_> = (0..8).map(|page| row(page, 5)).collect();
+        let widths = [4; 8];
+        let short = pack(layout, &rows, &widths, 37).unwrap();
+        for (page, row) in rows.iter_mut().enumerate() {
+            row.start = 32;
+            row.pages = vec![9, 8, page];
+        }
+        let shared = pack(layout, &rows, &widths, 37).unwrap();
+        assert_eq!(short.sizes[3], 8);
+        assert_eq!(shared.sizes, [120, 9, 9, 24, 8, 40]);
+        assert_eq!(shared.bytes.len(), input_bytes(layout, 37, 40, 40));
+        assert_eq!(tails(&shared), (0..40).collect::<Vec<_>>());
+        let key = Bucket::Verify { rows: 8, width: 4 };
+        assert_eq!(Bucket::select(&short, &widths), key);
+        assert_eq!(Bucket::select(&shared, &widths), key);
+        assert!(verify_shapes(layout, 37).any(|shape| shape == (8, 4)));
+    }
+
+    #[test]
+    fn equal_dimensions_cannot_confuse_decode_mixed_or_partial_tails() {
+        let layout = Layout {
+            pages: 2,
+            width: 16,
+            limit: 2,
+        };
+        let bucket = |rows: &[Row], widths: &[usize]| {
+            let batch = pack(layout, rows, widths, 16).unwrap();
+            Bucket::select(&batch, widths)
+        };
+        assert_eq!(bucket(&[row(0, 1), row(1, 1)], &[0, 0]), Bucket::Decode(2));
+        assert_eq!(
+            bucket(&[row(0, 2)], &[1]),
+            Bucket::Verify { rows: 1, width: 1 }
+        );
+        assert_eq!(bucket(&[row(0, 5), row(1, 1)], &[4, 0]), Bucket::Eager);
+        assert_eq!(bucket(&[row(0, 2), row(1, 4)], &[1, 3]), Bucket::Eager);
+
+        // Five predictions, like a single full draft, but six inputs. The
+        // first row contributes just its last two causal predictions.
+        let mixed = pack(layout, &[row(0, 3), row(1, 3)], &[1, 2], 16).unwrap();
+        assert_eq!(Bucket::select(&mixed, &[1, 2]), Bucket::Eager);
+        assert_eq!(tails(&mixed), [1, 2, 3, 4, 5]);
+        assert_eq!(bucket(&[row(0, 6)], &[4]), Bucket::Eager);
+    }
+
+    #[test]
+    fn warmup_never_requires_unavailable_pages_or_context() {
+        let layout = Layout {
+            pages: 3,
+            width: 2,
+            limit: 8,
+        };
+        assert_eq!(
+            verify_shapes(layout, 3).collect::<Vec<_>>(),
+            [(1, 1), (1, 2)]
+        );
+        assert_eq!(verify_shapes(layout, 16).last(), Some((1, 4)));
+    }
 }
