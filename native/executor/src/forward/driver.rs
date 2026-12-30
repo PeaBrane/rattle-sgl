@@ -37,6 +37,7 @@ pub struct Device {
 }
 
 pub struct Buffer {
+    owned: bool,
     rt: Arc<Runtime>,
     addr: u64,
     len: usize,
@@ -209,6 +210,9 @@ impl Drop for Runtime {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         self.rt.context.with_current(|| {
             self.rt.drain();
             require("cuMemFree", unsafe { (self.rt.api.free)(self.addr) });
@@ -327,6 +331,21 @@ impl Device {
         })
     }
 
+    /// # Safety
+    /// Caller owns this immutable CUDA region in the same primary context
+    /// until every submission using the buffer has drained.
+    pub unsafe fn borrow(&self, addr: u64, bytes: usize) -> Result<Buffer> {
+        if addr == 0 || bytes == 0 || addr.checked_add(bytes as u64).is_none() {
+            return Err("invalid borrowed CUDA region".into());
+        }
+        Ok(Buffer {
+            rt: self.rt.clone(),
+            addr,
+            len: bytes,
+            owned: false,
+        })
+    }
+
     pub fn alloc(&self, bytes: usize) -> Result<Buffer> {
         self.outside_capture()?;
         let mut addr = 0;
@@ -337,6 +356,7 @@ impl Device {
             check("cuMemAlloc", unsafe { (r.api.alloc)(&mut addr, bytes) })
         })?;
         Ok(Buffer {
+            owned: true,
             rt: self.rt.clone(),
             addr,
             len: bytes,
@@ -350,6 +370,17 @@ impl Device {
             let rc = unsafe { (r.api.upload)(dst, data.as_ptr().cast(), data.len(), r.stream) };
             r.drain();
             check("cuMemcpyHtoDAsync", rc)
+        })
+    }
+
+    pub fn download(&self, buffer: &Buffer, data: &mut [u8]) -> Result<()> {
+        self.outside_capture()?;
+        self.submit(|r| {
+            let src = self.span(buffer, data.len())?;
+            let rc =
+                unsafe { (r.api.download)(data.as_mut_ptr().cast(), src, data.len(), r.stream) };
+            r.drain();
+            check("cuMemcpyDtoHAsync", rc)
         })
     }
 
@@ -445,11 +476,31 @@ impl Device {
         input: usize,
         output: usize,
     ) -> Result<()> {
+        self.project((x, 0), w, (y, 0), rows, input, output)
+    }
+
+    /// Offsets into input and output are byte offsets.
+    pub fn project(
+        &self,
+        x: (&Buffer, usize),
+        w: &Buffer,
+        y: (&Buffer, usize),
+        rows: usize,
+        input: usize,
+        output: usize,
+    ) -> Result<()> {
+        let span = |(buf, offset): (&Buffer, usize), size| {
+            self.span(buf, 1)?;
+            if offset % 2 != 0 {
+                return Err("misaligned BF16 matrix".into());
+            }
+            range(buf.addr, buf.len, offset, size)
+        };
         self.submit(|r| {
             let [m, n, k] = gemm_shape(rows, input, output)?;
             let a = self.span(w, output * input * 2)?;
-            let b = self.span(x, rows * input * 2)?;
-            let c = self.span(y, rows * output * 2)?;
+            let b = span(x, rows * input * 2)?;
+            let c = span(y, rows * output * 2)?;
             if c == a || c == b {
                 return Err("aliased GEMM output".into());
             }

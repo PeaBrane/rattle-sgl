@@ -20,16 +20,60 @@ pub(super) fn ready(mode: Mode) -> DeviceResult<Vec<u8>> {
     Ok(match mode {
         Mode::Compute => b"RDY2".to_vec(),
         Mode::Spec => b"SPC1".to_vec(),
-        Mode::Tier | Mode::Pd => {
-            // A mix-up detector shared by all lanes, not authentication.
-            let mut packet = [0; 20];
-            packet[..4].copy_from_slice(b"RDY3");
-            File::open("/dev/urandom")?.read_exact(&mut packet[4..])?;
-            packet[10] = (packet[10] & 0x0f) | 0x40;
-            packet[12] = (packet[12] & 0x3f) | 0x80;
-            packet.to_vec()
-        }
+        Mode::Tier | Mode::Pd => group_ready()?.to_vec(),
     })
+}
+
+fn group_ready() -> DeviceResult<[u8; 20]> {
+    // A mix-up detector shared by all lanes, not authentication.
+    let mut packet = [0; 20];
+    packet[..4].copy_from_slice(b"RDY3");
+    File::open("/dev/urandom")?.read_exact(&mut packet[4..])?;
+    packet[10] = (packet[10] & 0x0f) | 0x40;
+    packet[12] = (packet[12] & 0x3f) | 0x80;
+    Ok(packet)
+}
+
+/// Establish one TP2 incarnation. The host waits for the leader's ready
+/// message before connecting the follower, so load both devices together.
+pub fn rank_links<T>(
+    port: u16,
+    rank_port: u16,
+    load: impl FnOnce(Layout) -> Result<T, String>,
+) -> Result<([TcpStream; 2], T), String> {
+    guarded(|| {
+        let listeners = [
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port))?,
+            TcpListener::bind((Ipv4Addr::LOCALHOST, rank_port))?,
+        ];
+        announce(&listeners)?;
+        let [leader, follower] = listeners;
+        let config = |rank: u32| Config {
+            magic: 0x54503200 + rank,
+            mode: Mode::Compute,
+        };
+        let ready = group_ready()?;
+        let (mut leader, layout) = connect(config(0), leader, &[], None)?;
+        if layout != crate::STANDARD {
+            return Err(Error::Protocol("invalid TP2 layout"));
+        }
+        let team = load(layout).map_err(Error::Backend)?;
+        leader.write_all(&ready)?;
+        leader.set_nonblocking(true)?;
+        let (mut follower, peer_layout) = connect(
+            config(1),
+            follower,
+            std::slice::from_ref(&leader),
+            Some(STARTUP),
+        )?;
+        if peer_layout != layout {
+            return Err(Error::Protocol("mismatched TP2 layout"));
+        }
+        follower.write_all(&ready)?;
+        leader.set_nonblocking(false)?;
+        Ok(([leader, follower], team))
+    })
+    .map_err(|e| e.to_string())
 }
 
 pub(super) fn guarded<T>(f: impl FnOnce() -> DeviceResult<T>) -> DeviceResult<T> {

@@ -91,20 +91,13 @@ def build_worker():
     ])
     binary, = (item["executable"] for item in map(json.loads, output.splitlines())
                if item["reason"] == "compiler-artifact" and item["profile"]["test"]
-               and item["target"]["name"] == "sgl-executor")
+               and item["target"]["name"] == "sgl_executor")
     return binary
 
 
-def run(binary, root):
-    mac = sys.platform == "darwin"
-    flags = ["-dynamiclib"] if mac else ["-shared", "-fPIC"]
-    driver = root / "libcuda.so.1"
-    subprocess.run(["cc", *flags, "-std=c11", HERE / "driver.c", "-o", driver], check=True)
-    for name in ("libnvrtc.so.12", "libcublas.so.12"):
-        (root / name).symlink_to(driver)
-    env = dict(os.environ, SGL_NATIVE_ABI="spec")
-    key = "DYLD_LIBRARY_PATH" if mac else "LD_LIBRARY_PATH"
-    env[key] = os.pathsep.join(filter(None, [str(root), env.get(key)]))
+def run_spec(binary, root, env, *, fail_readback=False):
+    if fail_readback:
+        env = dict(env, SGL_FAIL_READBACK="1")
     cmd = [binary, "--ignored", "--exact", TEST, "--nocapture"]
     with subprocess.Popen(cmd, env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           bufsize=0) as proc:
@@ -119,19 +112,49 @@ def run(binary, root):
                     break
             with socket.create_connection(("127.0.0.1", port), timeout=10) as link:
                 with link.makefile("rb") as replies:
-                    cleared = exchange(link, replies)
+                    if fail_readback:
+                        link.sendall(words(0x53504331, 256, 16, 8))
+                        assert replies.read(4) == b"SPC1"
+                        # Position and slot zero make the fingerprint equal to the token.
+                        row = struct.pack("<QQIII", 1, 1, 0, 1, 1) + words(0, 150123)
+                        link.sendall(words(1, 0) + row)
+                        assert replies.read(1) == b"", "failed launch published a receipt"
+                    else:
+                        cleared = exchange(link, replies)
             proc.wait(timeout=5)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
             log = proc.stderr.read().decode()
-            if proc.returncode:
+            if proc.returncode and not fail_readback:
                 print(log, file=sys.stderr)
+    if fail_readback:
+        assert proc.returncode > 0 and "cuMemcpyDtoHAsync failed with status 42" in log, log
+        # A destructor draining the stream after the worker retired is too late.
+        assert (log.index("mock readback queued") < log.index("mock readback drained")
+                < log.index("native receipts batches=0 ")), log
+        assert "device receipts forward=0 " in log, log
+        print("Failed native readback drained before teardown with no acknowledgement.")
+        return
     assert proc.returncode == 0, proc.returncode
     check_log(log, cleared)
     print("Native CPU ABI passed: 40-prediction replay after scratch growth, mixed gather,"
           " decode, 32 physical slots cleared in 56 planes.")
+
+
+def run(binary, root):
+    mac = sys.platform == "darwin"
+    flags = ["-dynamiclib"] if mac else ["-shared", "-fPIC"]
+    driver = root / "libcuda.so.1"
+    subprocess.run(["cc", *flags, "-std=c11", HERE / "driver.c", "-o", driver], check=True)
+    for name in ("libnvrtc.so.12", "libcublas.so.12"):
+        (root / name).symlink_to(driver)
+    env = dict(os.environ, SGL_NATIVE_ABI="spec")
+    key = "DYLD_LIBRARY_PATH" if mac else "LD_LIBRARY_PATH"
+    env[key] = os.pathsep.join(filter(None, [str(root), env.get(key)]))
+    run_spec(binary, root, env)
+    run_spec(binary, root, env, fail_readback=True)
 
     result = subprocess.run(
         [binary, "--ignored", "--exact", STORAGE_TEST, "--nocapture"],

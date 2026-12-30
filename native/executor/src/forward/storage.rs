@@ -30,16 +30,26 @@ impl Pool {
 // Both peers advertise format 2. Even internally consistent descriptors
 // must agree with the negotiated page geometry and Qwen's BF16 K/V stride.
 fn check_planes(layout: Layout, device: usize, planes: &[Plane]) -> Result<(), String> {
+    check_geometry(layout, device, planes, 2 * LAYERS, 2 * KV)
+}
+
+fn check_geometry(
+    layout: Layout,
+    device: usize,
+    planes: &[Plane],
+    count: usize,
+    stride: usize,
+) -> Result<(), String> {
     let bytes = layout
         .pages
         .checked_mul(layout.width)
-        .and_then(|slots| slots.checked_mul(2 * KV))
+        .and_then(|slots| slots.checked_mul(stride))
         .filter(|&n| n > 0)
         .ok_or("invalid native KV dimensions")?;
-    if planes.len() != 2 * LAYERS
+    if planes.len() != count
         || planes
             .iter()
-            .any(|p| p.device != device || p.slot_bytes != 2 * KV || p.bytes != bytes)
+            .any(|p| p.device != device || p.slot_bytes != stride || p.bytes != bytes)
     {
         return Err("incompatible native KV planes".into());
     }
@@ -77,6 +87,34 @@ impl Storage {
         layout: Layout,
         pools: Vec<(Cuda, u64, Vec<Plane>)>,
     ) -> Result<Self, String> {
+        for (device, (_, _, planes)) in pools.iter().enumerate() {
+            check_planes(layout, device, planes)?;
+        }
+        unsafe { Self::register(mode, layout, pools, true) }
+    }
+
+    /// Same ownership and fencing requirements as new, with one packed
+    /// latent + rotary plane. Never advertise it as Qwen peer format 2.
+    pub(super) unsafe fn new_packed(
+        mode: Mode,
+        layout: Layout,
+        pools: Vec<(Cuda, u64, Vec<Plane>)>,
+    ) -> Result<Self, String> {
+        if !matches!(mode, Mode::Tier | Mode::Pd) || layout.width != 16 {
+            return Err("unsupported packed transfer layout".into());
+        }
+        for (device, (_, _, planes)) in pools.iter().enumerate() {
+            check_geometry(layout, device, planes, 1, super::packed::SLOT_BYTES)?;
+        }
+        unsafe { Self::register(mode, layout, pools, false) }
+    }
+
+    unsafe fn register(
+        mode: Mode,
+        layout: Layout,
+        pools: Vec<(Cuda, u64, Vec<Plane>)>,
+        enable_peer: bool,
+    ) -> Result<Self, String> {
         #[cfg(not(feature = "nixl"))]
         if mode == Mode::Pd {
             return Err("no NIXL transport".into());
@@ -85,8 +123,7 @@ impl Storage {
             return Err("invalid native KV pool count".into());
         }
         let mut devices = Vec::with_capacity(pools.len());
-        for (device, (cuda, stream, planes)) in pools.into_iter().enumerate() {
-            check_planes(layout, device, &planes)?;
+        for (cuda, stream, planes) in pools {
             devices.push(Pool {
                 cuda,
                 stream,
@@ -94,15 +131,16 @@ impl Storage {
             });
         }
         let first = &devices[0];
-        let staging = if matches!(mode, Mode::Tier | Mode::Compute) && layout.width == 16 {
-            // SAFETY: the model retains every plane for the lifetime of the lanes.
-            Some(
-                unsafe { first.cuda.staging(&first.planes, layout.width) }
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
+        let staging =
+            if enable_peer && matches!(mode, Mode::Tier | Mode::Compute) && layout.width == 16 {
+                // SAFETY: the model retains every plane for the lifetime of the lanes.
+                Some(
+                    unsafe { first.cuda.staging(&first.planes, layout.width) }
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
         let tier = if mode == Mode::Tier {
             // SAFETY: the same retained planes and order as staging.
             Some(
@@ -250,6 +288,34 @@ impl Drop for Storage {
             self.pools[0].cuda.with_current(|| drop(transfer));
         }
     }
+}
+
+#[test]
+fn packed_transfer_rejects_partial_or_extra_planes() {
+    let layout = Layout {
+        pages: 4,
+        width: 16,
+        limit: 1,
+    };
+    let stride = super::packed::SLOT_BYTES;
+    let plane = |slot_bytes| Plane {
+        device: 0,
+        address: 4096,
+        slot_bytes,
+        bytes: 64 * slot_bytes,
+    };
+    let check = |planes: &[Plane]| check_geometry(layout, 0, planes, 1, stride);
+    check(&[plane(1152)]).unwrap();
+    assert!(check_planes(layout, 0, &[plane(1152)]).is_err());
+    assert!(check(&[plane(1024)]).is_err());
+    assert!(check(&[plane(1024), plane(128)]).is_err());
+    assert!(
+        check(&[Plane {
+            bytes: 63 * 1152,
+            ..plane(1152)
+        }])
+        .is_err()
+    );
 }
 
 #[test]

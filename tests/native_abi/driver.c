@@ -17,6 +17,8 @@ static unsigned char *tier;
 
 static char context, stream, event;
 static int depth, capturing, recorded;
+static void *pending_readback;
+static uint32_t pending_token;
 static Device planes[PLANES];
 static uint64_t cleared[SLOTS];
 
@@ -31,7 +33,16 @@ int cuStreamCreate(Handle *out, unsigned flags) { CHECK(flags == 1); *out = &str
 int cuStreamDestroy_v2(Handle s) { CHECK(s == &stream); return 0; }
 int cuStreamGetCtx(Handle s, Handle *out) { CHECK(s == &stream); *out = &context; return 0; }
 int cuStreamIsCapturing(Handle s, int *out) { CHECK(s == &stream); *out = capturing; return 0; }
-int cuStreamSynchronize(Handle s) { CHECK(s == &stream && !capturing); return 0; }
+int cuStreamSynchronize(Handle s) {
+    CHECK(s == &stream && !capturing);
+    if (pending_readback) {
+        CHECK(depth > 0);
+        memcpy(pending_readback, &pending_token, sizeof pending_token);
+        pending_readback = NULL;
+        fprintf(stderr, "mock readback drained\n");
+    }
+    return 0;
+}
 int cuEventCreate(Handle *out, unsigned flags) { CHECK(flags == 2); *out = &event; return 0; }
 int cuEventRecord(Handle e, Handle s) {
     CHECK(e == &event && s == &stream && !recorded && !capturing);
@@ -97,6 +108,7 @@ int cuMemHostAlloc(Handle *out, size_t n, unsigned flags) {
     return 0;
 }
 int cuMemFreeHost(Handle p) {
+    CHECK(!pending_readback);
     if (p == tier) {
         CHECK(!munmap(tier, TIER_BYTES));
         tier = NULL;
@@ -118,8 +130,19 @@ int cuMemcpyHtoDAsync_v2(Device dst, const void *src, size_t n, Handle s) {
     return 0;
 }
 int cuMemcpyDtoHAsync_v2(void *dst, Device src, size_t n, Handle s) {
-    CHECK(s == &stream && !capturing);
-    memcpy(dst, access_bytes(src, n), n);
+    CHECK(s == &stream && !capturing && !pending_readback);
+    void *data = access_bytes(src, n);
+    // The first live request uses a sentinel prediction that warmup never emits.
+    // Model an enqueue error that leaves the pinned destination in use.
+    if (getenv("SGL_FAIL_READBACK") && n == sizeof pending_token) {
+        memcpy(&pending_token, data, n);
+        if (pending_token == 150123) {
+            pending_readback = dst;
+            fprintf(stderr, "mock readback queued\n");
+            return 42;
+        }
+    }
+    memcpy(dst, data, n);
     return 0;
 }
 int cuMemsetD8Async(Device dst, uint8_t byte, size_t n, Handle s) {

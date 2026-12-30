@@ -197,6 +197,26 @@ impl Compiler {
 fn compile_qwen_ptx() -> Result<()> {
     let rtc = compiler(library(c"libnvrtc.so.12").ok_or("missing libnvrtc.so.12")?)?;
     for capability in [(8, 0), (8, 9), (9, 0)] {
+        for source in [
+            crate::forward::nemo::SOURCE,
+            crate::forward::tp::SOURCE,
+            include_str!("../packed.cu"),
+            concat!(
+                include_str!("../kernels.cu"),
+                "\n",
+                include_str!("../linear.cu")
+            ),
+            &crate::forward::experts::source(),
+        ] {
+            rtc.compile(capability, source)?;
+        }
+        if capability >= (8, 9) {
+            let fp8 = rtc.compile(capability, crate::forward::fp8::SOURCE)?;
+            assert!(
+                String::from_utf8_lossy(&fp8)
+                    .contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32")
+            );
+        }
         let bytes = rtc.compile(capability, super::super::SOURCE)?;
         let ptx = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
         // Pointer and scalar widths at the unsafe launch sites in Model::run.

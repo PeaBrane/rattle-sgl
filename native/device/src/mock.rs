@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 const CHECKSUM_MODULUS: u32 = 65521;
 
-/// Causal checksum stores matching serving.driver.Mock. Separate device
+/// Causal checksum stores for the CPU protocol tests. Separate device
 /// stores make a missed PD handoff observable in the next prediction.
 pub struct Mock {
     width: usize,

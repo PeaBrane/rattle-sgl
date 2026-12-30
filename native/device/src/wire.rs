@@ -175,6 +175,21 @@ fn read_rows(
     Ok(rows)
 }
 
+/// TP2 uses ordinary rows with the host's fixed layout and a smaller vocabulary.
+pub fn read_rows_for_rank(r: &mut impl Read, count: usize) -> Result<Vec<Row>, String> {
+    if !(1..=STANDARD.limit).contains(&count) {
+        return Err("invalid TP2 batch size".into());
+    }
+    let rows = read_rows(r, STANDARD, count, None).map_err(|e| e.to_string())?;
+    if rows
+        .iter()
+        .any(|row| row.tokens.len() > CHUNK || row.tokens.iter().any(|&t| t >= crate::TP_VOCAB))
+    {
+        return Err("invalid TP2 input tokens".into());
+    }
+    Ok(rows)
+}
+
 /// One SGL3 batch validated against its negotiated layout. Only the wire
 /// decoder constructs this value. The host still owns cross-batch exclusion
 /// and prefix validity. The backend may not retain borrowed slices.

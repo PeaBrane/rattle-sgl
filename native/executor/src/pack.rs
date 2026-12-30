@@ -1,6 +1,8 @@
-use sgl_device::{Dispatch, Layout, Row};
+#[cfg(feature = "native-gpu")]
+use sgl_device::Dispatch;
+use sgl_device::{Layout, Row};
 
-/// Six contiguous int32 sections shared by the PyTorch and CUDA adapters.
+/// Six contiguous int32 sections for native CUDA dispatch.
 /// Sizes and offsets count words. No pointers are transferred over SGL3.
 pub struct Batch {
     pub bytes: Vec<u8>,
@@ -8,6 +10,7 @@ pub struct Batch {
 }
 
 impl Batch {
+    #[cfg(feature = "native-gpu")]
     pub fn pipeline(
         layout: Layout,
         plan: &Dispatch,

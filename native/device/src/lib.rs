@@ -16,9 +16,9 @@ use std::{fmt, io};
 
 pub use mock::Mock;
 pub use pipeline::serve_pipeline;
-pub use server::{serve, serve_peer};
+pub use server::{rank_links, serve, serve_peer};
 pub use split::{serve_decode, serve_prefill};
-pub use wire::Dispatch;
+pub use wire::{Dispatch, read_rows_for_rank};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -37,6 +37,7 @@ pub struct Layout {
 
 pub const CPU_PAGES: usize = 512;
 pub const VOCAB: u32 = 151936;
+pub const TP_VOCAB: u32 = 131072;
 const MAX_SLOTS: usize = 1 << 18;
 const MAX_BATCH: usize = 8;
 const STANDARD: Layout = Layout {

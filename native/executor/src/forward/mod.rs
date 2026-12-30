@@ -1,8 +1,15 @@
 //! Native BF16 Qwen3-0.6B. The checked host supplies initialized prefixes
 //! and holds every page grant until the corresponding lane acknowledges.
 mod driver;
+pub(crate) mod experts;
+pub(crate) mod fp8;
+pub(crate) mod linear;
 mod model;
+pub(crate) mod nemo;
+mod nemo_weights;
+pub(crate) mod packed;
 mod storage;
+pub(crate) mod tp;
 mod weights;
 
 use crate::pack::Batch;
