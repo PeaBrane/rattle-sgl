@@ -76,7 +76,7 @@ def check(directory):
     reports = [json.loads((directory / f"ep-{i}.json").read_text()) for i in (0, 1)]
     for rank, report in enumerate(reports):
         need(report["rank"] == rank and report["passed"] and report["synthetic"], "incomplete run")
-        need(report["sglang"] == "0.5.6.post2" and report["seed"] == 20261226, "fixture mismatch")
+        need(report["backend"] == "sgl-executor" and report["seed"] == 20261226, "fixture mismatch")
         need(len(report["plans"]) == len(CASES), "missing cases")
     seen = 0
     worst = 0
@@ -120,11 +120,9 @@ def check(directory):
                 need(stage["enqueued"] and stage["synchronized"], "unsynchronized work")
                 need(stage["send_bytes"] == 5376 * sum(split[:2]) and
                      stage["recv_bytes"] == 5376 * sum(split[2:]), "payload mismatch")
-                kernels = [k["name"].lower() for k in stage["launches"]]
-                if matrix[1] or matrix[2]:
-                    need(any("nccl" in n for n in kernels), "missing peer NCCL evidence")
-                fused = sum("fused_moe_kernel" in n for n in kernels)
-                need(fused == (2 if i == 0 and sum(split[2:]) else 0), "missing or extra expert kernels")
+                need(stage["peer_bytes"] == 5376 * split[1 - rank], "wrong NCCL peer volume")
+                need(stage["expert_rows"] == (sum(split[2:]) if i == 0 else 0),
+                     "wrong native expert assignments")
             if count == 2 and rank < len(rids):
                 for key in ("assignment", "output"):
                     rel = record["reference"][key]["max_rel_l2"]

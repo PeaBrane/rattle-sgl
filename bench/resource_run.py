@@ -16,6 +16,7 @@ from bench.native import (
 from bench.native_run import baseline
 from bench.run import BASE, OUT, inventory, module, server
 from tests import reactor
+from tests.executor import executor_command
 from tests.native_frontend import process
 from tests.native_qwen import ready
 from tests.reactor_worker import child
@@ -70,7 +71,7 @@ def engine(model, arm, label):
         with server(label, baseline(model), BASE) as root:
             yield {"sglang": root.pid}
         return
-    with child(*module("serving.compute_worker", "--model", model)) as worker:
+    with child(*executor_command(model)) as worker:
         port = reactor.listen_port(worker.stdout, b"DEVICE")
         with child("./sgl", "--serve", str(PORTS["metrics"]), str(port)) as host:
             require(reactor.listen_port(host.stdout) == PORTS["metrics"], "unexpected host")

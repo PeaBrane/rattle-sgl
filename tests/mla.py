@@ -1,21 +1,23 @@
-"""Synthetic V3 attention slice, real single-GPU FA2 and Rattle scheduler."""
+"""Compare native paged MLA with full-history unabsorbed attention."""
 
 import argparse
 import json
+import subprocess
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
-from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch.profiler import ProfilerActivity, profile
+from safetensors.torch import save_file
 
-from serving.driver import Driver
-from serving.mla import DTYPE, HEADS, LATENT, NOPE, ROPE, SCALE, VALUE, PagedMLA
+from tests.executor import executor_path
+from tests.fixtures.driver import Driver
 from tests.gpu_checks import gpu_report, require
 
+DTYPE = torch.bfloat16
+HEADS, LATENT, NOPE, ROPE, VALUE = 128, 512, 128, 64, 128
 SEED = 20261226
 PAGES, PAGE, CHUNK = 32, 16, 128
 MAX_REL_L2 = 0.025
@@ -47,22 +49,35 @@ def compare(name, actual, expected):
     return {"max_query_rel_l2": worst, "max_abs": diff.abs().max().item()}
 
 
-def launch(prof):
-    with tempfile.TemporaryDirectory() as directory:
-        trace = Path(directory) / "mla.json"
-        prof.export_chrome_trace(str(trace))
-        events = json.loads(trace.read_text())["traceEvents"]
-    kernels = [e for e in events if e.get("cat") == "kernel"]
-    mla = [e for e in kernels if "BatchMLAPagedAttentionKernel" in e["name"]]
-    require(len(mla) == 1, f"expected one FA2 MLA launch, got {len(mla)} of {len(kernels)} kernels")
-    event, args = mla[0], mla[0]["args"]
-    # v0.5.3 attention/scheduler.cuh MLAPlan and attention/mla.cuh.
-    # Even single-token decode packs 128 heads, exceeding the 64-head cutoff.
-    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
-    grid, block = args.get("grid"), args.get("block")
-    require(grid == [2, sm_count // 2, 1] and block == [32, 4, 2],
-            f"unexpected FA2 launch grid={grid}, block={block}, SMs={sm_count}")
-    return {"name": event["name"], "grid": grid, "block": block}
+def packed_command(worker, directory, name, tensors):
+    save_file({k: v.cpu().contiguous() for k, v in tensors.items()},
+              str(directory / "input.safetensors"))
+    return ["env", f"SGL_PACKED_CASE={name}", f"SGL_PACKED_DIR={directory}",
+            str(executor_path(worker)), "--probe", "packed"]
+
+
+@contextmanager
+def native_probe(worker, name, tensors):
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        cmd = packed_command(worker, directory, name, tensors)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            def request(payload):
+                print(json.dumps(payload), file=proc.stdin, flush=True)
+                require(proc.stdout.readline() == "OK\n", f"native {name} slice failed")
+
+            try:
+                yield request, directory
+                proc.stdin.close()
+                require(proc.wait(timeout=30) == 0, f"native {name} slice failed on close")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def result(directory, name, shape, dtype=DTYPE):
+    data = bytearray((directory / name).read_bytes())
+    return torch.frombuffer(data, dtype=dtype).reshape(shape).cuda()
 
 
 class Trial:
@@ -73,16 +88,13 @@ class Trial:
         self.kv = torch.randn(512, LATENT + ROPE, device="cuda").to(DTYPE)
         self.weight = (torch.randn(HEADS * (NOPE + VALUE), LATENT, device="cuda")
                        * LATENT**-0.5).to(DTYPE)
-        self.layer = PagedMLA(self.weight, PAGES, PAGE)
-        self.layer.cache.fill_(torch.nan)
-        self.shadow = self.layer.cache.clone()
+        self.shadow = torch.full((PAGES, PAGE, 576), torch.nan, dtype=DTYPE, device="cuda")
 
     def execute(self, rows, histories):
-        ids = [token for row in rows for token in row.tokens]
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            latent, values = self.layer.forward(rows, self.query[ids], self.kv[ids])
-            torch.cuda.synchronize()
-        evidence = launch(prof)
+        self.request([asdict(r) for r in rows])
+        count = sum(len(row.tokens) for row in rows)
+        latent = result(self.directory, "latent", (count, HEADS, LATENT))
+        values = result(self.directory, "values", (count, HEADS, VALUE))
         metrics, tokens = [], []
         offset = 0
         for row in rows:
@@ -93,15 +105,16 @@ class Trial:
                 "latent": compare("latent", latent[offset:end], target[0]),
                 "values": compare("values", values[offset:end], target[1]),
             })
-            # Feed a deterministic proxy ID back to the scheduler. There is no LM head.
+            # Independent check of the executor's synthetic proxy ID.
             tokens.append(256 + values[end - 1, 0].argmax().item())
             offset = end
             for start, page in enumerate(row.pages):
                 span = history[start * PAGE:(start + 1) * PAGE]
                 self.shadow[page, :len(span)] = self.kv[span]
-        torch.testing.assert_close(self.layer.cache, self.shadow, rtol=0, atol=0, equal_nan=True)
+        cache = result(self.directory, "cache", self.shadow.shape)
+        torch.testing.assert_close(cache, self.shadow, rtol=0, atol=0, equal_nan=True)
         torch.cuda.synchronize()
-        self.report["plans"].append({"rows": [asdict(row) for row in rows], "launch": evidence,
+        self.report["plans"].append({"rows": [asdict(row) for row in rows],
                                      "errors": metrics, "proxy_ids": tokens})
         return tokens
 
@@ -129,7 +142,9 @@ class Trial:
                     require(any(b != a + 1 for a, b in zip(row.pages, row.pages[1:])),
                             "missing noncontiguous fork")
                 histories[rid].extend(expected)
-            tokens = self.execute(rows, histories)
+            expected = self.execute(rows, histories)
+            tokens = json.loads((self.directory / "proxy.json").read_text())
+            require(tokens == expected, "wrong native proxy IDs")
             events = self.driver.complete(rows, tokens)
             for event, token in zip(events, tokens, strict=True):
                 require(event.token == (None if step < prefill - 1 else token), "wrong publication")
@@ -138,15 +153,15 @@ class Trial:
         return histories, rows
 
 
-def exercise(driver, report):
-    trial = Trial(driver, report)
+def exercise(trial):
+    driver, report = trial.driver, trial.report
     prefix = list(range(CHUNK))
     histories, cold = trial.run({1: prefix + list(range(128, 158))}, [])
     # Reuse a full page whose last two slots were produced during decode.
     _, resumed = trial.run({2: histories[1] + [229, 230]}, cold[0].pages)
     # Poison the retired continuation's private, incomplete page before reuse.
     released = resumed[0].pages[-1]
-    trial.layer.cache[released].fill_(torch.nan)
+    trial.request({"clear": released})
     trial.shadow[released].fill_(torch.nan)
     trial.run({3: prefix + list(range(160, 179)), 4: prefix + list(range(192, 223))},
               cold[0].pages[:CHUNK // PAGE])
@@ -161,28 +176,28 @@ def exercise(driver, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./sgl")
+    parser.add_argument("--worker")
     parser.add_argument("--out", type=Path, default=Path("results/mla.json"))
     args = parser.parse_args()
     report = {
         "passed": False, "seed": SEED, "torch": torch.__version__, "cuda": torch.version.cuda,
-        "flashinfer": version("flashinfer-python"), "backend": "fa2", "plans": [],
+        "backend": "native", "plans": [],
         "scope": "Synthetic post-RoPE projections, V3 BF16 attention only, proxy token IDs",
         "geometry": {"heads": HEADS, "tp": 1, "nope": NOPE, "rope": ROPE, "latent": LATENT,
-                     "value": VALUE, "scale": SCALE, "pages": PAGES, "page_size": PAGE,
+                     "value": VALUE, "scale": REFERENCE_SCALE, "pages": PAGES, "page_size": PAGE,
                      "chunk": CHUNK, "dtype": str(DTYPE), "max_query_rel_l2": MAX_REL_L2},
     }
     with gpu_report(args.out, report):
-        require((HEADS, NOPE, ROPE, LATENT, VALUE) == (128, 128, 64, 512, 128),
-                "expected TP1 DeepSeek-V3 attention geometry")
-        require(abs(SCALE - REFERENCE_SCALE) < 1e-14, "wrong V3 attention scale")
-        require(report["flashinfer"].split("+")[0] == "0.5.3", "requires FlashInfer 0.5.3")
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
         report["gpu"] = torch.cuda.get_device_name(0)
         report["capability"] = torch.cuda.get_device_capability(0)
         torch.manual_seed(SEED)
         torch.backends.cuda.matmul.allow_tf32 = False
         with closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
-            exercise(driver, report)
+            trial = Trial(driver, report)
+            tensors = {"query": trial.query, "kv": trial.kv, "kv_b_proj.weight": trial.weight}
+            with native_probe(args.worker, "post-rope", tensors) as (trial.request, trial.directory):
+                exercise(trial)
 
 
 if __name__ == "__main__":

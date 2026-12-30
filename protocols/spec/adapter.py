@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from serving.driver import Driver, Row
+from tests.fixtures.driver import Driver, Row
 
 
 @dataclass(frozen=True)

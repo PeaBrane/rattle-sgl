@@ -11,7 +11,7 @@ import struct
 import subprocess
 from time import monotonic, sleep
 
-from serving.driver import Mock, Row
+from tests.fixtures.driver import PageChecksums, Row
 
 
 HOST = "127.0.0.1"
@@ -29,7 +29,7 @@ class Worker:
         assert magic == 0x53474C32, hex(magic)
         assert (self.pages, self.width, self.limit) == (256, 16, 8)
         link.sendall(b"RDY2")
-        self.model = Mock(self.pages, self.width)
+        self.checksums = PageChecksums(self.pages, self.width)
 
     def unpack(self, fmt):
         layout = struct.Struct("<" + fmt)
@@ -52,7 +52,7 @@ class Worker:
         return rows
 
     def complete(self, row, *, eos=False):
-        token, = self.model.forward([row])
+        token, = self.checksums.record([row])
         return self.reply(row, token, eos=eos)
 
     def reply(self, row, token=0, *, eos=False):

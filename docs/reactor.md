@@ -89,13 +89,16 @@ Readiness cannot detect a lost idle device before a batch is dispatched.
 
 ## Reproduce
 
+Build the [Linux release executor](device.md#cpu-quick-start) first.
+The last command uses one L4 on Modal.
+
 ```sh
 .venv/bin/python -m unittest tests.test_compute_worker
 .venv/bin/python -m tests.reactor --binary "$BINARY"
 .venv/bin/python -m tests.peer_interleave --binary "$BINARY"
-.venv/bin/python -m tests.lane_overlap --binary "$BINARY"
-.venv/bin/python -m tests.reactor_worker --binary "$BINARY"
-modal run tools/validate.py --mode reactor --binary "$BINARY" --out results/reactor
+.venv/bin/python -B -m tests.lane_overlap --binary "$BINARY" --worker "$DEVICE"
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.reactor_worker --binary "$BINARY"
+modal run tools/validate.py --mode reactor --binary "$BINARY" --executor "$DEVICE" --out results/reactor
 ```
 
 The [peer histories](../tests/peer_interleave.py) cross cancellation,
@@ -106,8 +109,8 @@ scheduler progress under those schedules. GPU overlap requires a hardware trace.
 [`tests.reactor`](../tests/reactor.py) controls ticket delivery and checks
 pins across cancellation, stale and crossed replies, two concurrent rows,
 cold and warm tokens, disconnect and drain. The remote command runs the
-[reference GPU worker](../tests/reactor_worker.py) and compares six cold and
-warm greedy tokens with eager full-history recomputation.
+[Rust worker test](../tests/reactor_worker.py) and compares six cold and
+warm greedy tokens with eager full-history recomputation in Transformers.
 
 ## Combined host regression
 
@@ -133,7 +136,7 @@ and its byte-identical verdict.
   remaining pins. A retry succeeded. Before the final drain there were
   135 terminal decisions, 130 cancellations, two rejected stale replies,
   zero commitments and zero in-flight rows.
-- On one L4, Qwen3-0.6B at `c1899de289a04d12100db370d81485cdf75e47ca`
+- On one L4, the former Python worker with Qwen3-0.6B at `c1899de289a04d12100db370d81485cdf75e47ca`
   matched all six greedy tokens on both cold and warm requests. The second
   request reused 144 of 150 prompt tokens. Both ended with zero pins and
   zero commitments. This exercised one row at a time. The two-row fault

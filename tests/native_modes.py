@@ -11,6 +11,7 @@ import traceback
 
 from tests import reactor
 from tests.device_parity import watch_reply
+from tests.executor import executor_command
 from tests.native_device import MODES, device_ports
 from tests.reactor_worker import sample
 
@@ -56,9 +57,7 @@ def process(arm, name, command):
 @contextmanager
 def server(args, mode, arm):
     flag, lanes = MODES[mode]
-    command = [args.worker, "--mode", mode, "--model", args.model]
-    if args.model != "mock":
-        command.extend(["--backend", "native"])
+    command = executor_command(args.model, mode, worker=args.worker)
     with process(arm, "worker", command) as worker:
         ports = device_ports(worker, lanes)
         # Gate the verify reply for spec, or the CPU-to-GPU copy for tier.

@@ -5,32 +5,33 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 
-from serving.compute_worker import CONFIG, COUNT, REPLY, _read_batch
-from serving.driver import Mock, Row
-from serving.pd_device import _mock_copy
+from tests.executor import executor_command
+from tests.wire import REPLY
+from tests.lane_proxy import PD_LANES, WIDTH, Relay
+from tests.native_device import device_ports
+from tests.reactor_worker import child
 from tests.reactor import (
-    IDLE, TIMEOUT, accept_lane, cancel, check_events, check_prefix_cache, expected_tokens,
+    IDLE, TIMEOUT, cancel, check_events, check_prefix_cache, expected_tokens,
     finish, generate, listen_port, listener, malformed_receipt, read_event, reject_receipt,
     request_json, start_process, wait_metrics,
 )
 
 
-PAGES, WIDTH, LIMIT = 256, 16, 8
-
-
-class Lane:
-    def __init__(self, stack, listener, magic, source, destination=None):
-        self.link, self.reader = accept_lane(stack, listener)
-        config = CONFIG.unpack(self.reader.read(CONFIG.size))
-        assert config == (magic, PAGES, WIDTH, LIMIT), config
-        self.source = source
-        self.destination = destination
-        self.link.sendall(b"RDY3" + bytes([1]) * 16)
+class Lane(Relay):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.pending = {}
+        self.written = set()
 
     def batch(self, expected_count):
-        count, = COUNT.unpack(self.reader.read(COUNT.size))
-        assert count == expected_count, (expected_count, count)
-        return _read_batch(self.reader, count, PAGES, WIDTH)
+        assert not self.pending, self.name
+        rows, replies, _, _ = self.exchange()
+        assert len(rows) == expected_count, (expected_count, rows)
+        for i, row in enumerate(rows):
+            self.pending[row.ticket] = replies[i * REPLY.size:(i + 1) * REPLY.size]
+            through = (row.start + len(row.tokens) + WIDTH - 1) // WIDTH
+            self.written.update(row.pages[row.start // WIDTH:through])
+        return rows
 
     def receive(self, rid, start, length):
         row, = self.batch(1)
@@ -50,52 +51,25 @@ class Lane:
             start = end - WIDTH
         row = self.receive(issued.rid, start, end - start)
         assert row.pages == issued.pages, (row, issued)
+        if not full_page:
+            assert row.tokens == issued.tokens, (row, issued)
         return row
 
-    def _reply(self, row):
-        if self.destination is None:
-            token, = self.source.forward([row])
-        else:
-            token = 0
-            for pos in range(row.start, row.start + len(row.tokens)):
-                index, offset = divmod(pos, WIDTH)
-                page = row.pages[index]
-                self.destination.kv[page][offset] = self.source.kv[page][offset]
-        return REPLY.pack(row.rid, row.ticket, token, False)
-
     def complete(self, row):
-        reply = self._reply(row)
+        reply = self.pending.pop(row.ticket)
         self.link.sendall(reply)
         return reply
 
     def complete_batch(self, rows):
-        replies = b"".join(self._reply(row) for row in rows)
+        replies = b"".join(self.pending.pop(row.ticket) for row in rows)
         sent = self.link.send(replies)
         assert sent == len(replies), (sent, len(replies))
 
 
-def check_mock_copy():
-    pages, width = 8, 4
-    prefill, decode = Mock(pages, width), Mock(pages, width)
-    prefill.kv = [[100 + page * width + slot for slot in range(width)] for page in range(pages)]
-    decode.kv = [[-100 - page * width - slot for slot in range(width)] for page in range(pages)]
-    copies = (
-        (prefill, decode, [Row(1, 1, 2, [6, 2, 7, 3], [0] * 9),
-                           Row(2, 2, 5, [0, 4], [0] * 2)],
-         {6: range(2, 4), 2: range(4), 7: range(3), 4: range(1, 3)}),
-        (decode, prefill, [Row(3, 3, 1, [3, 6, 1], [0] * 10),
-                           Row(4, 4, 8, [2, 7, 0, 5], [0])],
-         {3: range(1, 4), 6: range(4), 1: range(3), 0: (0,)}),
-    )
-    for source, target, rows, copied in copies:
-        source_before = [page.copy() for page in source.kv]
-        expected = [page.copy() for page in target.kv]
-        for page, slots in copied.items():
-            for slot in slots:
-                expected[page][slot] = source_before[page][slot]
-        assert _mock_copy(source, target, rows, None) == [0, 0]
-        assert source.kv == source_before
-        assert target.kv == expected, (target.kv, expected)
+def relay_lanes(stack, listeners):
+    worker = stack.enter_context(child(*executor_command("mock", "pd")))
+    targets = device_ports(worker, len(PD_LANES))
+    return [Lane(stack, *args) for args in zip(listeners, targets, PD_LANES, strict=True)]
 
 
 def check_chunk_and_decode(port, p, d, pd, dp):
@@ -126,11 +100,7 @@ def check_chunk_and_decode(port, p, d, pd, dp):
         assert read_event(stream) == {"id": 1, "token": outputs[1]}
         prefix = prompt + outputs[:1]
         check_prefix_cache(port, prefix)
-        state = 17
-        for pos, token in enumerate(prefix):
-            state = (state * 257 + token) % 65521
-            page = reverse.pages[pos // WIDTH]
-            assert p.source.kv[page][pos % WIDTH] == d.source.kv[page][pos % WIDTH] == state
+        assert reverse.tokens == prefix[-WIDTH:], reverse
 
         last = d.forward(1, 144, outputs[1:2])
         d.complete(last)
@@ -268,16 +238,11 @@ def check_drain(port, p, d, pd, dp, history):
 
 
 def run(binary):
-    check_mock_copy()
     with ExitStack() as stack:
         listeners = [listener(stack) for _ in range(4)]
         ports = [str(sock.getsockname()[1]) for sock in listeners]
         process = start_process(stack, binary, "--serve-pd-eager", "0", *ports, "--kv-events")
-        prefill, decode = Mock(PAGES, WIDTH), Mock(PAGES, WIDTH)
-        p = Lane(stack, listeners[0], 0x50443101, prefill)
-        d = Lane(stack, listeners[1], 0x50443102, decode)
-        pd = Lane(stack, listeners[2], 0x50443103, prefill, decode)
-        dp = Lane(stack, listeners[3], 0x50443104, decode, prefill)
+        p, d, pd, dp = relay_lanes(stack, listeners)
         port = listen_port(process.stdout)
         wait_metrics(port, **IDLE, terminals=0, cancelled=0, stale=0)
         history, shared = check_chunk_and_decode(port, p, d, pd, dp)

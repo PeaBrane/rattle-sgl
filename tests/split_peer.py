@@ -15,9 +15,8 @@ from uuid import UUID
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serving import tier_device
-from serving.compute_worker import CONFIG, COUNT, REPLY, ROW, _read_exact
-from serving.pd_device import LANES
+from tests.wire import CONFIG, COUNT, REPLY, ROW, _read_exact
+from tests.lane_proxy import COPY, PD_LANES as LANES, TIER_CONFIG
 from tests import pd_replay, reactor
 from tests.device_parity import ReplyGate
 from tests.native_device import device_ports
@@ -35,7 +34,7 @@ def capture(listener, port, lane, arm, gate, stop):
             return
     with ExitStack() as stack:
         host, reader = reactor.accept_lane(stack, listener, timeout=500)
-        config = _read_exact(reader, tier_device.CONFIG.size)
+        config = _read_exact(reader, TIER_CONFIG.size)
         worker, replies, ready = pd_replay.connect(stack, port, config)
         if lane < len(LANES):
             # Only the replay decoder omits the final CPU capacity word.
@@ -44,8 +43,8 @@ def capture(listener, port, lane, arm, gate, stop):
         while prefix := reader.read(COUNT.size):
             assert COUNT.unpack(prefix) == (1,)
             if lane >= len(LANES):
-                copy = _read_exact(reader, tier_device.COPY.size)
-                rid, ticket, gpu, cpu = tier_device.COPY.unpack(copy)
+                copy = _read_exact(reader, COPY.size)
+                rid, ticket, gpu, cpu = COPY.unpack(copy)
                 worker.sendall(prefix + copy)
                 reply = _read_exact(replies, REPLY.size)
                 assert REPLY.unpack(reply) == (rid, ticket, 0, 0)

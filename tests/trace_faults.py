@@ -9,10 +9,9 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
-from serving.compute_worker import CONFIG, REPLY
-from serving.pd_device import LANES
 from tests import pd_replay
-from tests.test_compute_worker import _batch, _row
+from tests.lane_proxy import PD_LANES as LANES
+from tests.wire import CONFIG, REPLY, _batch, _row
 
 
 PREFILL, DECODE, PD, DP = range(len(LANES))

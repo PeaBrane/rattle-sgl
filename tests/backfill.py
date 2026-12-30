@@ -4,7 +4,7 @@ import argparse
 from contextlib import closing
 from dataclasses import replace
 
-from serving.driver import Driver, Event
+from tests.fixtures.driver import Driver, Event
 from tests.adversarial import explore, trial
 
 

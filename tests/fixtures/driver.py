@@ -128,14 +128,14 @@ class Driver:
             raise RuntimeError(f"scheduler failed ({self.proc.returncode})")
 
 
-class Mock:
-    """Store a causal checksum per position so stale prefix reads affect outputs."""
+class PageChecksums:
+    """Checksum oracle for forged or withheld receipts in protocol fault tests."""
 
     def __init__(self, num_pages: int, page_size: int):
         self.kv = [[0] * page_size for _ in range(num_pages)]
         self.width = page_size
 
-    def forward(self, rows: list[Row]) -> list[int]:
+    def record(self, rows: list[Row]) -> list[int]:
         result = []
         for row in rows:
             state = 17

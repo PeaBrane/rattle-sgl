@@ -7,6 +7,14 @@ single-request controllers and their launch flags have been retired.
 The [last revision with that server](https://github.com/PeaBrane/rattle-sgl/blob/d48929c69fb98c3bea5c328ccdfd61cf4f8d0abf/docs/http.md)
 preserves the earlier interface and commands.
 
+For installations that used Python device modules, build the
+[default Rust executor](device.md#qwen3-06b-on-linux) and replace the
+worker command with `sgl-executor --model "$MODEL" --mode compute`
+or the matching mode below. Drop interpreter and import-path settings
+from the worker launch. Use `--model mock` for a CPU checksum pool.
+For two GPUs in a single process add `--features nixl` at build time
+and follow the [NIXL setup](../native/transfer/README.md).
+
 | Previous use | Current entry point |
 | --- | --- |
 | Mock or greedy Qwen3-0.6B | [Rust executor](device.md) and `sgl --serve` |
@@ -29,13 +37,17 @@ See the [host's Stop and retirement contract](reactor.md#decisions-and-assumptio
 and the [agent guide](agents.md) for the independent CLI and Agents SDK examples.
 
 For remote validation use [the build guide](build.md) and a new output
-directory per run. The split case uses two GPUs. Each other GPU check
-uses one. These commands can incur compute charges.
+directory per run. Set `DEVICE` to the [Linux release executor](device.md#python-free-qwen-worker).
+Its default build works for all three commands. CPU validation uses the
+checksum worker. The [GPU check](device.md#reproduce-the-checks)
+compares greedy IDs with Transformers.
+The speculative and tier probes share a single test suite. Each GPU
+command below uses one L4 and can incur compute charges.
 
 ```sh
-modal run tools/validate.py --binary "$BINARY" --mode cpu --seeds 256 --out results/cpu
-modal run tools/validate.py --binary "$BINARY" --mode gpu --out results/logits
-modal run tools/validate.py --binary "$BINARY" --mode spec-native --out results/spec
+modal run tools/validate.py --binary "$BINARY" --executor "$DEVICE" --mode cpu --seeds 256 --out results/cpu
+modal run tools/validate.py --binary "$BINARY" --executor "$DEVICE" --mode gpu --out results/greedy
+modal run tools/validate.py --binary "$BINARY" --executor "$DEVICE" --mode spec-native --out results/spec
 ```
 
 See the [aggregate](reactor.md#reproduce), [split](disagg.md#integrated-host),

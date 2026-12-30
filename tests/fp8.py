@@ -1,26 +1,24 @@
-"""Synthetic TP1 DeepSeek-V3 dense FFN, scheduled by Rattle on one L4."""
+"""Rattle plans and independent FP32 checks for the native TP1 FP8 block."""
 
 import argparse
-import hashlib
-import json
+import os
+import struct
+import subprocess
 import tempfile
 from contextlib import closing
-from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from sglang.srt.layers.quantization import fp8_kernel
-from torch.profiler import ProfilerActivity, profile
+from safetensors.torch import save_file
 
-from serving.driver import Driver
-from serving.fp8 import BlockFP8, DenseFP8
+from tests.executor import executor_path
+from tests.fixtures.driver import Driver
 from tests.gpu_checks import gpu_report, require
 
 SEED = 20261226
 PROJECTIONS = ((36864, 7168), (7168, 18432))
-MMA = "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
-QUANT, GEMM = "_per_token_group_quant_8bit", "_w8a8_block_fp8_matmul"
+STAGE_WIDTHS = (36864, 18432, 7168)
 
 
 def synthetic(n, k):
@@ -65,51 +63,15 @@ def check_values(x, fixtures, gate_up, activated, out):
     }
 
 
-def launches(prof, m):
-    with tempfile.TemporaryDirectory() as directory:
-        trace = Path(directory) / "trace.json"
-        prof.export_chrome_trace(str(trace))
-        events = json.loads(trace.read_text())["traceEvents"]
-    kernels = sorted((e for e in events if e.get("cat") == "kernel"), key=lambda e: e["ts"])
-    observed = [dict(name=e["name"], grid=e["args"].get("grid"), block=e["args"].get("block"))
-                for e in kernels if e["name"] in (QUANT, GEMM)]
-    expected = []
-    for n, k in PROJECTIONS:
-        configs = fp8_kernel.get_w8a8_block_fp8_configs(n, k, 128, 128)
-        cfg = configs[min(configs, key=lambda size: abs(size - m))] if configs else {
-            "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "num_warps": 4,
-        }
-        bm, bn = cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]
-        require(cfg["BLOCK_SIZE_K"] == 128, f"unexpected reduction tile {cfg}")
-        grid = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
-        expected.append(dict(name=QUANT, grid=[m * (k // 128), 1, 1], block=[32, 1, 1]))
-        expected.append(dict(name=GEMM, grid=[grid, 1, 1], block=[32 * cfg["num_warps"], 1, 1]))
-    require(observed == expected, f"unexpected launches {observed}, expected {expected}")
-    return observed
+def read_exact(worker, size):
+    data = worker.stdout.read(size)
+    require(len(data) == size, f"short native FP8 response ({len(data)}/{size})")
+    return data
 
 
-def check_compiled():
-    # Pinned Triton 3.5.1. Check every specialization in this fresh process,
-    # since a CUDA kernel name alone cannot rule out FP16 operand promotion.
-    cache = fp8_kernel._w8a8_block_fp8_matmul.device_caches[torch.cuda.current_device()][0]
-    require(cache, "no compiled Triton GEMM")
-    evidence = []
-    for compiled in cache.values():
-        ptx = compiled.asm["ptx"]
-        require(compiled.name == GEMM and MMA in ptx, "missing native FP8 MMA in GEMM PTX")
-        evidence.append(dict(mma=MMA, count=ptx.count(MMA), hash=compiled.hash,
-                             ptx_sha256=hashlib.sha256(ptx.encode()).hexdigest()))
-    return evidence
-
-
-def exercise(driver, report):
-    fixtures = [synthetic(n, k) for n, k in PROJECTIONS]
-    layer = DenseFP8(*(BlockFP8(w.clone(), scale.clone()) for w, scale in fixtures))
+def check_plans(driver, worker, fixtures, report):
     inputs = torch.randn(512, 7168, dtype=torch.bfloat16, device="cuda")
     inputs[0, :128] = 0
-    # Initialize Triton before tracing. The actual plans are profiled separately.
-    layer.forward(inputs[:1])
-    torch.cuda.synchronize()
     prompt = list(range(143))
     require(driver.submit(1, prompt, 2), "admission failed")
     for step, (start, length) in enumerate(((0, 128), (128, 15), (143, 1))):
@@ -118,46 +80,68 @@ def exercise(driver, report):
         require((row.rid, row.ticket, row.start, row.tokens) ==
                 (1, step + 1, start, prompt[start:start + length]), "wrong plan")
         x = inputs[row.tokens]
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            stages = layer.stages(x)
-            torch.cuda.synchronize()
-        plan = dict(start=start, tokens=length, ticket=row.ticket, launches=launches(prof, length))
+        worker.stdin.write(struct.pack("<I", length))
+        worker.stdin.write(x.view(torch.uint8).cpu().numpy().data)
+        worker.stdin.flush()
+        proxy, = struct.unpack("<I", read_exact(worker, 4))
+        stages = []
+        for width in STAGE_WIDTHS:
+            data = bytearray(read_exact(worker, length * width * 2))
+            stages.append(torch.frombuffer(data, dtype=torch.bfloat16).view(length, width).cuda())
+        plan = dict(start=start, tokens=length, ticket=row.ticket, proxy=proxy)
         report["plans"].append(plan)
         plan["errors"] = check_values(x, fixtures, *stages)
-        proxy = stages[-1][-1].argmax().item() % 256 + 256
-        torch.cuda.synchronize()
+        require(proxy == stages[-1][-1].argmax().item() % 256 + 256, "wrong native proxy ID")
         event, = driver.complete(rows, [proxy])
         require(event.token == (proxy if step else None) and event.finished == (step == 2),
                 "scheduler publication or retirement mismatch")
         if event.token is not None:
             prompt.append(event.token)
-    report["compiled"] = check_compiled()
     stats = report["scheduler"] = driver.stats()
     require(all(stats[key] == 0 for key in ("waiting", "active", "pinned", "committed")),
             "reservation leak")
+
+
+def exercise(args, report):
+    fixtures = [synthetic(n, k) for n, k in PROJECTIONS]
+    with tempfile.TemporaryDirectory() as directory:
+        archive = Path(directory) / "block.safetensors"
+        weights = {}
+        for name, (weight, scales) in zip(("gate_up", "down"), fixtures, strict=True):
+            weights[f"{name}.weight"] = weight
+            weights[f"{name}.weight_scale_inv"] = scales
+        save_file(weights, archive)
+        env = dict(os.environ, SGL_FP8_WEIGHTS=str(archive))
+        cmd = [str(executor_path(args.worker)), "--probe", "fp8"]
+        with closing(Driver(args.binary, 32, 16, 1, 128)) as driver, subprocess.Popen(
+            cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as worker:
+            check_plans(driver, worker, fixtures, report)
+            worker.stdin.write(struct.pack("<I", 0))
+            worker.stdin.flush()
+            require(not worker.stdout.read(), "trailing native FP8 response")
+            require(worker.wait() == 0, "native FP8 probe failed")
 
 
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./sgl")
+    parser.add_argument("--worker")
     parser.add_argument("--out", type=Path, default=Path("results/fp8.json"))
     args = parser.parse_args()
     report = dict(passed=False, seed=SEED, plans=[], scope="synthetic V3 TP1 dense MLP, proxy IDs",
+                  backend="sgl-executor --probe fp8",
                   projections_nk=PROJECTIONS, weight_block=[128, 128], activation_group=128,
                   torch=torch.__version__, cuda=torch.version.cuda, weight_dtype="E4M3FN",
                   scale_dtype="float32", input_output_dtype="bfloat16")
     with gpu_report(args.out, report):
-        for package, pin in (("sglang", "0.5.6.post2"), ("triton", "3.5.1"), ("sgl-kernel", "0.3.19")):
-            report[package] = version(package)
-            require(report[package].split("+")[0] == pin, f"expected {package} {pin}")
         report["gpu"] = torch.cuda.get_device_name(0)
         report["sm"] = torch.cuda.get_device_capability(0)
-        require(report["sm"] == (8, 9), "expected SM89, target NVIDIA L4")
+        require(report["sm"] >= (8, 9), "native FP8 requires SM89 or newer")
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.manual_seed(SEED)
-        with closing(Driver(args.binary, 32, 16, 1, 128)) as driver:
-            exercise(driver, report)
+        exercise(args, report)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,8 @@
-"""Compare Qwen3 SGL3 and SGL2 to HF. --chat also accepts a PyTorch worker."""
+"""Compare Qwen3 SGL3 and SGL2 to HF."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import partial
 import json
 from pathlib import Path
 import re
@@ -107,27 +106,25 @@ def chat_request(port, rid, prompt):
     raise AssertionError("missing chat terminal")
 
 
-def chat_replay(port, prompts, *, check_stop=False):
+def chat_replay(port, prompts):
     tokens = []
     for wave, width in enumerate([1, 8, 8]):
         with ThreadPoolExecutor(width) as pool:
             jobs = [pool.submit(chat_request, port, wave * 100 + i, prompt)
                     for i, prompt in enumerate(prompts, 1)]
             tokens.extend(job.result() for job in jobs)
-        if check_stop and wave == 0:
+        if wave == 0:
             interrupt(port, prompts[0])
             reactor.wait_metrics(port, **reactor.IDLE, terminals=len(prompts) + 1, cancelled=1)
-    metrics = reactor.wait_metrics(port, **reactor.IDLE, terminals=len(tokens) + int(check_stop),
-                                   cancelled=int(check_stop), stale=0)
+    metrics = reactor.wait_metrics(port, **reactor.IDLE, terminals=len(tokens) + 1,
+                                   cancelled=1, stale=0)
     assert metrics["hits"] > 0 and metrics["max_batch"] > 1
     reactor.request_json(port, "POST", "/drain", status=202)
     return {"tokens": tokens, "metrics": metrics}
 
 
-def arm(host, executor, model, prompts, log, *, native, pipeline, workload):
+def arm(host, executor, model, prompts, log, *, pipeline, workload):
     args = [executor, "--model", model, "--mode", "pipeline" if pipeline else "compute"]
-    if native:
-        args.extend(["--backend", "native"])
     with ExitStack() as stack:
         worker = stack.enter_context(subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, bufsize=0))
@@ -143,13 +140,10 @@ def arm(host, executor, model, prompts, log, *, native, pipeline, workload):
                if s.startswith(("native receipts ", "pipeline submissions=", "device receipts "))]
     result["receipts"] = records
     counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", " ".join(records))}
+    assert all(counts[k] > 0 for k in ["gemms", "kernels", "captures", "replays"])
     if pipeline:
-        assert counts["submissions"] == counts["fences"] > 0
+        assert counts["batches"] == counts["submissions"] == counts["fences"] > 0
         result["peak_pending"] = counts["peak_pending"]
-    if native:
-        assert all(counts[k] > 0 for k in ["gemms", "kernels", "captures", "replays"])
-        if pipeline:
-            assert counts["batches"] == counts["submissions"] == counts["fences"]
     return result
 
 
@@ -157,15 +151,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--executor", type=Path, help="also check PyTorch (required for stress)")
     parser.add_argument("--chat", action="store_true", help="chat replay instead of the stress probe")
-    parser.add_argument("--native", type=Path, required=True)
+    parser.add_argument("--worker", "--native", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
         parser.error("this probe requires assertions")
-    if not args.chat and not args.executor:
-        parser.error("the stress probe needs --executor")
     model = str(args.model.resolve(strict=True))
     reactor.TIMEOUT = 30
     if args.chat:
@@ -175,8 +166,7 @@ def main():
             _, oracle = reference(model, attention=attention)
             report[attention] = [oracle(p, 16, eos=(151643, 151645)) for p in prompts]
             del oracle
-        workload = partial(chat_replay, check_stop=args.executor is not None)
-        run(args, model, prompts, report, report["eager"] * 3, workload)
+        run(args, model, prompts, report, report["eager"] * 3, chat_replay)
         return
     a, oracle = reference(model)
     assert len(a) > 128
@@ -193,17 +183,12 @@ def main():
 
 def run(args, model, prompts, report, expected, workload):
     names = ("native_serial", "native") if args.chat else ("native",)
-    if args.executor:
-        names += ("serial", "pipeline")
-    pipelines = {"native", "pipeline"}
     for name in names:
         print("Starting", name, flush=True)
-        native = name in {"native", "native_serial"}
-        worker = args.native if native else args.executor
         with tempfile.TemporaryFile() as log:
             try:
-                result = arm(args.binary.resolve(), worker.resolve(), model, prompts, log,
-                             native=native, pipeline=name in pipelines, workload=workload)
+                result = arm(args.binary.resolve(), args.worker.resolve(), model, prompts, log,
+                             pipeline=name == "native", workload=workload)
             except Exception:
                 log.seek(0)
                 print(log.read()[-3000:].decode(errors="replace"), flush=True)
@@ -215,7 +200,7 @@ def run(args, model, prompts, report, expected, workload):
     if args.chat:
         assert report["eager"] == report["sdpa"]
     assert all(all(report[name]["matches"]) for name in names)
-    assert all(report[name]["peak_pending"] == 2 for name in names if name in pipelines)
+    assert report["native"]["peak_pending"] == 2
 
 
 if __name__ == "__main__":

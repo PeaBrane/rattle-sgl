@@ -1,4 +1,4 @@
-"""Teacher-force wave2.0 from a private split-worker tape on one GPU, without DMA.
+"""Teacher-force wave2.0 from a private split-worker tape on one native compute worker.
 
 python -B -m tests.batch_sensitivity --tape pd.json --model /path/to/Qwen3-0.6B --output out.json
 Use --model mock for a CPU check of packing, lineage and teacher forcing only.
@@ -10,16 +10,18 @@ from io import BytesIO
 import json
 from pathlib import Path
 
-from serving.compute_worker import CONFIG, COUNT, REPLY, _read_batch
-from serving.driver import Mock, Row
-from serving.pd_device import MAGIC, _qwen
+from tests import reactor
+from tests.executor import executor_path
+from tests.wire import CONFIG, COUNT, REPLY, _read_batch
+from tests.lane_proxy import PD_MAGIC as MAGIC
+from tests.gpu_correctness import native_forward
 
 
 TARGET = 17
 WAVE = (17, 18, 19)
 PAIR = (25, 57960)
 # A is checked against the captured tape. B is a hypothesis from reverse-copy
-# tickets 249/272/278. Neither original Python arm recorded its decode batches.
+# tickets 249/272/278. Only the first schedule was captured.
 SCHEDULES = {"A": (1, 1, 1, 3, 2, 3, 3, 3, 3, 3), "B": (1, 1, 3, 2, 2, 3, 3, 3, 3, 3)}
 
 
@@ -95,21 +97,10 @@ def scores(logits):
                 top2_gap=(values[0] - values[1]).item(), pair_logits=[a, b], pair_margin=a - b)
 
 
-def difference(left, right):
-    delta = left.float() - right.float()
-    return dict(unequal=delta.count_nonzero().item(), max_abs=delta.abs().max().item())
-
-
-def run_plan(worker, planes, width, plan, history, smoke=False):
-    steps, outputs, snapshots = [], [], []
-    if planes:
-        import torch
-
-        with torch.cuda.stream(worker.stream):
-            for plane in planes:
-                plane.zero_()
+def run_plan(forward, plan, history, smoke=False):
+    steps, outputs = [], []
     for rows in plan:
-        tokens = worker.forward(rows)
+        tokens = forward(rows)
         outputs.append(tokens)
         row = rows[0]
         if row.rid != TARGET:
@@ -119,43 +110,25 @@ def run_plan(worker, planes, width, plan, history, smoke=False):
         step = dict(end=end, batch=[[r.rid, r.start] for r in rows], greedy=tokens[0],
                     tape_token=history[end])
         steps.append(step)
-        if planes:
-            # Clone before replay reuses the graph's output. Inspect the whole
-            # starting prefix once, then only the newly written slot per step.
-            logits = worker.last_logits[0].float().cpu()
-            step.update(scores(logits))
-            assert step["greedy"] == tokens[0]
-            if end == 51:
-                kv = torch.stack([p[row.pages].flatten(0, 1)[:end] for p in planes])
-            else:
-                page, offset = divmod(end - 1, width)
-                kv = torch.stack([p[row.pages[page], offset] for p in planes])
-            snapshots.append((logits, kv.cpu()))
         if smoke and len(steps) == 4:
             break
     assert len(steps) == (4 if smoke else 11)
-    return dict(steps=steps, all_predictions=outputs), snapshots
+    return dict(steps=steps, all_predictions=outputs)
 
 
 def compare(left, right):
-    a, av = left
-    b, bv = right
-    changes = []
-    for i, (one, two) in enumerate(zip(av, bv, strict=True)):
-        changes.append(dict(end=a["steps"][i]["end"], logits=difference(one[0], two[0]),
-                            kv=difference(one[1], two[1])))
-    same_shape = [s["batch"] for s in a["steps"]] == [s["batch"] for s in b["steps"]]
-    same = a["all_predictions"] == b["all_predictions"] if same_shape else None
-    target = [s["greedy"] for s in a["steps"]] == [s["greedy"] for s in b["steps"]]
-    return dict(all_predictions_equal=same, target_predictions_equal=target, target_changes=changes,
-                target_exact=target and all(not d[k]["unequal"] for d in changes for k in ("kv", "logits")))
+    pairs = list(zip(left["steps"], right["steps"], strict=True))
+    same_shape = all(a["batch"] == b["batch"] for a, b in pairs)
+    same = left["all_predictions"] == right["all_predictions"] if same_shape else None
+    changes = [dict(end=a["end"], left=a["greedy"], right=b["greedy"])
+               for a, b in pairs if a["greedy"] != b["greedy"]]
+    return dict(all_predictions_equal=same, target_predictions_equal=not changes, target_changes=changes)
 
 
 def reference(model, history, runs):
     if model == "mock":
-        values = [Mock(4, 16).forward([Row(TARGET, 1, 0, list(range(4)), history[:end])])[0]
-                  for end in range(51, 62)]
-        assert all([s["greedy"] for s in report["steps"]] == values for report, _ in runs.values())
+        values = [reactor.expected_tokens(history[:end], 1)[0] for end in range(51, 62)]
+        assert all([s["greedy"] for s in report["steps"]] == values for report in runs.values())
         return dict(kind="mock checksum", greedy=values)
 
     import torch
@@ -169,14 +142,9 @@ def reference(model, history, runs):
         ids = torch.tensor([history[:end]], device="cuda")
         logits = ref(ids, use_cache=False, logits_to_keep=1).logits[0, 0].float().cpu()
         steps.append(dict(end=end, **scores(logits)))
-        for report, snapshots in runs.values():
-            observed = snapshots[i][0]
-            delta = observed - logits
+        for report in runs.values():
             step = report["steps"][i]
             step["reference_gap"] = (logits.max() - logits[step["greedy"]]).item()
-            step["centered_relative_l2"] = (
-                (delta - delta.mean()).norm() / (logits - logits.mean()).norm()
-            ).item()
     torch.cuda.synchronize()
     return dict(kind="HF eager BF16, full prefix, use_cache=False", steps=steps)
 
@@ -185,39 +153,34 @@ def run(args, report, save):
     data = args.tape.read_bytes()
     report["tape_sha256"] = hashlib.sha256(data).hexdigest()
     layout, plans, history = extract(json.loads(data))
-    pages, width, _ = layout
     report.update(stage="load", schedules=SCHEDULES, layout=layout, pair=PAIR,
                   target=TARGET, tape_first_eleven=history[51:62])
     save()
-    if args.model == "mock":
-        worker, planes = None, ()
-    else:
-        import torch
-
-        worker, planes = _qwen(args.model, *layout)
-        report["gpu"] = str(torch.cuda.get_device_properties(worker.stream.device))
-        report["torch"] = torch.__version__
+    report["worker"] = str(executor_path(args.worker))
     runs = {}
-    for key in ("smoke_A", "smoke_B", "A1", "B1", "B2", "A2"):
-        smoke = key.startswith("smoke")
-        name = key[-1] if smoke else key[0]
-        report["stage"] = key
-        result = run_plan(worker or Mock(pages, width), planes, width, plans[name], history, smoke)
-        report["runs"][key] = result[0]
-        if not smoke:
-            runs[key] = result
-        save()
+    # validate() checks every consumed prefix was built within this plan.
+    # Running in one pool also exercises reuse after a different schedule.
+    with native_forward(args.model, layout, args.worker) as forward:
+        for key in ("smoke_A", "smoke_B", "A1", "B1", "B2", "A2"):
+            smoke = key.startswith("smoke")
+            name = key[-1] if smoke else key[0]
+            report["stage"] = key
+            result = run_plan(forward, plans[name], history, smoke)
+            report["runs"][key] = result
+            if not smoke:
+                runs[key] = result
+            save()
     comparisons = report["comparisons"] = {}
     for a, b in (("A1", "A2"), ("B1", "B2"), ("A1", "B1")):
         comparisons[a + "_" + b] = compare(runs[a], runs[b])
-    last = {key: result[0]["steps"][-1]["greedy"] for key, result in runs.items()}
+    last = {key: result["steps"][-1]["greedy"] for key, result in runs.items()}
     report["output_11"] = last
-    report["repeated_exact"] = all(comparisons[key]["target_exact"]
+    report["repeated_exact"] = all(comparisons[key]["target_predictions_equal"]
                                    and comparisons[key]["all_predictions_equal"]
                                    for key in ("A1_A2", "B1_B2"))
     report["common_prefix_greedy"] = all(
         step["greedy"] == step["tape_token"]
-        for result, _ in runs.values() for step in result["steps"][:-1]
+        for result in runs.values() for step in result["steps"][:-1]
     )
     report["reproduced_pair"] = (report["repeated_exact"] and report["common_prefix_greedy"]
                                  and (last["A1"], last["B1"]) == PAIR)
@@ -233,6 +196,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tape", type=Path, required=True)
     parser.add_argument("--model", required=True, help="local Qwen3-0.6B directory or mock")
+    parser.add_argument("--worker", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
@@ -240,7 +204,7 @@ def main():
     if args.output.resolve() == args.tape.resolve():
         parser.error("output would overwrite tape")
     report = dict(stage="input", model=args.model, runs={},
-                  scope="single worker, no DMA, teacher-forced A captured and B inferred")
+                  scope="native greedy IDs, no DMA, teacher-forced A captured and B inferred")
 
     def save():
         args.output.write_text(json.dumps(report, allow_nan=False) + "\n")

@@ -14,14 +14,12 @@ Build products and reports stay on the disposable runner. Test output is
 in the Actions log.
 
 * The device job runs the CUDA driver double, transfer and protocol tests.
-  A [PyO3 integration test](../tests/device_abi/check.py) loads the real Qwen
-  launch code with simulated tensors and CUDA events. It holds the first
-  fence through a second submission and checks ABI and graph rejection.
+  It exercises a checksum-only build with `--no-default-features`.
   The production NVRTC compiler path builds all seven Qwen kernels for
   SM80, SM89 and SM90 and checks the PTX parameter layouts. The job also
   checks native weights, graph layouts and Python-free linkage for both
   native and NIXL builds. A [CPU CUDA driver](../tests/native_abi/check.py)
-  exercises native verification replay, mixed suffixes and scrub fences.
+  exercises native verification replay, mixed suffixes, scrub fences and tier copies.
   Only the separate [manual L4 probe](device.md#manual-l4-probe)
   executes kernels on hardware.
 * [Offline chat tests](../demo/README.md) check Markdown, the simulated

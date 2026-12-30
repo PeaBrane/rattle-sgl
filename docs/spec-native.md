@@ -16,7 +16,7 @@ The regression starts its own test workers. Start the second command
 for the interactive request below.
 
 ```bash
-.venv/bin/python -B -m tests.spec_reactor --binary "$BINARY"
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.spec_reactor --binary "$BINARY"
 "$DEVICE" --mode spec --model mock --port 9101
 ```
 
@@ -41,28 +41,23 @@ injects stale and mixed receipts, inspects mock page contents and drives
 loopback SSE. Its mock-worker runs compare complete causal checksums on
 cold, warm and concurrent requests. The
 [standalone verifier](../protocols/spec/) is a separate differential oracle.
-For the GPU check, use a local BF16 Qwen3-0.6B checkpoint and the
-[model test dependencies](device.md#qwen3-06b-on-linux).
+For the GPU check, use a local BF16 Qwen3-0.6B checkpoint with
+`tokenizer.json` and the [default release worker](device.md#python-free-qwen-worker).
 
 ```bash
-.venv/bin/python -B -m tests.spec_reactor --binary "$BINARY" --model "$MODEL"
+.venv/bin/python -B -m tests.native_modes --binary "$BINARY" --worker "$DEVICE" \
+    --model "$MODEL" --out native-modes.json
 ```
 
-For the Rust model, the [native mode probe](device.md#python-free-qwen-worker)
-checks acceptance and rejection against greedy compute, holds a verification
-reply across Stop, and checks actual replay and scrub counters. See the
+The native probe checks acceptance and rejection against greedy compute,
+holds a verification reply across Stop and checks replay and scrub counters.
+It also checks tier recovery on the same GPU. See the
 [single-GPU results](../notes/protocols.md#native-qwen-verification-and-tier-recovery).
 
-The `spec_reactor` GPU trace uses the [Python reference adapter](../serving/spec_device.py)
-and compares cold and warm sequences with Transformers. The adapter warms
-prefill, decode and multi-position predictions before readiness. The test
-holds a synchronized cleanup receipt on a mixed batch, sends Stop,
-inspects the GPU tensors after both cleanup grants and repeats the
-request. To compare the Rust executor and reference adapter, use
-[device parity](device.md#reproduce-the-checks) with `--mode spec`.
-These are correctness checks.
-
 ### Recorded one-L4 result
+
+The earlier `spec_reactor` GPU trace used the retired Python model
+adapter. The [current trace test](../tests/spec_reactor.py) runs on CPU.
 
 On one L4, `modesSpec6` matched all 12 greedy Qwen3-0.6B IDs from eager
 Transformers on a repetitive prompt, cold, warm and after recovery. The
@@ -132,7 +127,7 @@ The [worker](../native/device/src/wire.rs) is trusted to execute the given
 rows against the right physical pages, report correct causal predictions,
 clear exactly the specified intervals and quiesce every user before a
 reply. The fixed-width forward reply itself attests to synchronized
-completion. The worker, transport, PyTorch and GPU kernels are trusted.
+completion. The worker, transport, CUDA and GPU kernels are trusted.
 Progress assumes fair service and timely, correct device responses.
 A stalled or broken link fails the instance closed. Start a fresh host
 and pool after failure. A timeout never grants permission to reuse KV.

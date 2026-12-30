@@ -57,15 +57,15 @@ uv pip install --python .venv/bin/python \
 
 From the repository root on a CUDA machine, prepare a [checked host](build.md),
 the [frontend binary](native.md#run-the-cpu-test) and a local Qwen3-0.6B
-checkpoint with tokenizer assets. Install the [model dependencies](device.md#qwen3-06b-on-linux)
-in the repository Python environment. The launcher starts a reference
-PyTorch worker, the host and the frontend with `--qwen3-tools`. `both`
-runs ordinary and speculative serving sequentially on one GPU.
+checkpoint with tokenizer assets. Set `DEVICE` to the
+[Linux release executor](device.md#qwen3-06b-on-linux). The launcher
+starts the Rust worker, checked host and frontend with `--qwen3-tools`.
+`both` runs ordinary and speculative serving sequentially on one GPU.
 
 ```sh
 uv pip install --python .venv/bin/python \
   'openai-agents==0.30.0' 'openai==3.69.1' 'httpx2==2.12.0'
-.venv/bin/python -B -m tests.native_agents --binary "$BINARY" --frontend "$FRONTEND" \
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.native_agents --binary "$BINARY" --frontend "$FRONTEND" \
   --model "$MODEL" --native both
 ```
 
@@ -73,11 +73,11 @@ uv pip install --python .venv/bin/python \
 host. The optional [Modal runner](../tools/agent_test.py) uses a remote L4
 and incurs GPU usage. It expects an L4-image-compatible frontend with an
 adjacent `receipt.json` containing `compatible` and its `sha256`, a host
-with the matching `.verdict`, and a fresh output directory.
+with the matching `.verdict`, a Linux release executor and a fresh output directory.
 
 ```sh
 modal run tools/agent_test.py --binary "$BINARY" --frontend "$FRONTEND" \
-  --native both --out results/sdk-native
+  --executor "$DEVICE" --native both --out results/sdk-native
 ```
 
 To test a running, otherwise idle instance started with `--qwen3-tools`,
@@ -117,6 +117,7 @@ the client before execution.
 
 ## Recorded native SDK result
 
+These L4 runs used the Rust frontend and the earlier Python model worker.
 With the stricter envelope checks, all four JSON or SSE and ordinary or
 speculative combinations passed on an L4. Each completed two turns and one
 fixture execution with the fresh number in the final answer after trimming

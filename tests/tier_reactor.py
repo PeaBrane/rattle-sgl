@@ -4,11 +4,12 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
-import struct
-from typing import NamedTuple
 
-from serving.compute_worker import COUNT, REPLY, _read_batch
-from serving.driver import Mock
+from tests.executor import executor_command
+from tests.lane_proxy import TIER_CONFIG, TIER_LANES, WIDTH, Relay
+from tests.native_device import device_ports
+from tests.reactor_worker import child
+from tests.wire import REPLY
 from tests.reactor import (
     IDLE, TIMEOUT, accept_lane, cancel, check_events, check_prefix_cache as cache,
     expected_tokens, generate, listen_port, listener, malformed_receipt, read_event,
@@ -16,83 +17,62 @@ from tests.reactor import (
 )
 
 
-PAGES, WIDTH, LIMIT, CPU_PAGES = 256, 16, 8, 512
-CONFIG = struct.Struct("<IIIII")
-COPY = struct.Struct("<QQII")
-
-
-class Move(NamedTuple):
-    rid: int
-    ticket: int
-    gpu: int
-    cpu: int
-
-    def ack(self):
-        return REPLY.pack(self.rid, self.ticket, 0, 0)
-
-
-class Lane:
-    def __init__(self, stack, listener, magic):
-        self.link, self.reader = accept_lane(stack, listener)
-        config = CONFIG.unpack(self.reader.read(CONFIG.size))
-        assert config == (magic, PAGES, WIDTH, LIMIT, CPU_PAGES), config
-        self.link.sendall(b"RDY3" + bytes([1]) * 16)
-
-    def one(self):
-        # Each barrier admits exactly one eligible request on this lane.
-        count, = COUNT.unpack(self.reader.read(COUNT.size))
-        assert count == 1, count
+class Lane(Relay):
+    pending = None
 
     def move(self, rid, *, gpu=None, cpu=None):
-        self.one()
-        op = Move(*COPY.unpack(self.reader.read(COPY.size)))
-        assert op.rid == rid and op.ticket and op.gpu < PAGES and op.cpu < CPU_PAGES, op
+        assert self.pending is None, self.name
+        rows, reply, _, _ = self.exchange()
+        op, = rows
+        assert op.rid == rid, op
         assert gpu is None or op.gpu == gpu, (op, gpu)
         assert cpu is None or op.cpu == cpu, (op, cpu)
+        self.pending = op, reply
         return op
 
 
 class Device:
     def __init__(self, stack, listeners):
-        self.gpu = Mock(PAGES, WIDTH)
-        self.cpu = Mock(CPU_PAGES, WIDTH)
-        self.compute = Lane(stack, listeners[0], 0x48433101)
-        self.spill = Lane(stack, listeners[1], 0x48433102)
-        self.restore = Lane(stack, listeners[2], 0x48433103)
+        worker = stack.enter_context(child(*executor_command("mock", "tier")))
+        targets = device_ports(worker, len(TIER_LANES))
+        self.compute, self.spill, self.restore = (
+            Lane(stack, *args) for args in zip(listeners, targets, TIER_LANES, strict=True)
+        )
+        self.gpu_prefix = {}
+        self.cpu_prefix = {}
 
     def forward(self, rid, start, tokens):
-        self.compute.one()
-        row, = _read_batch(self.compute.reader, 1, PAGES, WIDTH)
+        rows, reply, _, _ = self.compute.exchange()
+        row, = rows
         assert (row.rid, row.start, row.tokens) == (rid, start, tokens), row
-        token, = self.gpu.forward([row])
-        self.compute.link.sendall(REPLY.pack(rid, row.ticket, token, 0))
+        # Track the logical prefix each slot represents, independently of the worker's KV.
+        prior = self.gpu_prefix[row.pages[(start - 1) // WIDTH]] if start else []
+        assert len(prior) == start, (row, prior)
+        self.gpu_prefix[row.pages[start // WIDTH]] = prior + tokens
+        self.compute.link.sendall(reply)
         return row
 
     def complete(self, lane, op, prefix):
-        # Validate the source at the last possible moment, including every
-        # position of a page held across cancellation or unrelated work.
-        state = 17
-        expected = []
-        for token in prefix:
-            state = (state * 257 + token) % 65521
-            expected.append(state)
-        assert prefix and len(prefix) % WIDTH == 0
-        gpu, cpu = self.gpu.kv[op.gpu], self.cpu.kv[op.cpu]
-        source, destination = (gpu, cpu) if lane is self.spill else (cpu, gpu)
-        assert source == expected[-WIDTH:], (op, source, expected[-WIDTH:])
-        destination[:] = source
-        lane.link.sendall(op.ack())
+        expected, reply = lane.pending
+        assert op == expected and prefix and len(prefix) % WIDTH == 0, (op, expected)
+        if lane is self.spill:
+            assert self.gpu_prefix[op.gpu] == prefix, op
+            self.cpu_prefix[op.cpu] = prefix
+        else:
+            assert self.cpu_prefix[op.cpu] == prefix, op
+            self.gpu_prefix[op.gpu] = prefix
+        lane.pending = None
+        lane.link.sendall(reply)
 
     def drop_gpu(self, port):
         wait_metrics(port, **IDLE, dma=0)
         assert request_json(port, "POST", "/drop_gpu") == {"dropped": True}
-        for page in self.gpu.kv:
-            page[:] = [-1] * WIDTH
+        self.gpu_prefix.clear()
         cache(port, [])
 
 
 def stale(port, lane, op):
-    reject_receipt(port, lane.link, op.ack())
+    reject_receipt(port, lane.link, REPLY.pack(op.rid, op.ticket, 0, 0))
 
 
 def last(stream, rid, prompt):
@@ -255,7 +235,7 @@ def reject_mixed_workers(binary, mode, lanes, layout):
 
 
 def run(binary):
-    reject_mixed_workers(binary, "--serve-hicache", 3, CONFIG.size)
+    reject_mixed_workers(binary, "--serve-hicache", 3, TIER_CONFIG.size)
     reject_mixed_workers(binary, "--serve-pd", 4, 16)
     with ExitStack() as stack:
         listeners = [listener(stack) for _ in range(3)]

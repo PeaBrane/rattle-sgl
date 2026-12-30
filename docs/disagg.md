@@ -75,24 +75,17 @@ The Rust-dialect host supplies the operation identity, prompt and boundary,
 walks the page tables and preserves disjoint private writes.
 The protocol assumes ordered reliable links within one incarnation,
 fair polling, terminating transfers and truthful device completion.
-These assumptions, PyTorch, transport, the full table invariant and
+These assumptions, CUDA, transport, the full table invariant and
 whole-server liveness are outside the transition proofs.
 
 ```sh
-.venv/bin/python -m tests.pd_reactor --binary "$BINARY"
-.venv/bin/python -m tests.pd_qwen --binary "$BINARY" --model mock --out results/mock.json
-modal run tools/validate.py --mode split --binary "$BINARY" --out results/split
+.venv/bin/python -B -m tests.pd_reactor --binary "$BINARY"
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.pd_qwen --binary "$BINARY" --model mock --out results/mock.json
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.pd_lazy --binary "$BINARY"
 ```
 
-These commands exercise the eager host. The Modal hardware check runs
-the [Python reference worker](../serving/pd_device.py) with pinned host
-staging. For eager NIXL parity, use the
-[Rust device check](device.md#reproduce-the-checks). The lazy policy
-has a separate checksum test.
-
-```sh
-.venv/bin/python -B -m tests.pd_lazy --binary "$BINARY"
-```
+The first two commands exercise the eager host on CPU. For real weights,
+use the [NIXL replay](#two-l4-validation-with-the-rust-nixl-worker).
 
 The [lazy test](../tests/pd_lazy.py) checks D→P→D, the short suffix under
 decode pressure, Stop during a pull and recovery against eager and cold
@@ -100,11 +93,8 @@ checksum recomputation.
 
 The [controlled test](../tests/pd_reactor.py) withholds each direction,
 injects old replies and cancels both queued and issued copies.
-The [trace test](../tests/pd_qwen.py) compares outputs against private
-recomputation with the recorded forward batch shapes. CUDA events share
-an origin only within each GPU. Overlapping event intervals can include
-launch gaps. The trace alone cannot establish concurrent kernel residency
-or a throughput advantage.
+The [trace test](../tests/pd_qwen.py) checks outputs against full-history
+checksums and verifies copy spans, held replies and retirement.
 
 ## Cross-process peer HiCache
 
@@ -199,7 +189,20 @@ See the [Qwen3-0.6B results](../notes/protocols.md#peer-hicache-through-separate
 .venv/bin/python -B -m tests.split_peer "$BINARY" "$DEVICE"
 ```
 
+The optional Modal run uses two L4s and the default Linux release
+executor. It tests the separate processes over TCP. The one-process
+NIXL test below needs its own environment.
+
+```sh
+modal run tools/validate.py --mode split --binary "$BINARY" \
+    --executor "$DEVICE" --out results/split
+```
+
 ## Single-process results
+
+The recorded L4 results in this section predate removal of the PyTorch
+model adapter. The Rust NIXL transport and the model executing behind
+that transport are separate parts of these measurements.
 
 ### Two-L4 comparison of lazy and eager copies
 
@@ -236,26 +239,35 @@ serving the model exited with zero outstanding reservations. See
 
 ### Two-L4 validation with the Rust NIXL worker
 
-The following earlier comparison uses eager mirroring.
-
-Use the same environment as the [device checks](device.md) with
-`UCX_TLS=self,sm,cuda_copy` and two visible GPUs.
+To test eager mirroring today, prepare [NIXL and CUDA-capable UCX](../native/transfer/README.md)
+with two visible GPUs. Use the [device test](device.md#reproduce-the-checks)
+environment with a local checkpoint and Transformers for tokenization.
 
 ```sh
-"$PYO3_PYTHON" -B -m tests.device_transfer --worker "$DEVICE"
-"$PYO3_PYTHON" -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
+cargo build --locked --release --manifest-path native/executor/Cargo.toml --features nixl
+DEVICE="$PWD/native/executor/target/release/sgl-executor"
+export UCX_TLS=self,sm,cuda_copy
+mkdir -p results
+.venv/bin/python -B -m tests.device_parity --binary "$BINARY" --worker "$DEVICE" \
     --model "$MODEL" --mode pd --rounds 5 --replay-pd --report results/split-replay.json
 ```
 
-The [contents probe](../tests/device_transfer.py) checks two planes with
-2,048 bytes per slot after each transfer. A 128-token chunk followed by
-29 tokens leaves a partial page. The probe writes a distinct value to
-every slot in that page before returning it and checks a discontiguous
-copy separately. Early attempts exposed two setup failures. UCX required
-peer failure handling even for a self connection, then the real model
-hit an invalid CUDA context on the reverse path. Both failed closed.
-The [adapter setup](../native/transfer/README.md) describes the local
-transport and context assumptions.
+The [batch replay](../tests/pd_replay.py) records each complete reply
+before exposing it to the scheduler. Two fresh Rust workers replay the
+same requests in receipt order, including physical page tables and
+batch boundaries. Every reply byte must match, even for a cancelled
+request or an intermediate prefill prediction. Replay serializes
+independent operations and assumes the scheduler orders conflicting
+grants. It checks reproducibility on one schedule. Results can differ
+on other schedules.
+
+The earlier contents probe checked two planes with 2,048 bytes per slot
+after each transfer. A 128-token chunk followed by 29 tokens left a
+partial page. The probe wrote distinct values to each slot in the page
+before returning it and checked a discontiguous copy separately. Early
+attempts exposed two setup failures. UCX required peer failure handling
+even for a self connection, then the real model hit an invalid CUDA
+context on the reverse path. Both failed closed.
 
 Using Qwen3-0.6B BF16 at `c1899de`, checked host `d6b72c12e05a` and
 worker `d9ffa4ca32a1`, the one-round comparison passed with independent
@@ -265,15 +277,8 @@ attempt, the two **Python controls** disagreed on token 11 of request 17
 before the native arm started. Both outcomes are recorded in `moon9GpuH`.
 The original runs did not capture their exact batch layouts.
 
-The [batch replay](../tests/pd_replay.py) tests a narrower question.
-During live native serving it records each complete reply before exposing
-it to the scheduler. Two fresh Python workers then replay the exact same
-requests in receipt order, including the physical page tables and batch
-boundaries. Every reply byte must match, even for a cancelled request or
-an intermediate prefill prediction. Concurrent independent operations are
-serialized on replay. This assumes the scheduler orders conflicting grants.
-It cannot show deterministic output across different schedules, transfer
-overlap, or an independent numerical reference for the model.
+The original replay used two fresh Python workers as references. Its
+results below apply to that implementation.
 
 In `moon9GpuI` the same binary and model passed the initial replay and a
 five-round run. Across 33 requests the native worker completed 338 batches
@@ -286,7 +291,7 @@ capture also runs with checksum workers in [CI](build.md#continuous-integration)
 
 ### Sensitivity to batch layout
 
-A [single-L4 diagnostic](../tests/batch_sensitivity.py) teacher-forced
+The earlier single-L4 diagnostic teacher-forced
 request 17 through the same Qwen worker with transfers disabled. It kept
 the prompt, preceding output and prefix builders fixed. Schedule A came
 from the five-round native tape. B reconstructs a possible ordering from
@@ -296,10 +301,12 @@ KV first differed after 54 input positions. At output 11, A chose token
 BF16 Transformers eager attention on the full prefix preferred 25 by
 0.125 logit over 57960.
 
-Batch layout alone can reproduce the split. This leaves the original
-cause open because B was inferred. Use `--diagnose-pd` with
+Batch layout alone reproduced the split in that implementation. This
+leaves the original cause open because B was inferred. The current
+[diagnostic](../tests/batch_sensitivity.py) compares greedy token IDs from
+the Rust executor. Its wire protocol exposes neither logits nor KV. Use `--diagnose-pd` with
 [device parity](../tests/device_parity.py) to capture two independent
-reference schedules and replay each against a fresh worker. Preserve
+native schedules and replay each against a fresh worker. Preserve
 failed comparisons separately from fixed-schedule replay.
 
 ### Two-L4 validation with the Python reference worker

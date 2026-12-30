@@ -1,40 +1,41 @@
 # GPU architecture tests
 
-These tests run individual layers with seeded weights at the listed widths.
-They pass proxy token IDs back to the checked scheduler. The records cover
-the listed shapes and workloads. Full checkpoint loading, chat quality,
-throughput and full-model memory use require separate evidence.
-The Python driver binds tensors and reports quiescence after synchronization.
-Rattle checks local decisions on tickets and ownership. The bindings, model
-configuration, CUDA code and numerical references are trusted.
+These probes exercise individual layers with synthetic tensors. The
+[Rust executor](../native/executor/src/forward/) runs the model operations.
+Python supplies test inputs and independent numerical references. Rattle
+checks local decisions on tickets and ownership. Model configuration,
+CUDA execution and the binding between device data and tickets remain
+trusted. The probes cover selected shapes and workloads only. Full
+checkpoint loading, chat quality, throughput and full-model memory use
+require separate evidence.
 
-See the [hybrid TP2 test](hybrid-lab.md) for an integrated seeded slice with
-Mamba2, GQA and MoE on two GPUs, and [native TP2](tp_native.md) for the
-two-rank serving path that uses this fixture. The [Qwen3-0.6B worker](device.md#qwen3-06b-on-linux)
-and [split serving tests](disagg.md) have separate real-checkpoint results.
+See [TP2](tp_native.md) for the synthetic [hybrid slice](hybrid-lab.md)
+and [Qwen3-0.6B](device.md#qwen3-06b-on-linux) for real checkpoint support.
 
-Use a fresh output directory and the checked Linux binaries alongside their
-matching verdicts. Build `ranks`, `delta` and `dsa` with the [protocol build](build.md#local-build)
-and set `RANKS`, `DELTA` and `DSA` to their executable paths. The MoE and EP
-modes use the [rank controller](ranks.md). Those two modes and `mla-split`
-use two L4s. The other commands use one. All use SGLang 0.5.6.post2,
-Torch 2.9.1 and FlashInfer 0.5.3 on the worker.
+## Run the probes
+
+Use the [checked Linux binaries](build.md#local-build) alongside their
+matching verdicts. Set `BINARY` to the scheduler, `RANKS`, `DELTA` and
+`DSA` to the matching controllers and `DEVICE` to the
+[Linux release executor](device.md#qwen3-06b-on-linux).
+The following Modal commands consume one L4 each, except MoE and EP,
+which require two. Choose a new output directory for each run.
 
 ```sh
-modal run tools/validate.py --mode mla-projected --binary "$BINARY" --out results/proj
-modal run tools/validate.py --mode gqa --binary "$BINARY" --out results/gqa
-modal run tools/validate.py --mode fp8 --binary "$BINARY" --out results/fp8
-modal run tools/validate.py --mode moe --binary "$BINARY" --controller "$RANKS" --out results/moe
-modal run tools/validate.py --mode ep --binary "$BINARY" --controller "$RANKS" --out results/ep
-modal run tools/validate.py --mode mla-tier --binary "$BINARY" --out results/mla-tier
-modal run tools/validate.py --mode mla-split --binary "$BINARY" --out results/mla-split
-modal run tools/validate.py --mode delta --binary "$BINARY" --controller "$DELTA" --out results/delta
-modal run tools/validate.py --mode dsa --binary "$BINARY" --controller "$DSA" --out results/dsa
+modal run tools/validate.py --mode mla-projected --binary "$BINARY" --executor "$DEVICE" --out results/proj
+modal run tools/validate.py --mode gqa --binary "$BINARY" --executor "$DEVICE" --out results/gqa
+modal run tools/validate.py --mode fp8 --binary "$BINARY" --executor "$DEVICE" --out results/fp8
+modal run tools/validate.py --mode moe --binary "$BINARY" --executor "$DEVICE" --controller "$RANKS" --out results/moe
+modal run tools/validate.py --mode ep --binary "$BINARY" --executor "$DEVICE" --controller "$RANKS" --out results/ep
+modal run tools/validate.py --mode mla-tier --binary "$BINARY" --executor "$DEVICE" --out results/mla-tier
+modal run tools/validate.py --mode delta --binary "$BINARY" --executor "$DEVICE" --controller "$DELTA" --out results/delta
+modal run tools/validate.py --mode dsa --binary "$BINARY" --executor "$DEVICE" --controller "$DSA" --out results/dsa
 ```
 
-Keep `inputs.json`, `receipt.json` and the test reports together. A kernel
-claim needs the matching launch checks in the fixture's report. The reports
-below identify which operators and shapes each run observed.
+Keep `inputs.json`, `receipt.json` and the test reports together.
+All named L4 runs and kernel traces below are **historical**. They used
+the earlier Python model fixtures. Their launch counts, kernel families,
+numerical errors and completion records do not validate the Rust probes.
 
 ## Projected MLA
 
@@ -44,7 +45,8 @@ below identify which operators and shapes each run observed.
 | [Original Kimi K2 Instruct](https://huggingface.co/moonshotai/Kimi-K2-Instruct/blob/22bf139598edbbbcd9226c6ea392200d4b53f4b6/config.json) | 7168 / 64 / 1536 | 128 / 128 | 50000 | 32, 1 / 1 | 131072 |
 | [GLM-4.7-Flash](https://huggingface.co/zai-org/GLM-4.7-Flash/blob/75fce703a93da3705c4cf8d3caadbac1d1072c78/config.json) | 2048 / 20 / 768 | 192 / 256 | 1000000 | None | 202752 |
 
-The [production-width projections](../serving/mla.py) extend the
+The [projection test](../tests/mla_projected.py) uses the executor's
+`--probe packed` path and extends the
 [paged MLA test](mla.md). Each token carries 512 latent coordinates and
 64 rotary coordinates in adjacent complex pairs. DeepSeek and Kimi use
 the 4096-position YaRN convention with both magnitude coefficients set to
@@ -52,8 +54,8 @@ one. GLM follows [SGLang's projection norms](https://github.com/sgl-project/sgla
 with epsilon 1e−5. The [Transformers 5.2.0 implementation](https://github.com/huggingface/transformers/blob/v5.2.0/src/transformers/models/glm4_moe_lite/modeling_glm4_moe_lite.py#L229-L239)
 uses a different default for those two norms.
 
-The [FP32 oracle](../tests/mla_projected.py) reconstructs the original
-unabsorbed attention. It checks rotation separately at positions 0, 4095,
+The earlier FP32 oracle reconstructed unabsorbed attention and checked
+rotation separately at positions 0, 4095,
 4096, 4097 and the final supported position. Long-context attention is
 untested. In `splitBlocks1`, each preset ran ten FA2 plans and reused 416
 tokens including a decode-filled page and two forks. Worst output relative
@@ -66,9 +68,19 @@ The combined job failed in a separate GQA trace.
 The [copy test](../tests/mla_copy.py) uses the V3 profile and packs one
 layer's 512 latent and 64 rotary coordinates into a single BF16 plane.
 One 16-token page occupies 18,432 bytes. Both halves share the operation
-ticket, stream completion and page lifetime. The adapter checks tensor
-shape, device, contiguity and dtype. It trusts both pools to use the same
+ticket, stream completion and page lifetime. Both pools must use the same
 projection weights, rotary convention and logical model.
+
+Use the local two-GPU command for the split copy test. It needs PyTorch
+and safetensors for the test harness, plus an executor built with
+`--features nixl` and the [NIXL runtime](../native/transfer/README.md)
+with CUDA-aware UCX. The default Modal image lacks that setup.
+
+```sh
+mkdir -p results
+.venv/bin/python -B -m tests.mla_copy --binary "$BINARY" --worker "$DEVICE" \
+    --mode split --out results/mla-split.json
+```
 
 On L4, `copyTier3` spilled 22 pages and restored 19 after clearing GPU
 residency. On two L4s, `copySplit3` transferred a page completed on the
@@ -82,7 +94,10 @@ The kernel launch sample is from warmup only.
 ## Gated DeltaNet and full attention
 
 The [Qwen3.5-0.8B text configuration](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/config.json)
-supplies the dimensions for [five seeded layers](../serving/delta.py).
+supplies the dimensions for [five seeded layers](../tests/delta.py).
+The `--probe linear` path uses the same sequential update rule for
+prefill and decode. The test exercises per-ticket snapshots and guarded
+reuse on append and fork.
 Three gated delta layers lead into full attention and another delta layer.
 The test keeps 16 linear heads of width 128, a 6,144-channel convolution,
 FP32 recurrent matrices, gated 8Q/2KV attention of width 256 with 64 rotary
@@ -107,7 +122,7 @@ the full checkpoint untested.
 
 ## Sparse attention index selection
 
-The [indexer](../serving/dsa.py) exercises the
+The `--probe packed` indexer exercises the
 [DeepSeek-V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/config.json),
 [GLM-5](https://huggingface.co/zai-org/GLM-5/blob/c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2/config.json)
 and [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2/blob/cf457fa734ab149ffef225f80893eb38c6ff5cdc/config.json)
@@ -124,9 +139,9 @@ resolved 2,048 choices, covering 18,432 slot checks. GLM-5.2 allowed
 layers 3–5 to reuse the layer-2 selection and rejected layer 6. The other
 two profiles rejected layer 3.
 
-This is a PyTorch CUDA reference for index selection. The DeepSeek case
-stores E4M3 codes with separate scales and computes scores in FP32 after
-dequantization. The trace covers those reference launches. Production sparse
+That run used a PyTorch CUDA reference for index selection. The DeepSeek
+case stored E4M3 codes with separate scales and computed scores in FP32
+after dequantization. The trace covers those reference launches. Production sparse
 kernels, value aggregation, packed FP8 storage, other layers and distributed
 execution are outside the test. The driver supplies synthetic page lifetimes.
 The proof checks eligibility and slot resolution on supplied metadata.
@@ -141,13 +156,13 @@ It does not prove numerical top-k or atomicity with a subsequent GPU read.
 | [MiniMax-M2.5](https://huggingface.co/MiniMaxAI/MiniMax-M2.5/blob/36f171c15db66576b4b40a4011eb77fe9ac770c2/config.json) | 3072 | 48 / 8 | Q width 6144 and K width 1024 separately | 64 / 5M | none |
 | [GLM-4.7](https://huggingface.co/zai-org/GLM-4.7/blob/602d01efcdd332c5238ca4bcede555defbe83eb7/config.json) | 5120 | 96 / 8 | per head | 64 / 1M | QKV only |
 
-The [worker](../serving/gqa.py) uses BF16 projections throughout,
+The `--probe linear` path uses BF16 projections throughout,
 including MiniMax where the checkpoint uses FP8. Heads are 128 wide.
 [MiniMax](https://huggingface.co/MiniMaxAI/MiniMax-M2.5/blob/36f171c15db66576b4b40a4011eb77fe9ac770c2/modeling_minimax_m2.py#L191-L289)
 normalizes the entire Q and K projections separately. A future sharded
 implementation must combine the squared norms across ranks.
 The [test](../tests/gqa.py) compares the cached values, keys, attention
-and output to dense FP32 recomputation. It compares the FA2 grid and
+and output to dense FP32 recomputation. The older fixture compared the FA2 grid and
 block to the [selected FlashInfer plan](https://github.com/flashinfer-ai/flashinfer/blob/v0.5.3/include/flashinfer/attention/prefill.cuh#L2391-L2410).
 
 The first two per-forward captures missed required launches in the second
@@ -171,13 +186,15 @@ these markers.
 | v3_moe_bf16 | 7168 | 256 × 2048, 8 | 1024 | Shared 2048 |
 | policy_probe | 2048 | 128 × 768, 8 | 384 | Artificial grouped softmax without renormalization |
 
-[Each rank](../serving/moe.py) holds half of every expert's inner width.
+The [MoE test](../tests/moe_lab.py) runs `--probe experts` in one executor
+process with two local CUDA devices and NCCL. Each rank holds half of
+every expert's inner width.
 The router supports softmax or sigmoid scores and optional group pruning.
-Correction affects eligibility only. The test covers a group that needs
-the correction to qualify, and a second case where maximum and top-two
-sum select different groups. A [separate router](../tests/moe_lab.py)
-uses FP64 logits and sorting. The output reference rebuilds unsharded
-experts one at a time in FP32 from the same seeded BF16 samples.
+Correction affects eligibility only. The test compares the results with
+unsharded FP32 recomputation. The original routing checks included a
+group that needed the correction to qualify and a case where maximum
+and top-two sum selected different groups. The reference used FP64 logits
+and sorting to verify routing.
 
 In `splitMoe2`, each rank recorded 36 plans, six cancelled after enqueue,
 60 fused expert kernels and 36 NCCL sums. Both rank reports agreed on
@@ -197,7 +214,7 @@ message from a different plan cannot advance this one. The original TP
 mode keeps its own protocol. Run [the CPU replay](../protocols/ranks/replay_ep.py)
 against the same controller with one binary path argument.
 
-The [adapter](../serving/ep.py) uses Gloo for metadata and NCCL for
+The `--probe experts` path uses NCCL across two local devices for
 activation exchange. Counts alone cannot establish correct packing.
 The [test](../tests/ep_lab.py) checks row identities and compares per-slot
 and combined values to unsharded FP32 computation. In `splitEp1`,
@@ -214,14 +231,15 @@ terminating GPU work and collectives. A timeout cannot release a page.
 
 ## Blockwise FP8
 
-The [FP8 worker](../serving/fp8.py) runs the dense V3 MLP at TP1.
+The `--probe fp8` path runs the dense V3 MLP at TP1 on SM89 or newer
+using NVRTC, FP8 matrix instructions and BF16 inputs and outputs.
 It packs gate and up into 36,864 × 7,168 and projects down with
 7,168 × 18,432. Each E4M3FN block of 128 × 128 has one positive FP32
 dequantization multiplier. Activations use 128-value groups per row.
 The [reference](../tests/fp8.py) keeps independent copies of the supplied
 weights and scales and expands them before the FP32 GEMMs.
 
-On L4, `splitFP8B` covered 128 and 15 prefill rows and one decode row.
+In the earlier Triton implementation on L4, `splitFP8B` covered 128 and 15 prefill rows and one decode row.
 All six [Triton GEMMs](https://github.com/sgl-project/sglang/blob/5c8bd8b51b53b9b39eb1edec582ee43b21002106/python/sglang/srt/layers/quantization/fp8_kernel.py#L745-L766)
 and six activation quantizers matched the expected launch geometry.
 The six compiled specializations contained E4M3 × E4M3 MMA with FP32

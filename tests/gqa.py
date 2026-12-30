@@ -1,20 +1,56 @@
-"""Production-width synthetic attention blocks, FA2 execution and Rattle-owned pages."""
+"""Rattle GQA replay with independent dense PyTorch comparisons."""
 
 import argparse
 import json
-import tempfile
-from contextlib import closing
-from dataclasses import asdict
-from importlib.metadata import version
+import math
+import subprocess
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
-from torch.profiler import ProfilerActivity, profile
 
-from serving.driver import Driver, Row
-from serving.gqa import DTYPE, HEAD_DIM, Geometry, PagedGQA, Weights
+from tests.executor import executor_path
+from tests.fixtures.driver import Driver
 from tests.gpu_checks import gpu_report, require
+
+DTYPE = torch.bfloat16
+HEAD_DIM = 128
+
+
+@dataclass(frozen=True)
+class Geometry:
+    hidden: int
+    heads: int
+    kv_heads: int
+    qk_norm: Literal["per_head", "per_layer"]
+    rotary_dim: int
+    theta: float
+    eps: float
+    max_context: int
+    qkv_bias: bool = False
+
+    def __post_init__(self):
+        if min(self.hidden, self.kv_heads, self.heads, self.max_context) <= 0:
+            raise ValueError("empty GQA dimension")
+        if self.heads % self.kv_heads or self.rotary_dim not in (64, 128):
+            raise ValueError("invalid GQA group or rotary width")
+        if self.qk_norm not in ("per_head", "per_layer"):
+            raise ValueError("invalid QK normalization axis")
+        if not all(math.isfinite(x) and x > 0 for x in (self.theta, self.eps)):
+            raise ValueError("invalid RoPE base or RMS epsilon")
+
+
+@dataclass(frozen=True)
+class Weights:
+    qkv: torch.Tensor
+    out: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    bias: torch.Tensor | None = None
+
 
 PAGES, PAGE, CHUNK, SEED = 32, 16, 128, 20261226
 MAX_ERROR = 0.025
@@ -103,98 +139,74 @@ def compare(name, actual, expected):
     return {"max_row_rel_l2": worst, "max_abs": diff.abs().max().item()}
 
 
-def trace(prof, report):
-    with tempfile.TemporaryDirectory() as directory:
-        dest = Path(directory) / "trace.json"
-        prof.export_chrome_trace(str(dest))
-        events = json.loads(dest.read_text())["traceEvents"]
-    # GPU-side delimiters keep the reference and setup launches out of each forward.
-    # Never assign a partial range to a different step if any delimiter was dropped.
-    gpu = sorted((e for e in events if e.get("cat") == "kernel"), key=lambda e: e["ts"])
-    marks = [i for i, e in enumerate(gpu) if "::spin_kernel(" in e["name"]]
-    steps = [s for run in report["runs"] for s in run["steps"]]
-    report["trace"] = {"sessions": 1, "gpu_markers": len(marks), "kernels": len(gpu)}
-    require(len(marks) == 2 * len(steps), f"got {len(marks)} GPU markers for {len(steps)} steps")
-    for step, start, end in zip(steps, marks[::2], marks[1::2], strict=True):
-        step["kernels"] = [
-            {"name": e["name"], "grid": e["args"].get("grid"), "block": e["args"].get("block")}
-            for e in gpu[start + 1:end]
-        ]
-    for run in report["runs"]:
-        for step in run["steps"]:
-            check_launches(run["geometry"]["qk_norm"], step)
-        run["passed"] = True
+@contextmanager
+def native_probe(executor, name, tensors):
+    """One fixture, then each scheduler plan. No cache tensors go back to Rust."""
+    cmd = [str(executor_path(executor)), "--probe", "linear"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        proc.stdin.write((json.dumps({"model": name}) + "\n").encode())
+        for key, tensor in tensors:
+            dtype = torch.float32 if key.endswith((".log_a", ".bias")) else DTYPE
+            require(tensor.dtype == dtype, f"bad {key} fixture dtype")
+            header = [key, list(tensor.shape), tensor.element_size()]
+            proc.stdin.write((json.dumps(header) + "\n").encode())
+            data = tensor.contiguous().view(torch.uint8).cpu().numpy()
+            proc.stdin.write(memoryview(data).cast("B"))
+            del data
+        proc.stdin.flush()
+        yield proc
+        proc.stdin.close()
+        require(proc.wait(timeout=30) == 0, f"linear probe exited {proc.returncode}")
 
 
-def check_launches(qk_norm, step):
-    kernels = step["kernels"]
-    attention = [e for e in kernels if "BatchPrefillWithPagedKVCacheKernel" in e["name"]]
-    require(len(attention) == 1, f"expected one paged FA2 kernel, got {len(attention)}")
-    require(all(attention[0][k] == v for k, v in step["expected_fa2"].items()),
-            "paged FA2 launch differs from planned geometry")
-    norm = "QKRMSNormKernel" if qk_norm == "per_head" else "RMSNormKernel"
-    require(sum(f"::{norm}" in e["name"] for e in kernels) == 2, f"missing two {norm} launches")
-    require(any("rope" in e["name"].lower() or "rotary" in e["name"].lower() for e in kernels),
-            "missing rotary kernel")
+def identity(tokens, pages):
+    return tuple(tokens), tuple(pages[:(len(tokens) + PAGE - 1) // PAGE])
 
 
-def execute(layer, inputs, rows, histories, step):
-    ids = [token for row in rows for token in row.tokens]
-    hidden = inputs[ids]
-    before = layer.cache.clone()
-    unchanged = torch.ones(PAGES, PAGE, dtype=torch.bool, device="cuda")
-    torch.cuda.synchronize()
-    torch.cuda._sleep(1)
-    output, ctx = layer.forward(rows, hidden)
-    torch.cuda._sleep(1)
-    torch.cuda.synchronize()
-    # FlashInfer v0.5.3 PrefillPlanInfo::ToVector and BatchPrefillWithPagedKVCacheDispatched.
-    plan = layer.attention._plan_info
-    require(len(plan) == 15, "unrecognized FA2 plan")
-    step["expected_fa2"] = {
-        "grid": [int(plan[0]), 1, layer.cfg.kv_heads],
-        "block": [32, 4, 1] if int(plan[3]) > 16 else [32, 1, 4],
-    }
-    offset, results = 0, []
-    step["errors"] = []
+def probe_batch(proc, rows, histories, tickets, shapes):
+    requests = []
     for row in rows:
-        history, count = histories[row.rid], len(row.tokens)
-        ref, ref_ctx, k, v = dense(layer.cfg, layer.weights, inputs[history], count)
-        end = offset + count
-        # Read each logical page independently of the kernel's slot calculation.
-        keys, values = layer.cache[:, row.pages].flatten(1, 2)[:, :len(history)]
-        step["errors"].append({
-            "out": compare("output", output[offset:end], ref),
-            "context": compare("attention", ctx[offset:end], ref_ctx),
-            "keys": compare("keys", keys, k), "values": compare("values", values, v),
-        })
-        for p in range(row.start, len(history)):
+        prefix = histories[row.rid][:row.start]
+        prior = tickets[identity(prefix, row.pages)] if prefix else 0
+        requests.append(dict(asdict(row), prefix=prefix, prior=prior))
+    proc.stdin.write((json.dumps(requests) + "\n").encode())
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    require(line, f"linear probe closed its output ({proc.poll()})")
+    reply = json.loads(line)
+    require(len(reply["ids"]) == len(rows), "incomplete predictions")
+    outputs = {}
+    for key, size in reply["tensors"]:
+        require(key in shapes and key not in outputs, f"unexpected {key}")
+        dtype = torch.float32 if key.endswith(".state") else DTYPE
+        host = torch.empty(shapes[key], dtype=dtype, device="cpu")
+        require(size == host.nbytes, f"wrong {key} size")
+        dst = memoryview(host.view(torch.uint8).numpy()).cast("B")
+        require(proc.stdout.readinto(dst) == size, f"truncated {key} readback")
+        outputs[key] = host.cuda()
+    require(outputs.keys() == shapes.keys(), "incomplete diagnostic tensors")
+    for row in rows:
+        tickets[identity(histories[row.rid], row.pages)] = row.ticket
+    return reply["ids"], outputs
+
+
+def check_cache(rows, before, current):
+    unchanged = torch.ones(current.shape[1:3], dtype=torch.bool, device=current.device)
+    for row in rows:
+        for p in range(row.start, row.start + len(row.tokens)):
             unchanged[row.pages[p // PAGE], p % PAGE] = False
-        # Proxy tokens exercise the real scheduler without an LM head.
-        results.append(256 + int(output[end - 1, :256].argmax()))
-        offset = end
-    torch.testing.assert_close(layer.cache[:, unchanged], before[:, unchanged],
+    torch.testing.assert_close(current[:, unchanged], before[:, unchanged],
                                rtol=0, atol=0, equal_nan=True)
-    torch.cuda.synchronize()
-    return results
 
 
-def exercise(driver, cfg, report):
-    inputs, weights = fixtures(cfg)
-    layer = PagedGQA(cfg, weights, PAGES, PAGE)
-    layer.cache.fill_(torch.nan)
-    alias = [Row(1, 1, 0, [0], [1]), Row(2, 2, 0, [0], [2])]
-    try:
-        layer.forward(alias, inputs[:2])
-    except ValueError as exc:
-        require("aliased writable" in str(exc), f"unexpected rejection {exc}")
-    else:
-        raise AssertionError("accepted shared writable GQA page")
-    require(layer.cache.isnan().all().item(), "page write before alias rejection")
+def exercise(driver, proc, cfg, inputs, weights, report):
+    cache_shape = (2, PAGES, PAGE, cfg.kv_heads, HEAD_DIM)
+    cache = inputs.new_full(cache_shape, torch.nan)
+    tickets = {}
     ticket = 0
 
     def wave(label, prompts, prefix_pages):
-        nonlocal ticket
+        nonlocal ticket, cache
         hit = len(prefix_pages) * PAGE
         history = {rid: prompt[:hit] for rid, prompt in prompts.items()}
         for rid, prompt in prompts.items():
@@ -219,7 +231,28 @@ def exercise(driver, cfg, report):
             step = {"wave": label, "phase": "prefill" if index < prefill else "decode",
                     "rows": [asdict(r) for r in rows]}
             report["steps"].append(step)
-            tokens = execute(layer, inputs, rows, history, step)
+            n = sum(len(r.tokens) for r in rows)
+            shapes = {"cache": cache_shape, "context": (n, cfg.heads, HEAD_DIM),
+                      "output": (n, cfg.hidden)}
+            tokens, values = probe_batch(proc, rows, history, tickets, shapes)
+            check_cache(rows, cache, values["cache"])
+            cache = values["cache"]
+            step["errors"] = []
+            offset = 0
+            for row, token in zip(rows, tokens, strict=True):
+                ids, count = history[row.rid], len(row.tokens)
+                ref, ref_ctx, k, v = dense(cfg, weights, inputs[ids], count)
+                end = offset + count
+                # Read each logical page independently of the kernel's slot calculation.
+                keys, vals = cache[:, row.pages].flatten(1, 2)[:, :len(ids)]
+                step["errors"].append({
+                    "out": compare("output", values["output"][offset:end], ref),
+                    "context": compare("attention", values["context"][offset:end], ref_ctx),
+                    "keys": compare("keys", keys, k), "values": compare("values", vals, v),
+                })
+                proxy = 256 + int(values["output"][end - 1, :256].argmax())
+                require(token == proxy, "wrong proxy prediction")
+                offset = end
             step["proxy_ids"] = tokens
             for event, token in zip(driver.complete(rows, tokens), tokens, strict=True):
                 require(event.token == (None if index < prefill - 1 else token), "wrong publication")
@@ -230,8 +263,7 @@ def exercise(driver, cfg, report):
     prefix = list(range(CHUNK))
     histories, cold = wave("cold", {1: list(range(158))}, [])
     # The last page includes two KV slots filled during decode.
-    _, resumed = wave("resume", {2: histories[1] + [229, 230]}, cold[0].pages)
-    layer.cache[:, resumed[0].pages[-1]].fill_(torch.nan)
+    wave("resume", {2: histories[1] + [229, 230]}, cold[0].pages)
     wave("fork", {3: prefix + list(range(160, 179)), 4: prefix + list(range(192, 223))},
          cold[0].pages[:CHUNK // PAGE])
     report["scheduler"] = stats = driver.stats()
@@ -244,35 +276,37 @@ def exercise(driver, cfg, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./sgl")
+    parser.add_argument("--executor")
     parser.add_argument("--out", type=Path, default=Path("results/gqa.json"))
     parser.add_argument("--model", choices=MODELS, action="append")
     args = parser.parse_args()
     report = {
         "passed": False, "seed": SEED, "torch": torch.__version__, "cuda": torch.version.cuda,
-        "flashinfer": version("flashinfer-python"), "backend": "fa2", "runs": [],
+        "backend": "sgl-executor --probe linear", "runs": [],
         "scope": "One synthetic TP1 BF16 attention block per geometry. Proxy IDs. No FP8 or LM.",
         "head_dim": HEAD_DIM, "pages": PAGES, "page_size": PAGE, "chunk": CHUNK,
         "max_row_rel_l2": MAX_ERROR,
     }
     with gpu_report(args.out, report):
-        require(HEAD_DIM == 128 and DTYPE == torch.bfloat16, "unexpected attention geometry")
-        require(report["flashinfer"].split("+")[0] == "0.5.3", "requires FlashInfer 0.5.3")
         require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
         report["gpu"] = torch.cuda.get_device_name()
         report["capability"] = torch.cuda.get_device_capability()
         torch.backends.cuda.matmul.allow_tf32 = False
-        # Reopening Kineto per step can silently lose early GPU events (pytorch/pytorch#192021).
-        # Start before fixture allocation so no measured forward straddles the capture edge.
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            for name in args.model or MODELS:
-                revision, cfg = MODELS[name]
-                check_config(name, cfg)
-                torch.manual_seed(SEED)
-                run = {"name": name, "revision": revision, "geometry": asdict(cfg), "steps": []}
-                report["runs"].append(run)
-                with closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
-                    exercise(driver, cfg, run)
-        trace(prof, report)
+        for name in args.model or MODELS:
+            revision, cfg = MODELS[name]
+            check_config(name, cfg)
+            torch.manual_seed(SEED)
+            run = {"name": name, "revision": revision, "geometry": asdict(cfg), "steps": []}
+            report["runs"].append(run)
+            inputs, w = fixtures(cfg)
+            tensors = [("embedding", inputs), ("qkv", w.qkv), ("out", w.out),
+                       ("q_norm", w.q_norm), ("k_norm", w.k_norm)]
+            if w.bias is not None:
+                tensors.append(("bias", w.bias))
+            with native_probe(args.executor, name, tensors) as proc, \
+                    closing(Driver(args.binary, PAGES, PAGE, 2, CHUNK)) as driver:
+                exercise(driver, proc, cfg, inputs, w, run)
+            run["passed"] = True
 
 
 if __name__ == "__main__":

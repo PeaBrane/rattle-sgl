@@ -1,4 +1,4 @@
-"""Deterministic speculative device faults plus a real loopback worker run."""
+"""Exercise SPC1 fault handling and cancellation with the Rust CPU mock."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -7,103 +7,157 @@ import json
 from pathlib import Path
 import socket
 import struct
-import sys
-from unittest.mock import patch
 
-from serving import spec_device
-from serving.compute_worker import CONFIG, COUNT, ProtocolError, _read_batch, _read_exact
-from serving.driver import Mock, Row
-from serving.spec_device import GRANT, MAGIC, REPLY, Worker
 from tests import reactor as http
+from tests.executor import executor_command
+from tests.wire import CONFIG, COUNT, ROW, _read_batch, _read_exact
 from tests.reactor import check_events
-from tests.reactor_worker import child, reference, sample
+from tests.reactor_worker import child, sample
 
 
-class Device:
-    """Hold a real mock worker's replies, observing physical KV before each ack."""
+HEADER = CONFIG.pack(0x53504331, 256, 16, 8)
+GRANT = struct.Struct("<QQQII")
+REPLY = struct.Struct("<QQQ6I")
 
-    def __init__(self, link, stream):
+
+@contextmanager
+def spec_link(worker):
+    with child(*executor_command("mock", "spec", worker=worker)) as proc:
+        port = http.listen_port(proc.stdout, b"DEVICE")
+        with socket.create_connection((http.HOST, port), timeout=http.TIMEOUT) as link:
+            with link.makefile("rb") as replies:
+                yield link, replies
+
+
+class Relay:
+    """Relay the exact host bytes to Rust and let the test hold or replace replies."""
+
+    def __init__(self, link, stream, executor, replies):
         self.link, self.stream = link, stream
-        assert CONFIG.unpack(self.read(CONFIG)) == (MAGIC, 256, 16, 8)
-        self.model = Mock(256, 16)
-        self.worker = Worker(self.model, lambda: None)
-        link.sendall(b"SPC1")
+        self.executor, self.replies = executor, replies
+        self.frame = bytearray()
+        assert self.read(CONFIG.size) == HEADER
+        ready = self.exchange(4)
+        assert ready == b"SPC1"
+        self.send(ready)
 
-    def read(self, layout):
-        return _read_exact(self.stream, layout.size)
+    def read(self, size):
+        data = _read_exact(self.stream, size)
+        self.frame.extend(data)
+        return data
+
+    def exchange(self, size):
+        self.executor.sendall(self.frame)
+        self.frame.clear()
+        return _read_exact(self.replies, size)
 
     def batch(self):
-        count, = COUNT.unpack(self.read(COUNT))
+        count, = COUNT.unpack(self.read(COUNT.size))
         assert 1 <= count <= 8
-        widths = struct.unpack(f"<{count}I", _read_exact(self.stream, count * 4))
-        rows = _read_batch(self.stream, count, 256, 16)
-        replies = REPLY.iter_unpack(self.worker.forward(rows, widths))
-        return {row.rid: (row, n, reply) for row, n, reply in zip(rows, widths, replies, strict=True)}
+        widths = struct.unpack(f"<{count}I", self.read(count * COUNT.size))
+        rows = _read_batch(self, count, 256, 16)
+        replies = REPLY.iter_unpack(self.exchange(count * REPLY.size))
+        batch = {}
+        for row, width, reply in zip(rows, widths, replies, strict=True):
+            assert reply[:4] == (row.rid, row.ticket, 0, width + 1)
+            assert not any(reply[5 + width:])
+            batch[row.rid] = row, width, reply
+        return batch
 
-    def grant(self, row, start):
-        assert COUNT.unpack(self.read(COUNT)) == (0,)
-        rid, ticket, grant, clear, end = GRANT.unpack(self.read(GRANT))
-        assert (rid, ticket, clear, end) == (row.rid, row.ticket, start, row.start + len(row.tokens))
-        assert grant > ticket
-        reply = self.worker.grant(rid, ticket, grant, clear, end)
-        for pos in range(start, end):
-            assert self.model.kv[row.pages[pos // 16]][pos % 16] == 0
+    def grant(self, row, start=None):
+        assert COUNT.unpack(self.read(COUNT.size)) == (0,)
+        rid, ticket, grant, clear, end = GRANT.unpack(self.read(GRANT.size))
+        assert (rid, ticket, end) == (row.rid, row.ticket, row.start + len(row.tokens))
+        assert grant > ticket and (start is None or clear == start)
+        reply = self.exchange(REPLY.size)
+        assert REPLY.unpack(reply) == (rid, ticket, grant, 1, clear, end, 0, 0, 0)
         return reply
 
     def send(self, *frames):
         self.link.sendall(b"".join(frames))
 
 
-def worker_fences():
-    model = Mock(4, 16)
-    sync = []
-    worker = Worker(model, lambda: sync.append(True))
-    row = Row(10, 1, 0, [3], [7, 8, 9, 10])
-    worker.forward([row], (2,))
-    assert len(sync) == 1 and all(model.kv[3][:4])
+def worker_fences(worker):
+    # Read a physical mock slot through the next causal prediction. Probe in
+    # descending order because each probe overwrites its own destination.
+    tokens = [7, 8, 9, 10]
+    for wide in (False, True):
+        with spec_link(worker) as (link, replies):
+            link.sendall(HEADER)
+            assert _read_exact(replies, 4) == b"SPC1"
+            link.sendall(struct.pack("<II", 1, 2) + ROW.pack(10, 1, 0, 1, 4)
+                         + struct.pack("<5I", 3, *tokens))
+            actual = REPLY.unpack(_read_exact(replies, REPLY.size))
+            predictions = [http.expected_tokens(tokens[:i], 1)[0] for i in (2, 3, 4)]
+            assert actual == (10, 1, 0, 3, *predictions, 0, 0)
+            for grant, start in enumerate((3, 0) if wide else (3,), 2):
+                link.sendall(COUNT.pack(0) + GRANT.pack(10, 1, grant, start, 4))
+                ack = REPLY.unpack(_read_exact(replies, REPLY.size))
+                assert ack == (10, 1, grant, 1, start, 4, 0, 0, 0)
+            for ticket, pos in enumerate(range(4, 0, -1), 4):
+                link.sendall(struct.pack("<II", 1, 0) + ROW.pack(11, ticket, pos, 1, 1)
+                             + struct.pack("<II", 3, 0))
+                kept, = http.expected_tokens(tokens[:pos] + [0], 1)
+                assert kept != 97  # A zero slot followed by token zero predicts 97.
+                expected = 97 if wide or pos == 4 else kept
+                reply = REPLY.unpack(_read_exact(replies, REPLY.size))
+                assert reply == (11, ticket, 0, 1, expected, 0, 0, 0, 0), (wide, pos, reply)
 
-    def refuse(operation, *args):
-        before = [page.copy() for page in model.kv]
-        try:
-            operation(*args)
-        except ProtocolError:
-            assert model.kv == before
-            return
-        raise AssertionError("unsafe worker operation accepted")
 
-    refuse(worker.forward, [Row(11, 2, 0, [3], [1])], (0,))
-    refuse(worker.grant, 10, 1, 1, 2, 4)
-    refuse(worker.grant, 11, 1, 2, 2, 4)
-    refuse(worker.grant, 10, 1, 2, 1, 4)
-    refuse(worker.grant, 10, 1, 2, 3, 5)
-    worker.grant(10, 1, 2, 3, 4)
-    assert len(sync) == 2 and all(model.kv[3][:3]) and model.kv[3][3] == 0
-    refuse(worker.grant, 10, 1, 3, 2, 4)
-    worker.grant(10, 1, 3, 0, 4)
-    assert len(sync) == 3 and not any(model.kv[3])
-    worker.forward([Row(11, 4, 0, [3], [1])], (0,))
-    refuse(worker.grant, 10, 1, 5, 0, 4)
+def reject_invalid(worker):
+    launch = struct.pack("<II", 1, 2) + ROW.pack(10, 1, 0, 1, 4) + struct.pack("<5I", 3, 7, 8, 9, 10)
+    oversized = struct.pack("<II", 1, 5) + ROW.pack(10, 1, 0, 1, 6) + struct.pack("<7I", 3, *range(6))
+    narrow = COUNT.pack(0) + GRANT.pack(10, 1, 2, 3, 4)
+    wide = COUNT.pack(0) + GRANT.pack(10, 1, 3, 0, 4)
+    later = struct.pack("<II", 1, 0) + ROW.pack(11, 4, 0, 1, 1) + struct.pack("<II", 3, 1)
+    for valid, invalid, reason in (
+        ([], oversized, b"invalid speculative extent"),
+        ([], struct.pack("<II", 1, 4) + launch[8:], b"invalid speculative extent"),
+        ([launch], launch, b"missing speculative cleanup"),
+        ([launch], COUNT.pack(0) + GRANT.pack(10, 1, 1, 2, 4), b"stale speculative grant"),
+        ([launch], COUNT.pack(0) + GRANT.pack(11, 1, 2, 2, 4), b"unknown speculative launch"),
+        ([launch], COUNT.pack(0) + GRANT.pack(10, 1, 2, 1, 4), b"invalid speculative cleanup"),
+        ([launch], COUNT.pack(0) + GRANT.pack(10, 1, 2, 3, 5), b"invalid speculative cleanup"),
+        ([launch, narrow], COUNT.pack(0) + GRANT.pack(10, 1, 3, 2, 4), b"invalid speculative rollback"),
+        ([launch, narrow, wide, later], COUNT.pack(0) + GRANT.pack(10, 1, 5, 0, 4),
+         b"unknown speculative launch"),
+    ):
+        with ExitStack() as stack:
+            command = executor_command("mock", "spec", worker=worker)
+            proc = http.start_process(stack, *command, capture_stderr=True)
+            port = http.listen_port(proc.stdout, b"DEVICE")
+            link = stack.enter_context(socket.create_connection((http.HOST, port), timeout=http.TIMEOUT))
+            replies = stack.enter_context(link.makefile("rb"))
+            link.sendall(HEADER)
+            assert _read_exact(replies, 4) == b"SPC1"
+            for frame in valid:
+                link.sendall(frame)
+                _read_exact(replies, REPLY.size)
+            link.sendall(invalid)
+            assert replies.read(1) == b""
+            assert proc.wait(timeout=http.TIMEOUT) == 1
+            error = proc.stderr.read()
+            assert reason in error, error
 
 
 @contextmanager
-def fixture(binary):
-    with ExitStack() as stack:
+def fixture(binary, *flags, worker=None):
+    with spec_link(worker) as (executor, replies), ExitStack() as stack:
         listener = http.listener(stack, http.TIMEOUT)
         proc = stack.enter_context(child(
-            binary, "--serve-spec", "0", str(listener.getsockname()[1]), "--kv-events",
+            binary, "--serve-spec", "0", str(listener.getsockname()[1]), "--kv-events", *flags,
         ))
-        device = Device(*http.accept_lane(stack, listener, http.TIMEOUT))
+        device = Relay(*http.accept_lane(stack, listener, http.TIMEOUT), executor, replies)
         yield http.listen_port(proc.stdout), device
-        assert proc.wait(timeout=http.TIMEOUT) == 0
 
 
-def faults(binary):
+def faults(binary, worker):
     base = list(range(1000, 1016))
     prompts = {
         rid: base + (list(range(100 * rid, 100 * rid + 5)) * 3)[:14]
         for rid in range(2, 10)
     }
-    with fixture(binary) as (port, d), ExitStack() as stack:
+    with fixture(binary, worker=worker) as (port, d), ExitStack() as stack:
         # Warm one immutable shared page. Hold the ordinary row until all
         # eight clients are waiting, so the next batch is deterministic.
         with http.generate(port, 1, base + [70], 1) as first:
@@ -135,7 +189,7 @@ def faults(binary):
                REPLY.pack(2, a.ticket, 0, 5, 151936, *reply[5:]))
         assert http.wait_metrics(port, stale=5) == {**before, "stale": 5}
 
-        # Script the predictions only. The model has populated real mock
+        # Script only the predictions. The mock has already populated KV
         # pages for every pending and proposed token in the packed batch.
         def verify(rid, accepted, last):
             row, n, _ = batch[rid]
@@ -240,153 +294,81 @@ def pressure(port):
     return http.wait_metrics(port, **http.IDLE, terminals=26, stale=0, cancelled=0)
 
 
-def snapshot(model, row):
-    end = row.start + len(row.tokens)
-    if isinstance(model, Mock):
-        return [model.kv[row.pages[i // 16]][i % 16] for i in range(end)]
-
-    import torch
-
-    width = model.page_size
-    with torch.inference_mode():
-        slots = torch.tensor([row.pages[i // width] * width + i % width for i in range(end)],
-                             device="cuda")
-        tensors = [cache.flatten(0, 1).index_select(0, slots)
-                   for layer in model.layers for cache in layer.cache]
-        assert len(tensors) == 56
-        return torch.stack(tensors, dim=1).cpu()
-
-
-def clean(slots):
-    return not any(slots) if isinstance(slots, list) else slots.count_nonzero().item() == 0
+def single(port, device, rid, prompt, expected):
+    with http.generate(port, rid, prompt, len(expected)) as stream:
+        while True:
+            batch = device.batch()
+            assert list(batch) == [rid]
+            row, width, reply = batch[rid]
+            device.send(REPLY.pack(*reply))
+            end = row.start + len(row.tokens)
+            if width:
+                receipt = device.grant(row)
+                end = REPLY.unpack(receipt)[4]
+                device.send(receipt)
+            # A completed input span predicts one more (uncached) token.
+            if end + 1 >= len(prompt) + len(expected):
+                break
+        check_events(stream, rid, expected)
 
 
-def observe_worker(control):
-    def hold(**fields):
-        control.sendall(json.dumps(fields).encode() + b"\n")
-        assert control.recv(1) == b"+"
-
-    class Observed(Worker):
-        def forward(self, rows, widths):
-            replies = super().forward(rows, widths)
-            ids = [r.rid for r in rows]
-            if 30 in ids:
-                assert ids == [30] and widths == (0,)
-                hold(stage="barrier")
-            if 31 in ids:
-                assert ids == [31, 32] and widths[0] > 0 and widths[1] == 0
-                row, peer = rows
-                assert row.start == peer.start > 0
-                shared = row.start // 16
-                assert row.pages[:shared] == peer.pages[:shared]
-                assert set(row.pages[shared:]).isdisjoint(peer.pages)
-                self.before = snapshot(self.model, row)
-                assert not clean(self.before[row.start:])
-                self.width = widths[0]
-            return replies
-
-        def grant(self, rid, launch, grant, clear, end):
-            if rid != 31:
-                return super().grant(rid, launch, grant, clear, end)
-            item = self.staged[rid, launch]
-            row, previous = item.row, item.cleared
-            # Run the production scrub and its synchronization before
-            # inspecting tensors. Withhold only the already prepared reply.
-            reply = super().grant(rid, launch, grant, clear, end)
-            after = snapshot(self.model, row)
-            assert len(after) == end and clean(after[clear:])
-            if isinstance(after, list):
-                assert self.before[:clear] == after[:clear]
-            else:
-                assert self.before[:clear].equal(after[:clear])
-            if previous is None:
-                assert clear >= end - self.width > row.start
-                assert not clean(after[row.start:clear])
-            else:
-                assert previous > clear == row.start
-            hold(stage="narrow" if previous is None else "wide",
-                 launch=launch, grant=grant, base=row.start, clear=clear, end=end,
-                 draft=self.width, tensors=0 if isinstance(after, list) else after.shape[1])
-            return reply
-
-    control.settimeout(60)
-    with patch.object(spec_device, "Worker", Observed):
-        spec_device.main()
+def late_stop(binary, worker, prompt, expected):
+    with fixture(binary, worker=worker) as (port, device):
+        single(port, device, 1, prompt, expected)
+        single(port, device, 2, prompt, expected)
+        base = (len(prompt) - 1) // 16 * 16
+        trial = prompt[:base] + prompt[-15:]
+        with http.generate(port, 30, prompt, 1) as barrier:
+            _, width, reply = device.batch()[30]
+            assert width == 0
+            with (http.generate(port, 31, trial, 12) as stopped,
+                  http.generate(port, 32, prompt, 1) as peer):
+                http.wait_metrics(port, active=1, waiting=2, inflight=1)
+                device.send(REPLY.pack(*reply))
+                check_events(barrier, 30, expected[:1])
+                batch = device.batch()
+                assert list(batch) == [31, 32]
+                row, width, verify = batch[31]
+                other, ordinary, result = batch[32]
+                assert width > 0 and ordinary == 0 and row.start == other.start == base
+                shared = base // 16
+                assert row.pages[:shared] == other.pages[:shared]
+                assert set(row.pages[shared:]).isdisjoint(other.pages)
+                device.send(REPLY.pack(*verify), REPLY.pack(*result))
+                narrow = device.grant(row)
+                _, _, grant, _, clear, end, *_ = REPLY.unpack(narrow)
+                assert end >= base + 16 and end - width <= clear <= end
+                check_events(peer, 32, expected[:1])
+                held = http.wait_metrics(port, active=1, inflight=1, terminals=4)
+                assert held["pinned"] == (end + 15) // 16
+                cache = http.request_json(port, "GET", "/cache")
+                http.cancel(port, 31, stopped)
+                pins = dict(active=1, inflight=1, terminals=5, cancelled=1,
+                            pinned=held["pinned"], committed=held["committed"])
+                http.wait_metrics(port, **pins, spec_rescrubs=0)
+                device.send(narrow)
+                wide = device.grant(row, base)
+                assert REPLY.unpack(wide)[2] > grant and clear > base
+                http.wait_metrics(port, **pins, spec_rescrubs=1)
+                device.send(wide)
+        drained = http.wait_metrics(port, **http.IDLE, terminals=5, cancelled=1, stale=0)
+        assert http.request_json(port, "GET", "/cache") == cache
+        single(port, device, 33, prompt, expected)
+        final = http.wait_metrics(port, **http.IDLE, terminals=6, cancelled=1, stale=0)
+        assert final["hits"] - drained["hits"] == base
+        http.request_json(port, "POST", "/drain", status=202)
+        return dict(narrow=REPLY.unpack(narrow), wide=REPLY.unpack(wide), final=final)
 
 
-@contextmanager
-def device_process(model, observed):
-    if not observed:
-        with child(sys.executable, "-B", "-m", "serving.spec_device", "--model", model) as worker:
-            yield worker, None
-        return
-
-    parent, remote = socket.socketpair()
-    with parent, remote:
-        parent.settimeout(120)
-        fd = remote.fileno()
-        with child(sys.executable, "-B", "-m", "tests.spec_reactor", "--observe-worker", str(fd),
-                   "--model", model, pass_fds=(fd,)) as proc:
-            remote.close()
-            with parent.makefile("rwb") as control:
-                yield proc, control
-
-
-def late_stop(port, prompt, expected, control):
-    def stage(name):
-        report = json.loads(control.readline(1024))
-        assert report["stage"] == name, report
-        return report
-
-    def resume():
-        control.write(b"+")
-        control.flush()
-
-    base = (len(prompt) - 1) // 16 * 16
-    trial = prompt[:base] + prompt[-15:]
-    with http.generate(port, 30, prompt, 1) as barrier:
-        stage("barrier")
-        with (http.generate(port, 31, trial, 12) as stopped,
-              http.generate(port, 32, prompt, 1) as peer):
-            http.wait_metrics(port, active=1, waiting=2, inflight=1)
-            resume()
-            check_events(barrier, 30, expected[:1])
-            narrow = stage("narrow")
-            assert narrow["base"] == base and narrow["end"] >= base + 16
-            check_events(peer, 32, expected[:1])
-            held = http.wait_metrics(port, active=1, inflight=1, terminals=4)
-            assert held["pinned"] == (narrow["end"] + 15) // 16
-            cache = http.request_json(port, "GET", "/cache")
-            assert http.request_json(port, "DELETE", "/generate/31")["cancelled"]
-            check_events(stopped, 31, [], "cancelled")
-            pins = dict(active=1, inflight=1, terminals=5, cancelled=1,
-                        pinned=held["pinned"], committed=held["committed"])
-            http.wait_metrics(port, **pins, spec_rescrubs=0)
-            resume()
-            wide = stage("wide")
-            assert wide["launch"] == narrow["launch"] and wide["grant"] > narrow["grant"]
-            assert wide["clear"] == base < narrow["clear"] and wide["end"] == narrow["end"]
-            http.wait_metrics(port, **pins, spec_rescrubs=1)
-            resume()
-    drained = http.wait_metrics(port, **http.IDLE, terminals=5, cancelled=1, stale=0)
-    assert http.request_json(port, "GET", "/cache") == cache
-    recovery = sample(port, 33, prompt, len(expected))
-    assert recovery == expected
-    final = http.wait_metrics(port, **http.IDLE, terminals=6, cancelled=1, stale=0)
-    assert final["hits"] - drained["hits"] == base
-    return dict(narrow=narrow, wide=wide, recovery=recovery, final=final)
-
-
-def exercise_worker(binary, model, *, observe_mock=False):
-    http.TIMEOUT = 500
-    prompt, oracle = reference(model)
-    if model == "mock":
-        prompt = ([17, 23, 31, 41, 47] * 31)[:149]
-    limit = 128 if model == "mock" else 12
-    expected = oracle(prompt, limit)
-    observed = model != "mock" or observe_mock
-    with device_process(model, observed) as (worker, control):
-        device = http.listen_port(worker.stdout, b"DEVICE")
+def exercise_worker(binary, worker, *, observe_mock=False):
+    prompt = ([17, 23, 31, 41, 47] * 31)[:149]
+    limit = 128
+    expected = http.expected_tokens(prompt, limit)
+    cancellation = late_stop(binary, worker, prompt, expected)
+    if observe_mock:
+        return {"late_cancel": cancellation}
+    with child(*executor_command("mock", "spec", worker=worker)) as proc:
+        device = http.listen_port(proc.stdout, b"DEVICE")
         with child(binary, "--serve-spec", "0", str(device), "--kv-events") as host:
             port = http.listen_port(host.stdout)
             cold = sample(port, 1, prompt, limit)
@@ -394,30 +376,24 @@ def exercise_worker(binary, model, *, observe_mock=False):
             assert cold == warm == expected, (cold, warm, expected)
             final = http.wait_metrics(port, **http.IDLE, terminals=2)
             assert final["hits"] >= 128 and final["spec_proposed"] > 0
-            if observed:
-                trial = late_stop(port, prompt, expected, control)
-                if model != "mock":
-                    assert trial["narrow"]["tensors"] == trial["wide"]["tensors"] == 56
-                final["late_cancel"] = trial
-            else:
-                assert final["spec_accepted"] > 0
-                final = pressure(port)
+            assert final["spec_accepted"] > 0
+            final = pressure(port)
             http.request_json(port, "POST", "/drain", status=202)
-    return final
+    return {**final, "late_cancel": cancellation}
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("assertions required")
-    if sys.argv[1:2] == ["--observe-worker"]:
-        del sys.argv[1]
-        with socket.socket(fileno=int(sys.argv.pop(1))) as link:
-            observe_worker(link)
-        raise SystemExit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--model", default="mock")
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--model", choices=("mock",), default="mock")
+    parser.add_argument("--observe-mock", action="store_true",
+                        help="exercise late cancellation during cleanup instead of cache pressure")
     args = parser.parse_args()
     binary = args.binary.resolve()
-    worker_fences()
-    print(json.dumps({"fault_checkpoint": faults(binary), "worker": exercise_worker(binary, args.model)}))
+    reject_invalid(args.worker)
+    worker_fences(args.worker)
+    print(json.dumps({"fault_checkpoint": faults(binary, args.worker),
+                      "worker": exercise_worker(binary, args.worker, observe_mock=args.observe_mock)}))

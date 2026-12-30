@@ -4,9 +4,9 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
-import sys
 
 from . import reactor
+from .executor import executor_command
 
 
 @contextmanager
@@ -60,7 +60,7 @@ def run(binary, model):
     prompt, oracle = reference(model)
     assert len(prompt) > 128
     expected = oracle(prompt, 6)
-    with child(sys.executable, "-m", "serving.compute_worker", "--model", model) as worker:
+    with child(*executor_command(model)) as worker:
         worker_port = reactor.listen_port(worker.stdout, b"DEVICE")
         with child(binary, "--serve", "0", str(worker_port)) as host:
             port = reactor.listen_port(host.stdout)

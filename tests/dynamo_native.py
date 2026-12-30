@@ -14,6 +14,7 @@ from threading import Event, Thread
 from time import monotonic, sleep
 
 from tests import reactor
+from tests.executor import executor_command
 from tests.native_frontend import fixture, process, start_client
 from tests.reactor_worker import sample
 
@@ -185,10 +186,7 @@ def run(binary, worker, model):
             listener.settimeout(10)
             device_port = listener.getsockname()[1]
         else:
-            device_env = os.environ.copy()
-            device_env.pop("PYTHONPATH", None)
-            gpu = stack.enter_context(process(sys.executable, "-m", "serving.compute_worker",
-                                              "--model", str(model), env=device_env))
+            gpu = stack.enter_context(process(*executor_command(model)))
             device_port = reactor.listen_port(gpu.stdout, b"DEVICE")
             reactor.TIMEOUT = 490
         engine = stack.enter_context(process(binary, "--serve", "0", str(device_port), "--kv-events"))

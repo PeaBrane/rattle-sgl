@@ -1,112 +1,37 @@
-"""Exercise native HiCache with one CUDA device or the causal checksum worker."""
+"""Trace HiCache with the causal checksum worker.
+
+For a GPU run tests.native_modes with --binary BINARY --worker EXECUTOR
+--model MODEL --out native-modes.json. See docs/device.md.
+"""
 
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from itertools import combinations
 import json
-from math import isfinite
-from pathlib import Path
-import socket
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 from time import monotonic_ns
-from unittest.mock import patch
 
-from serving import tier_device
 from tests import pd_qwen, reactor
+from tests.lane_proxy import CPU_PAGES, PAGES, TIER_LANES, WIDTH, Hold, overlap, traced
 from tests.reactor_worker import child
 
 
-WIDTH = tier_device.WIDTH
 HELD = {"restore": 6, "spill": 7}
-GATE_TIMEOUT = 60
-
-
-def check_copy_contract(copies):
-    """Before admission, exercise the real copy code against every physical K/V plane."""
-    import torch
-
-    class Partial(Exception):
-        pass
-
-    with torch.inference_mode():
-        planes = copies.planes
-        width = planes[0][0].numel()
-        seed = torch.arange(width, device=planes[0].device).reshape(planes[0][0].shape)
-        for index, plane in enumerate(planes):
-            plane[0].copy_((seed + index * 17) % 251)
-            plane[1].fill_(float("nan"))
-        expected = torch.stack([plane[0] for plane in planes]).cpu()
-        torch.cuda.synchronize()
-        spill = tier_device._Copy(1, 1, 0, 0)
-        restore = tier_device._Copy(1, 2, 1, 0)
-        copies.execute([spill], False, None)
-        assert torch.equal(copies.host[0], expected)
-
-        def interrupted():
-            yield planes[0]
-            raise Partial
-
-        copies.planes = interrupted()
-        try:
-            copies.execute([restore], True, None)
-        except Partial:
-            assert copies.restore.query(), "partial restore returned before its stream drained"
-            assert torch.equal(planes[0][1].cpu(), expected[0])
-            assert planes[1][1].isnan().all().item()
-        else:
-            raise AssertionError("missing partial enqueue failure")
-        finally:
-            copies.planes = planes
-        copies.execute([restore], True, None)
-        assert torch.equal(torch.stack([plane[1] for plane in planes]).cpu(), expected)
-        return dict(planes=len(planes), elements=expected.numel(), partial_drained=True)
-
-
-def run_device(model, trace, fds):
-    with ExitStack() as stack:
-        gates = {}
-        for lane, fd in zip(HELD, fds, strict=True):
-            gates[lane] = stack.enter_context(socket.socket(fileno=int(fd)))
-            gates[lane].settimeout(GATE_TIMEOUT)
-
-        class HeldTrace(tier_device._Trace):
-            def record(self, lane, rows, started, marks):
-                super().record(lane, rows, started, marks)
-                if lane in HELD and any(row.rid == HELD[lane] for row in rows):
-                    # Outside the trace lock, after stream synchronization, before reply.
-                    gates[lane].sendall(b"H")
-                    assert gates[lane].recv(1) == b"R", ("missing release", lane)
-
-        class CheckedCopies(tier_device._Copies):
-            def __init__(self, pool):
-                super().__init__(pool)
-                if model != "mock":
-                    result = check_copy_contract(self)
-                    trace.with_suffix(".copies.json").write_text(json.dumps(result))
-
-        stack.enter_context(patch.object(tier_device, "_Copies", CheckedCopies))
-        with trace.open("w", encoding="utf-8") as log, patch.object(tier_device, "_Trace", HeldTrace):
-            tier_device.serve(model, log)
 
 
 @contextmanager
-def device_child(model, trace):
-    with ExitStack() as stack:
-        gates, peers = {}, []
-        for lane in HELD:
-            gate, peer = socket.socketpair()
-            gate.settimeout(GATE_TIMEOUT)
-            gates[lane] = stack.enter_context(gate)
-            peers.append(stack.enter_context(peer))
-        fds = [peer.fileno() for peer in peers]
-        with child(sys.executable, "-B", "-m", "tests.tier_qwen", "_device",
-                   model, trace, *map(str, fds), pass_fds=fds) as worker:
-            for peer in peers:
-                peer.close()
-            yield pd_qwen.device_ports(worker, 3), gates
+def device_child(trace):
+    gates = {name: Hold() for name in HELD}
+
+    def hold(lane, rows, reply):
+        if any(row.rid == HELD.get(lane.name) for row in rows):
+            gates[lane.name].pause()
+
+    with traced("tier", trace, hold) as ports:
+        try:
+            yield ports, gates
+        finally:
+            for gate in gates.values():
+                gate.release.set()
 
 
 def drop(port):
@@ -124,7 +49,7 @@ def cancel_pair(port, base, retry, peer, gates, report):
         for lane, rid in HELD.items():
             prompt = base if lane == "restore" else retry
             stream = stack.enter_context(reactor.generate(port, rid, prompt, 8))
-            assert gates[lane].recv(1) == b"H", lane
+            gates[lane].wait()
             record = dict(rid=rid, case="cancel_" + lane, prompt=prompt, limit=8,
                           tokens=[], reason="cancelled", held_ns=monotonic_ns())
             records.append(record)
@@ -146,7 +71,7 @@ def cancel_pair(port, base, retry, peer, gates, report):
         assert reactor.request_json(port, "GET", "/cache") == []
         for lane, (_, record) in zip(HELD, held, strict=True):
             record["release_ns"] = monotonic_ns()
-            gates[lane].sendall(b"R")
+            gates[lane].release.set()
             if lane == "restore":
                 report["one_held"] = reactor.wait_metrics(port, active=1, dma=1, inflight=1,
                                                           committed=2, pinned=1)
@@ -155,8 +80,8 @@ def cancel_pair(port, base, retry, peer, gates, report):
         assert report["after_cancel"][key] == before[key], key
 
 
-def exercise(port, model, gates, report):
-    prompt = pd_qwen.prompt_encoder(model)
+def exercise(port, gates, report):
+    prompt = pd_qwen.prompt
     cases = report["requests"]
     base = prompt(" red blue green", 157)
     distinct = prompt(" gold silver copper", 193)
@@ -202,51 +127,15 @@ def exercise(port, model, gates, report):
                                             terminals=len(cases), cancelled=2, stale=0)
 
 
-def overlap(batches, real):
-    stages = {"compute": "forward", "spill": "d2h", "restore": "h2d"}
-    clocks = defaultdict(list)
-    for line, batch in enumerate(batches, 1):
-        lane = batch["lane"]
-        start, end = batch["host_start_ns"], batch["host_end_ns"]
-        assert lane in stages and start <= end and batch["rows"], batch
-        clocks["host"].append((line, lane, start, end))
-        marks = batch["cuda"]
-        assert len(marks) == int(real), batch
-        for mark in marks:
-            assert mark["device"] == 0 and mark["stage"] == stages[lane], mark
-            start, end = mark["start_ms"], mark["end_ms"]
-            assert 0 <= start <= end and isfinite(end), mark
-            clocks["cuda:0"].append((line, lane, start, end))
-
-    result = {}
-    for clock, spans in clocks.items():
-        pairs = {}
-        for (i, a, left, right), (j, b, begin, end) in combinations(spans, 2):
-            shared = min(end, right) - max(left, begin)
-            if a == b or shared <= 0:
-                continue
-            key = " + ".join(sorted((a, b)))
-            pair = pairs.setdefault(key, dict(count=0, max_ms=0))
-            pair["count"] += 1
-            duration = shared / 1e6 if clock == "host" else shared
-            if duration > pair["max_ms"]:
-                pair.update(max_ms=duration, trace_lines=[i, j])
-        result[clock] = pairs
-    return result
-
-
 def check_trace(batches, report):
-    """Reconstruct private compute inputs, checking each CPU read against its full writer prefix."""
+    """Check each CPU read against its full writer prefix and page boundaries."""
     cases = {r["rid"]: r for r in report["requests"]}
     positions = Counter()
     clocks, slots, prefixes = {}, {}, {}
     counts, shapes, gpu = defaultdict(Counter), defaultdict(list), defaultdict(set)
-    replay, pending, tickets = [], set(), set()
+    pending, tickets = set(), set()
     for batch in sorted(batches, key=lambda b: b["host_start_ns"]):
         lane, start, end = batch["lane"], batch["host_start_ns"], batch["host_end_ns"]
-        if lane == "compute":
-            # pd_qwen.replay consumes the original compute batch shape, including mixed rows.
-            replay.append(dict(batch, lane="prefill"))
         for row in batch["rows"]:
             rid, ticket = row["rid"], row["ticket"]
             r = cases[rid]
@@ -274,7 +163,7 @@ def check_trace(batches, report):
                 continue
 
             cpu = row["cpu"]
-            assert 0 <= cpu < tier_device.CPU_PAGES and 0 <= row["gpu"] < tier_device.PAGES, row
+            assert 0 <= cpu < CPU_PAGES and 0 <= row["gpu"] < PAGES, row
             gpu[rid, lane].add(row["gpu"])
             if cancelled:
                 assert HELD[lane] == rid
@@ -293,12 +182,9 @@ def check_trace(batches, report):
             assert slots[cpu] == key, row
             if cancelled:
                 continue
-            # Recompute from this request's own tokens. Preserve the donor's partial
-            # prefill and each individual decode that finished an offloaded page.
+            # Verify the donor's partial prefill and individual decode spans cover the page.
             for offset, n in prefixes[key]:
                 assert offset == pos, (row, offset, pos)
-                refill = dict(rid=rid, ticket=ticket, start=offset, count=n)
-                replay.append(dict(lane="prefill", host_start_ns=start, rows=[refill]))
                 pos += n
             assert pos == positions[rid] + WIDTH
             positions[rid] = pos
@@ -308,7 +194,7 @@ def check_trace(batches, report):
     expected_restores = {3: 9, 4: 10, 5: 1, 6: 1, 10: 9, 11: 12}
     for rid, r in cases.items():
         r["operations"] = dict(counts[rid])
-        r["hit_tokens"] = 0  # No GPU cache hit. All CPU inputs are rebuilt explicitly.
+        r["hit_tokens"] = 0
         assert counts[rid]["restore"] == expected_restores.get(rid, 0), r["operations"]
         if r["reason"] == "cancelled":
             assert sum(counts[rid].values()) == (1 if rid == 6 else 2)
@@ -318,57 +204,30 @@ def check_trace(batches, report):
     assert counts[9]["spill"] == 1 and counts[3]["spill"] == 0
     assert report["final"]["spills"] == report["final"]["cpu_cached"] == len(slots)
     assert report["final"]["restores"] == sum(expected_restores.values()) - 1
-    return replay
 
 
-def private_replay(model, filename):
-    import torch
-
-    batches, requests = json.loads(filename.read_text())
-    pd_qwen.replay(model, batches, {r["rid"]: r for r in requests})
-    filename.write_text(json.dumps(dict(device=torch.cuda.get_device_name(0), requests=requests)))
-
-
-def run(binary, model, trace, report):
+def run(binary, trace, report):
     reactor.TIMEOUT = 500
-    with device_child(model, trace) as (ports, gates):
+    with device_child(trace) as (ports, gates):
         with child(binary, "--serve-hicache", "0", *ports, "--kv-events") as host:
             port = reactor.listen_port(host.stdout)
             reactor.TIMEOUT = 150
-            exercise(port, model, gates, report)
+            exercise(port, gates, report)
             assert reactor.request_json(port, "POST", "/drain", status=202) == {"draining": True}
 
-    if model != "mock":
-        report["copy_probe"] = json.loads(trace.with_suffix(".copies.json").read_text())
     batches = [json.loads(line) for line in trace.read_text().splitlines()]
     report["batch_counts"] = Counter(b["lane"] for b in batches)
-    intervals = report["interval_overlap"] = overlap(batches, model != "mock")
-    report["cuda_compute_dma_overlap"] = None if model == "mock" else any(
-        "compute" in pair for pair in intervals["cuda:0"]
-    )
-    report["timing_scope"] = (
-        "Same-device CUDA event spans can include launch gaps. Held ACKs delay publication "
-        "after synchronization. Peer progress during that delay does not establish hardware "
-        "overlap. Concurrent kernel or DMA activity and speedup require separate measurements."
-    )
-    plan = check_trace(batches, report)
-    if model == "mock":
-        report["oracle"] = "full-history checksum"
-        for r in report["requests"]:
-            count = 0 if r["reason"] == "cancelled" else r["limit"]
-            r["reference"] = reactor.expected_tokens(r["prompt"], count)
-    else:
-        # Isolate the second Qwen instance and keep the watchdog outside CUDA calls.
-        report["oracle"] = "same Qwen implementation, private KV, observed inputs and compute shapes"
-        with TemporaryDirectory(dir=trace.parent) as temp:
-            data = Path(temp) / "replay.json"
-            data.write_text(json.dumps([plan, report["requests"]]))
-            subprocess.run([sys.executable, "-B", "-m", "tests.tier_qwen", "_replay", model, data],
-                           stdin=subprocess.DEVNULL, check=True)
-            report.update(json.loads(data.read_text()))
+    report["interval_overlap"] = overlap(batches, TIER_LANES)
+    report["timing_scope"] = "Loopback executor round trips before deliberate reply delays."
+    report["cuda_compute_dma_overlap"] = None
+    check_trace(batches, report)
+    report["oracle"] = "full-history checksum"
+    for r in report["requests"]:
+        count = 0 if r["reason"] == "cancelled" else r["limit"]
+        r["reference"] = reactor.expected_tokens(r["prompt"], count)
     cases = {r["rid"]: r for r in report["requests"]}
     report["mismatch_ids"] = [
-        rid for rid, r in cases.items() if r["reference"] != r["tokens"] or r.get("mismatches")
+        rid for rid, r in cases.items() if r["reference"] != r["tokens"]
     ]
     assert not report["mismatch_ids"], report["mismatch_ids"]
     assert cases[1]["tokens"] == cases[3]["tokens"], "cold and restored outputs diverged"
@@ -377,9 +236,4 @@ def run(binary, model, trace, report):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["_device"]:
-        run_device(sys.argv[2], Path(sys.argv[3]), sys.argv[4:])
-    elif sys.argv[1:2] == ["_replay"]:
-        private_replay(sys.argv[2], Path(sys.argv[3]))
-    else:
-        pd_qwen.run_cli(__doc__, "HiCache", run)
+    pd_qwen.run_cli(__doc__, "HiCache", run)

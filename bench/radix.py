@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from bench.compare import effect, write_json
-from serving.driver import Driver
+from tests.fixtures.driver import Driver
 
 
 SGLANG_VERSION = "0.5.6.post2"

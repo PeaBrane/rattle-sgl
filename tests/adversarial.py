@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import product
 
-from serving.driver import Driver, Row
+from tests.fixtures.driver import Driver, Row
 
 
 @dataclass

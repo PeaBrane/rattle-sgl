@@ -3,15 +3,13 @@
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
-import socket
-import sys
 from tempfile import TemporaryDirectory
 from time import sleep
 from typing import NamedTuple
 
-from serving import pd_device
-from serving.compute_worker import REPLY
-from tests import pd_lazy, pd_qwen, reactor
+from tests import pd_lazy, reactor
+from tests.lane_proxy import Hold, traced
+from tests.wire import REPLY
 from tests.reactor_worker import child, sample
 
 
@@ -54,65 +52,30 @@ def snapshot(port):
                     (queue_us, prefill_page_us, restore_page_us, pull_page_us, pull_setup_us))
 
 
-def device(trace, gate_fd):
-    accept_lane = pd_device._accept_lane
-    with socket.socket(fileno=gate_fd) as gate, trace.open("w", encoding="utf-8") as log:
-        gate.settimeout(reactor.TIMEOUT)
-
-        class HoldPrefillReply:
-            def __init__(self, link):
-                self.link = link
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *details):
-                return self.link.__exit__(*details)
-
-            def __getattr__(self, name):
-                return getattr(self.link, name)
-
-            def sendall(self, frame):
-                if len(frame) == REPLY.size:
-                    rid, ticket, token, eos = REPLY.unpack(frame)
-                    if rid == STOP_ID:
-                        sleep(REPLY_DELAY)
-                        self.link.sendall(REPLY.pack(rid, ticket - 1, token, eos))
-                        gate.sendall(b"H")
-                        assert gate.recv(1) == b"R", "missing Stop receipt release"
-                self.link.sendall(frame)
-
-        def hold_prefill(stack, listener, index):
-            link, reader = accept_lane(stack, listener, index)
-            return (HoldPrefillReply(link) if index == 0 else link), reader
-
-        class TimedReply(pd_device._Trace):
-            def record(self, lane, rows, started, marks):
-                super().record(lane, rows, started, marks)
-                row, = rows
-                if lane == "decode" and row.rid == 2 and row.start == len(PREFIX):
-                    sleep(REPLY_DELAY)
-
-        pd_device._accept_lane = hold_prefill
-        pd_device.serve("mock", TimedReply(log))
-
-
 @contextmanager
 def instance(binary, trace, adaptive):
-    gate, worker_gate = socket.socketpair()
-    with gate, worker_gate:
-        gate.settimeout(reactor.TIMEOUT)
-        fd = worker_gate.fileno()
-        with child(sys.executable, "-B", "-m", "tests.adaptive_split", "_device", str(fd), trace,
-                   pass_fds=(fd,)) as worker:
-            worker_gate.close()
-            ports = pd_qwen.device_ports(worker, 4)
-            flags = ["--adaptive-routing"] if adaptive else []
+    gate = Hold()
+
+    def delay(lane, rows, reply):
+        row, = rows
+        if lane.name == "decode" and row.rid == 2 and row.start == len(PREFIX):
+            sleep(REPLY_DELAY)
+        if lane.name == "prefill" and row.rid == STOP_ID:
+            sleep(REPLY_DELAY)
+            rid, ticket, token, eos = REPLY.unpack(reply)
+            lane.link.sendall(REPLY.pack(rid, ticket - 1, token, eos))
+            gate.pause()
+
+    with traced("pd", trace, delay) as ports:
+        flags = ["--adaptive-routing"] if adaptive else []
+        try:
             with child(binary, "--serve-pd", "0", *ports, "--route-epoch", "1", *flags) as host:
                 port = reactor.listen_port(host.stdout)
                 reactor.wait_metrics(port, **reactor.IDLE, terminals=0, cancelled=0, stale=0)
                 yield port, gate
                 assert reactor.request_json(port, "POST", "/drain", status=202) == {"draining": True}
+        finally:
+            gate.release.set()
 
 
 def exercise(binary, trace, adaptive):
@@ -138,7 +101,7 @@ def exercise(binary, trace, adaptive):
                              dp_pages=2 if adaptive else 1, pd_tokens=98 if adaptive else 82)
 
         with reactor.generate(port, STOP_ID, STOP_PROMPT, 1) as stream:
-            assert gate.recv(1) == b"H", "missing held prefill receipt"
+            gate.wait()
             # Observe the stale receipt while the valid row is still active.
             # Both the timing estimate and the KV reservation must survive.
             reactor.wait_metrics(port, active=1, inflight=1, pinned=1, committed=1,
@@ -149,7 +112,7 @@ def exercise(binary, trace, adaptive):
             reactor.cancel(port, STOP_ID, stream)
             reactor.wait_metrics(port, active=1, inflight=1, pinned=1, committed=1,
                                  terminals=STOP_ID, cancelled=1, stale=1)
-            gate.sendall(b"R")
+            gate.release.set()
         reactor.wait_metrics(port, **reactor.IDLE, terminals=STOP_ID, cancelled=1, stale=1)
         after = snapshot(port)
         assert after.seq > held.seq and after.pressure == 0, after
@@ -190,10 +153,6 @@ def run(binary):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["_device"]:
-        _, _, fd, trace = sys.argv
-        device(Path(trace), int(fd))
-    else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("binary", type=Path)
-        run(parser.parse_args().binary.resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    run(parser.parse_args().binary.resolve())

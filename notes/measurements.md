@@ -123,11 +123,11 @@ multiple times. No host RAM reduction is claimed.
 
 ## Native device worker
 
-This comparison changes the device worker behind the same Rattle token
+This historical comparison changed the now-retired device worker behind the Rattle token
 server at `bf7a564`. Both workers use the same PyTorch and FlashInfer model
 code with Qwen3-0.6B BF16 at `c1899de`. The native worker embeds the model
 through PyO3. It handles the wire format, packing and CUDA events in Rust.
-The [test](../tests/device_parity.py) first ran the Python control alone,
+The test at that revision first ran the Python control alone,
 then repeated it alongside a fresh native worker on one L4.
 
 | Warm serial SSE | Python worker | Rust worker |

@@ -7,8 +7,8 @@ from pathlib import Path
 import socket
 import struct
 
-from serving.compute_worker import CONFIG, _read_batch, _read_exact
-from serving.driver import Mock
+from tests.wire import CONFIG, _read_batch, _read_exact
+from tests.fixtures.driver import PageChecksums
 from tests.reactor import (
     IDLE, TIMEOUT, accept_lane, cancel, expected_tokens, finish, generate, listen_port,
     listener, read_event, reject_receipt, request_json, start_process, wait_metrics,
@@ -67,7 +67,7 @@ def team(binary, *, mixed=False):
         lanes = [Lane(stack, sock, i, bytes([1 + int(mixed and i)]) * 16)
                  for i, sock in enumerate(listeners)]
         for lane in lanes:
-            lane.model = Mock(PAGES, WIDTH)
+            lane.checksums = PageChecksums(PAGES, WIDTH)
         yield proc, lanes
 
 
@@ -93,7 +93,7 @@ def finish_plan(lanes, rows, *, diverge=False):
     for i in range(2):
         command(lanes, PERMIT, i)
         if i == 1:
-            results = [lane.model.forward(rows) for lane in lanes]
+            results = [lane.checksums.record(rows) for lane in lanes]
         for lane in lanes:
             lane.event(DONE, i)
     command(lanes, FINISH, COMMIT)
@@ -113,7 +113,7 @@ def check_abort(port, lanes):
             if rid == 2:
                 a.event(READY, 3)
                 command(lanes, PERMIT, 0)
-                a.model.forward([row])
+                a.checksums.record([row])
                 a.event(DONE, 0)
             cancel(port, rid, stream)
             wait_metrics(port, active=1, pinned=8, committed=9, inflight=1, terminals=rid)
@@ -124,7 +124,7 @@ def check_abort(port, lanes):
                 # During an ordinal a quiet peer is mandatory even on cancellation.
                 reject(port, b, PACKET.pack(b.seq, 0, 0, DONE, 2))
                 reject(port, b, PACKET.pack(b.seq, 0, 1, DONE, 3))
-                b.model.forward([row])
+                b.checksums.record([row])
                 b.event(DONE, 0)
             command(lanes, FINISH, ABORT)
             release = a.event(RELEASE, ABORT)
@@ -158,7 +158,7 @@ def check_commit(port, lanes, old):
         b.event(DONE, 0)
         command(lanes, PERMIT, 1)
         reject(port, a, done)
-        results = [lane.model.forward([first]) for lane in lanes]
+        results = [lane.checksums.record([first]) for lane in lanes]
         b.event(DONE, 1)
         a.event(DONE, 1)
         command(lanes, FINISH, COMMIT)
@@ -214,7 +214,7 @@ def check_mixed(port, lanes, prefix, shared):
             for lane in lanes:
                 lane.event(DONE, 0)
             command(lanes, PERMIT, 1)
-            results = [lane.model.forward(rows) for lane in lanes]
+            results = [lane.checksums.record(rows) for lane in lanes]
             for lane in lanes:
                 lane.event(DONE, 1)
             command(lanes, FINISH, COMMIT)
@@ -237,7 +237,7 @@ def check_drain(port, lanes):
         for lane in lanes:
             lane.event(READY, 1)
         command(lanes, PERMIT, 0)
-        results = [lane.model.forward([row]) for lane in lanes]
+        results = [lane.checksums.record([row]) for lane in lanes]
         for lane in lanes:
             lane.event(DONE, 0)
         command(lanes, FINISH, COMMIT)

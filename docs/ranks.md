@@ -1,29 +1,32 @@
 # Two-rank inference with a checked plan controller
 
-This hardware test connects the Rattle [scheduler](../src/main.rt) and
-[plan controller](../protocols/ranks/src/protocol.rt) to two CUDA workers.
-It uses the [synthetic Nemotron-H slice](hybrid-lab.md), including real
-Mamba2, paged attention and expert kernels. The public chat is independent.
+The [Rattle controller](../protocols/ranks/src/protocol.rt) coordinates
+two ranks with ordered launch permits and completion receipts. For the
+current serving path, [`--serve-tp2`](tp_native.md) pairs the checked
+host with two rank listeners in one Rust executor.
 
 ## Run
 
-Use two visible L4 GPUs with CUDA profiling enabled, the
-`lmsysorg/sglang:v0.5.6.post2` image, the Linux scheduler at `./sgl` and the
-separately built controller at `./ranks`. Use a clean results directory.
+Use the [checked host](build.md#local-build) and a
+[release executor](device.md#cpu-quick-start). These CPU checks use
+the [paired checksum worker](../tests/native_ranks.py). Omit `--binary`
+for the paired wire test alone.
 
 ```sh
-torchrun --standalone --nproc-per-node=2 -m tests.ranks ./sgl ./ranks
+.venv/bin/python -B -m tests.native_ranks --executor "$DEVICE" --binary "$BINARY"
 ```
 
-Require exit zero. Rank zero checks both reports after they are written.
-To recheck collected reports without CUDA, run
-`.venv/bin/python -m tests.ranks --check results` in this checkout.
-Keep `ranks-0.json`, `ranks-1.json`, the command receipt and both binary
-identities together. A partial report leaves the run unverified.
+See [TP2 tests](tp_native.md#tests) for the synthetic GPU harness and
+[expert layers](blocks.md#tensor-parallel-feed-forward-layers) for tests
+that use the standalone controller.
 
 ## Execution
 
-[Team](../serving/ranks.py) allows one in-flight batch. Rank zero owns
+The rest of this page records the **retired two-process Python fixture**.
+Its Gloo transport, schedule and profiler results are specific to that
+test. The original commands and source are [archived here](https://github.com/PeaBrane/rattle-sgl/blob/baa9d6874e1dddd780a6ea2ab1326ded14ef7bdc/docs/ranks.md).
+
+The historical fixture allows one in-flight batch. Rank zero owns
 both Rattle processes. Only rank zero obtains the rows and tickets, polls
 cancellation and completes the scheduler. The ranks compare the full rows,
 including page paths, and ordered operation descriptors over a trusted Gloo

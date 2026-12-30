@@ -1,36 +1,31 @@
-"""Loopback device migration checks. Same host executable, fresh device incarnations.
-
-This is an integration smoke and a serial warm-prefix comparison, not a proof of
-quiescence, a physical DMA trace or an independent numerical reference for Qwen.
-"""
+"""Loopback checksum parity and native Qwen repeatability on fresh device pools."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import select
 import socket
 import struct
-import sys
 from threading import Event
 from time import monotonic_ns
 from uuid import uuid4
 
 from bench import native
-from bench.compare import order_for, p95
-from serving.compute_worker import REPLY
+from bench.compare import p95
 from tests import pd_replay, reactor
+from tests.executor import executor_command, executor_path
+from tests.wire import REPLY
 from tests.reactor_worker import child
 
 MODES = {
-    "compute": ("serving.compute_worker", "--serve", 1),
-    "tier": ("serving.tier_device", "--serve-hicache", 3),
-    "spec": ("serving.spec_device", "--serve-spec", 1),
-    "pd": ("serving.pd_device", "--serve-pd-eager", 4),
+    "compute": ("--serve", 1),
+    "tier": ("--serve-hicache", 3),
+    "spec": ("--serve-spec", 1),
+    "pd": ("--serve-pd-eager", 4),
 }
 
 
@@ -155,11 +150,8 @@ def watch_lanes(ports, arm, mock, split):
 
 @contextmanager
 def server(args, report, name):
-    module, flag, count = MODES[args.mode]
-    command = [sys.executable, "-B", "-m", module]
-    if name == "native":
-        command = [str(args.worker), "--mode", args.mode]
-    command.extend(["--model", args.model])
+    flag, count = MODES[args.mode]
+    command = executor_command(args.model, args.mode, worker=args.worker)
     arm = report["arms"][name] = dict(command=command, host_mode=flag, requests=[], checkpoints={}, blocks=[])
     worker = host = None
     try:
@@ -390,9 +382,9 @@ def save(args, report):
 
 
 def diagnose_pd(args, report, encode, tickets):
-    """Two independent Python schedules, then one fresh serialized replay per schedule."""
+    """Capture two independent schedules and replay each on fresh pools."""
     checks, arms = report["checks"], report["arms"]
-    for name in ("control", "python"):
+    for name in ("control", "repeat"):
         report["stage"] = f"capture {name} split"
         save(args, report)
         with server(args, report, name) as (port, arm, gate):
@@ -400,54 +392,41 @@ def diagnose_pd(args, report, encode, tickets):
             arm["final"] = idle(port, arm, args.mode)
         pd_replay.summarize(arm)
     checks["mechanism"] = checks["drain"] = checks["cancellation_recovery"] = True
-    difference = report["first_difference"] = pd_replay.first_difference(arms["control"], arms["python"])
-    for name, other in (("control", "python"), ("python", "control")):
+    report["first_difference"] = pd_replay.first_difference(arms["control"], arms["repeat"])
+    for name, arm in arms.items():
         report["stage"] = f"replay {name} split"
-        arm = arms[name]
-        outcome = arm["reference_replay"] = {}
-        margin = None
-        if args.pd_margins and difference:
-            target = difference[name]
-            margin = outcome["margin"] = dict(
-                index=target["index"], row=target["row"], ticket=target["ticket"],
-                observed=target["token"], other=difference[other]["token"],
-            )
+        outcome = arm["replay"] = {}
         save(args, report)
         try:
-            pd_replay.replay(args.model, arm, margin=margin)
+            pd_replay.replay(args.model, arm, worker=args.worker)
         except pd_replay.ReplayMismatch as exc:
             outcome["first_mismatch"] = exc.detail
         except Exception as exc:
-            # A failed reference must not discard the other schedule or obscure live divergence.
+            # A failed replay must not discard the other schedule or obscure live divergence.
             outcome["error"] = repr(exc)
         else:
             checks[f"{name}_replay"] = True
             outcome["matched_batches"] = len(arm["batches"])
         save(args, report)
-    report["stage"] = "independent Python controls"
+    report["stage"] = "independent split schedules"
     exact(args, arms["control"])
-    exact(args, arms["python"], arms["control"])
+    exact(args, arms["repeat"], arms["control"])
     checks["control_repeat"] = True
-    report["stage"] = "verify both reference replays"
+    report["stage"] = "verify both replays"
 
 
 def run(args, report):
     if args.model == "mock":
         tokenizer = MockTokenizer()
     else:
-        import torch
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-        report["cuda_visible_devices"] = os.getenv("CUDA_VISIBLE_DEVICES")
-        report["cuda"] = [str(torch.cuda.get_device_properties(i))
-                          for i in range(2 if args.mode == "pd" else 1)]
 
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False)
 
     checks = report["checks"]
-    schedule = report["orders"]
     report["soak_workload"], queries = native.extraction(tokenizer, "pilot", "soak", args.rounds, 8)
     tickets = queries[native.WARMUP_REQUESTS:]
     assert len(tickets) == args.rounds
@@ -462,67 +441,44 @@ def run(args, report):
             candidate["final"] = idle(port, candidate, args.mode)
         checks["mechanism"] = checks["drain"] = checks["cancellation_recovery"] = True
         for step, check in enumerate(("parity", "control_repeat"), 1):
-            report["stage"] = f"reference replay {step}"
+            report["stage"] = f"split replay {step}"
             save(args, report)
-            pd_replay.replay(args.model, report)
+            pd_replay.replay(args.model, report, worker=args.worker)
             checks[check] = True
         return
-    workloads = [native.extraction(tokenizer, "pilot", f"ab-{i:02d}", 4 if args.rounds == 1 else 8, 8)
-                 for i in range(len(schedule))]
+
+    workloads = []
+    if args.mode == "compute":
+        workloads = [native.extraction(tokenizer, "pilot", f"warm-{i:02d}", 4 if args.rounds == 1 else 8, 8)
+                     for i in range(args.rounds)]
     report["workloads"] = [plan for plan, _ in workloads]
-    report["stage"] = "python control"
-    save(args, report)
-    with server(args, report, "control") as (port, control, gate):
-        exercise(args, encode, tickets, port, control, gate)
-        exact(args, control)
-        n = len(control["requests"])
-        for i, workload in enumerate(workloads):
-            report["stage"] = f"python control {i}"
-            save(args, report)
-            start = len(control["requests"])
-            benchmark(i, port, control, workload)
-            exact(args, control, start=start)
-        control["final"] = idle(port, control, args.mode)
-    report["stage"] = "python repeat"
-    save(args, report)
-    with server(args, report, "python") as (base, baseline, gate):
-        exercise(args, encode, tickets, base, baseline, gate)
-        assert n == len(baseline["requests"])
-        exact(args, baseline, control)
-        checks["control_repeat"] = True
-        report["stage"] = "native parity"
+    # Each arm starts a fresh native pool. Mock outputs also have an independent
+    # full-history checksum oracle in exact().
+    control = None
+    for name in ("control", "native"):
+        report["stage"] = f"{name} soak"
         save(args, report)
-        with server(args, report, "native") as (other, candidate, gate):
-            exercise(args, encode, tickets, other, candidate, gate)
-            assert n == len(candidate["requests"])
-            exact(args, candidate, control)
-            checks["cancellation_recovery"] = True
-            servers = {"python": (base, baseline), "native": (other, candidate)}
-            for i, order in enumerate(schedule):
-                for name in order:
-                    report["stage"] = f"warm comparison {i} {name}"
-                    benchmark(i, *servers[name], workloads[i])
-                report["stage"] = f"python repeat {i}"
-                checks["control_repeat"] = False
-                exact(args, baseline, control, start=n)
-                checks["control_repeat"] = True
-                report["stage"] = f"native parity {i}"
-                exact(args, candidate, control, start=n)
-                n = len(baseline["requests"])
-                assert n == len(candidate["requests"])
-                save(args, report)
-            assert n == len(control["requests"])
-            for port, arm in servers.values():
-                arm["final"] = idle(port, arm, args.mode)
-            checks["parity"] = True
-            report["stage"] = "drain and verify transfer receipts"
-    checks["mechanism"] = checks["drain"] = True
-    if schedule:
+        with server(args, report, name) as (port, arm, gate):
+            exercise(args, encode, tickets, port, arm, gate)
+            exact(args, arm, control)
+            for i, workload in enumerate(workloads):
+                report["stage"] = f"{name} warm prefix {i}"
+                start = len(arm["requests"])
+                benchmark(i, port, arm, workload)
+                exact(args, arm, control, start=start)
+            arm["final"] = idle(port, arm, args.mode)
+        if control is None:
+            control = arm
+        else:
+            assert len(control["requests"]) == len(arm["requests"])
+    checks["mechanism"] = checks["drain"] = checks["cancellation_recovery"] = True
+    checks["parity"] = True
+    if workloads:
         answers = [] if args.model == "mock" else [
             encode(q.answer) for _, queries in workloads for q in queries[native.WARMUP_REQUESTS:]
         ]
-        report["warm_serial_sse"] = {name: timings(a, answers) for name, (_, a) in servers.items()}
-        checks["balanced_benchmark"] = True
+        report["warm_serial_sse"] = {name: timings(a, answers) for name, a in report["arms"].items()}
+        checks["warm_prefix"] = True
 
 
 def main():
@@ -535,41 +491,32 @@ def main():
     split.add_argument("--replay-pd", action="store_true",
                        help="compare split worker replies on one captured schedule")
     split.add_argument("--diagnose-pd", action="store_true",
-                       help="capture two independent Python controls and replay each on fresh pools")
-    parser.add_argument("--pd-margins", action="store_true",
-                        help="measure logits at the first divergent token during diagnostic Qwen replays")
+                       help="capture two independent schedules and replay each on fresh pools")
     parser.add_argument("--rounds", type=int, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if (args.replay_pd or args.diagnose_pd) and args.mode != "pd":
         parser.error("split replay and diagnostics require --mode pd")
-    if args.pd_margins and (not args.diagnose_pd or args.model == "mock"):
-        parser.error("--pd-margins requires --diagnose-pd and a real model")
-    if not args.worker and not args.diagnose_pd:
-        parser.error("--worker required outside --diagnose-pd")
     if not __debug__ or args.rounds < 1:
         parser.error("assertions and at least one round required")
     args.binary = args.binary.resolve()
-    if args.worker:
-        args.worker = args.worker.resolve()
+    args.worker = executor_path(args.worker)
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    orders = order_for("device-v1", ("python", "native"), args.rounds * 2) if args.mode == "compute" else []
-    checks = dict.fromkeys(("control_repeat", "mechanism", "cancellation_recovery", "parity", "drain"), False)
+    checks = dict.fromkeys(("mechanism", "cancellation_recovery", "drain"), False)
     if args.diagnose_pd:
-        del checks["parity"]
-        checks.update(control_replay=False, python_replay=False)
-    if orders:
-        checks["balanced_benchmark"] = False
-    report = dict(run_id=uuid4().hex, mode=args.mode, rounds=args.rounds, model=args.model,
-                  scope="checksum" if args.model == "mock" else "Qwen3-0.6B device migration",
-                  replay_pd=args.replay_pd, orders=orders, checks=checks, arms={}, exit_code=None)
-    files = [args.binary, Path(__file__)]
-    if args.diagnose_pd:
-        report.update(diagnose_pd=True, pd_margins=args.pd_margins,
-                      scope="checksum" if args.model == "mock" else "Qwen3-0.6B Python split repeatability")
-        files.append(Path(pd_replay.__file__))
+        checks.update(control_repeat=False, control_replay=False, repeat_replay=False)
     else:
-        files.append(args.worker)
+        checks.update(parity=False)
+    if args.replay_pd:
+        checks["control_repeat"] = False
+    if args.mode == "compute":
+        checks["warm_prefix"] = False
+    report = dict(run_id=uuid4().hex, mode=args.mode, rounds=args.rounds, model=args.model,
+                  scope="checksum" if args.model == "mock" else "Qwen3-0.6B native repeatability",
+                  replay_pd=args.replay_pd, diagnose_pd=args.diagnose_pd, checks=checks, arms={}, exit_code=None)
+    files = [args.binary, args.worker, Path(__file__)]
+    if args.diagnose_pd or args.replay_pd:
+        files.append(Path(pd_replay.__file__))
     try:
         report["sha256"] = {str(file): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
         run(args, report)

@@ -1,43 +1,26 @@
-"""Exercise the device wire protocol without importing the GPU backend."""
+"""Exercise the Rust compute worker's loopback protocol with the CPU mock."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import select
 import socket
 import struct
-from threading import Event
 from unittest import TestCase
-from unittest.mock import Mock, patch
 
-from serving.compute_worker import ProtocolError, serve_connection
+from tests import reactor
+from tests.executor import executor_command
+from tests.wire import EOS, REPLY, Row, _batch, _pack_replies, _row
 
 
 CONFIG = struct.pack("<IIII", 0x53474C32, 4, 2, 2)
-REPLY = struct.Struct("<QQII")
-
-
-def _row(rid, ticket, start, pages, tokens):
-    header = struct.pack("<QQIII", rid, ticket, start, len(pages), len(tokens))
-    words = (*pages, *tokens)
-    return header + struct.pack(f"<{len(words)}I", *words)
-
-
-def _batch(*rows):
-    return struct.pack("<I", len(rows)) + b"".join(rows)
-
-
-def _serve(connection):
-    with connection:
-        serve_connection(connection, "mock")
 
 
 @contextmanager
 def _worker():
-    client, server = socket.socketpair()
-    with ThreadPoolExecutor(max_workers=1) as executor, client, server:
-        client.settimeout(3)
-        done = executor.submit(_serve, server)
-        yield client, done
+    with ExitStack() as stack:
+        process = reactor.start_process(stack, *executor_command("mock"), capture_stderr=True)
+        port = reactor.listen_port(process.stdout, b"DEVICE")
+        with socket.create_connection((reactor.HOST, port), timeout=3) as client:
+            yield client, process
 
 
 class ComputeWorker(TestCase):
@@ -45,7 +28,7 @@ class ComputeWorker(TestCase):
         prefix = _row(1, 101, 0, (0, 3), (11, 22))
         first = _row(2**32 + 2, 2**40 + 1, 2, (0, 1), (33,))
         second = _row(2**32 + 3, 2**40 + 2, 2, (0, 2), (44,))
-        with _worker() as (client, done), client.makefile("rb") as replies:
+        with _worker() as (client, process), client.makefile("rb") as replies:
             client.sendall(CONFIG + _batch(prefix))
             self.assertEqual(replies.read(4), b"RDY2")
             self.assertEqual(REPLY.unpack(replies.read(REPLY.size)), (1, 101, 118, 0))
@@ -56,78 +39,59 @@ class ComputeWorker(TestCase):
             )
             client.shutdown(socket.SHUT_WR)
             self.assertEqual(replies.read(1), b"")
-            done.result(timeout=3)
+            self.assertEqual(process.wait(timeout=3), 0)
 
-    def test_reply_waits_for_quiescence_and_marks_eos(self):
-        syncing = Event()
-        release = Event()
-
-        def synchronize():
-            syncing.set()
-            if not release.wait(timeout=3):
-                raise TimeoutError("test did not release synchronization")
-
+    def test_no_early_receipt_for_a_fragmented_batch(self):
         request = _batch(_row(1, 101, 0, (0,), (1,)), _row(2, 102, 0, (1,), (2,)))
-        adapter = (lambda rows: [151645, 17], synchronize, frozenset({151645}))
-        with patch("serving.compute_worker._load_model", return_value=adapter):
-            with _worker() as (client, done), client.makefile("rb") as replies:
-                client.sendall(CONFIG + request)
-                self.assertEqual(replies.read(4), b"RDY2")
-                try:
-                    self.assertTrue(syncing.wait(timeout=3))
-                    self.assertEqual(select.select([client], [], [], 0.05)[0], [])
-                finally:
-                    release.set()
-                self.assertEqual(
-                    list(REPLY.iter_unpack(replies.read(2 * REPLY.size))),
-                    [(1, 101, 151645, 1), (2, 102, 17, 0)],
-                )
-                client.shutdown(socket.SHUT_WR)
-                done.result(timeout=3)
+        with _worker() as (client, process), client.makefile("rb") as replies:
+            client.sendall(CONFIG)
+            self.assertEqual(replies.read(4), b"RDY2")
+            client.sendall(request[:-1])
+            self.assertEqual(select.select([client], [], [], 0.05)[0], [])
+            client.sendall(request[-1:])
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(
+                list(REPLY.iter_unpack(replies.read())),
+                [(1, 101, reactor.expected_tokens([1], 1)[0], 0),
+                 (2, 102, reactor.expected_tokens([2], 1)[0], 0)],
+            )
+            self.assertEqual(process.wait(timeout=3), 0)
 
-    def test_failed_synchronization_closes_without_reply(self):
-        forward = Mock(return_value=[7])
-        synchronize = Mock(side_effect=RuntimeError("device failure"))
-        adapter = (forward, synchronize, frozenset())
-        with patch("serving.compute_worker._load_model", return_value=adapter), _worker() as (client, done):
-            client.sendall(CONFIG + _batch(_row(1, 101, 0, (0,), (1,))))
-            with self.assertRaisesRegex(RuntimeError, "device failure"):
-                done.result(timeout=3)
-            self.assertEqual(client.recv(4), b"RDY2")
-            self.assertEqual(client.recv(1), b"")
-        forward.assert_called_once()
-        synchronize.assert_called_once()
+    def test_fault_codec_marks_only_stop_tokens(self):
+        # The checksum worker never emits EOS. Fault tests inject these replies.
+        rows = [Row(i, 100 + i, 0, [i], [1]) for i in range(1, 4)]
+        packed = _pack_replies(rows, [151645, 17, 151643], EOS)
+        self.assertEqual(list(struct.iter_unpack("<QQII", packed)), [
+            (1, 101, 151645, 1), (2, 102, 17, 0), (3, 103, 151643, 1),
+        ])
+        with self.assertRaises(ValueError):
+            _pack_replies(rows, [17], EOS)
 
-    def test_rejects_whole_batch_before_forward(self):
+    def test_rejects_whole_batch_without_any_receipt(self):
         first = _row(1, 101, 0, (0,), (1,))
         reads_first = _row(2, 102, 2, (0, 2), (2,))
         for label, data, detail in (
             ("bad magic", b"\0" * 16, "magic"),
-            ("oversized config", struct.pack("<IIII", 0x53474C32, 2**30, 2, 2), "dimensions"),
+            ("oversized config", struct.pack("<IIII", 0x53474C32, 2**30, 2, 2), "layout"),
             ("row count", CONFIG + struct.pack("<I", 3), "batch count"),
             ("token count", CONFIG + _batch(struct.pack("<QQIII", 1, 101, 0, 1, 2**32 - 1)), "span"),
             ("page index", CONFIG + _batch(first, _row(2, 102, 0, (4,), (2,))), "page table"),
-            ("duplicate page", CONFIG + _batch(_row(1, 101, 0, (0, 0), (1, 2, 3))), "page table"),
+            ("duplicate page", CONFIG + _batch(_row(1, 101, 0, (0, 0), (1, 2, 3))), "duplicate page"),
             ("duplicate ticket", CONFIG + _batch(first, _row(2, 101, 0, (1,), (2,))), "identity"),
             ("write overlap", CONFIG + _batch(first, _row(2, 102, 0, (0,), (2,))), "write page"),
             ("write then read", CONFIG + _batch(first, reads_first), "write page"),
             ("read then write", CONFIG + _batch(reads_first, first), "write page"),
+            ("invalid token", CONFIG + _batch(first, _row(2, 102, 0, (1,), (151936,))), "vocabulary"),
             ("truncated frame", CONFIG + _batch(first)[:-1], "truncated"),
         ):
-            with self.subTest(label=label):
-                forward = Mock()
-                adapter = (forward, lambda: None, frozenset())
-                with (
-                    patch("serving.compute_worker._load_model", return_value=adapter),
-                    _worker() as (client, done),
-                ):
-                    client.sendall(data)
-                    if label == "truncated frame":
-                        client.shutdown(socket.SHUT_WR)
-                    with self.assertRaisesRegex(ProtocolError, detail):
-                        done.result(timeout=3)
-                    with suppress(ConnectionResetError):
-                        if data.startswith(CONFIG):
-                            self.assertEqual(client.recv(4), b"RDY2")
-                        self.assertEqual(client.recv(1), b"")
-                forward.assert_not_called()
+            with self.subTest(label=label), _worker() as (client, process), client.makefile("rb") as replies:
+                client.sendall(data[:len(CONFIG)])
+                if data.startswith(CONFIG):
+                    self.assertEqual(replies.read(4), b"RDY2")
+                    client.sendall(data[len(CONFIG):])
+                if label == "truncated frame":
+                    client.shutdown(socket.SHUT_WR)
+                with suppress(ConnectionResetError):
+                    self.assertEqual(replies.read(1), b"")
+                self.assertEqual(process.wait(timeout=3), 1)
+                self.assertIn(detail, process.stderr.read().decode())

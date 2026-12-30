@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import select
-import sys
 
 from tests import reactor
+from tests.executor import executor_command
 from tests.reactor_worker import child, sample
 
 
@@ -49,7 +49,7 @@ def exercise(port):
 
 
 def run(binary):
-    with child(sys.executable, "-B", "-m", "serving.tier_device", "--model", "mock") as worker:
+    with child(*executor_command("mock", "tier")) as worker:
         assert select.select([worker.stdout], [], [], reactor.TIMEOUT)[0], "tier worker startup timeout"
         tag, *ports = worker.stdout.readline(128).decode("ascii").split()
         assert tag == "DEVICE" and len(ports) == 3

@@ -5,10 +5,20 @@ serves the [private token API](reactor.md) with one fixed TP2 group.
 Start both rank listeners before the host. The host owns launch permits,
 request tickets and HTTP publication. Rank 0 is the fixed leader.
 
-Use the [CPU or two-GPU test harness](#tests) to launch compatible rank
-listeners. The tested GPU path is a synthetic Nemotron-H fixture with
-NCCL and two ranks. It has a 131,072-entry token layout. Real checkpoints,
-larger groups, disaggregation and HiCache are outside this mode's coverage.
+Use `--mode tp` with `--model mock` for CPU checks or `--model hybrid-slice`
+for a synthetic Nemotron-H slice. Start the [default executor](device.md#cpu-quick-start)
+on a host with two visible CUDA devices and `libnccl.so.2` for the latter.
+Each rank has its own port. Pass both ports from the `DEVICE` banner to
+the host in order.
+
+```sh
+"$DEVICE" --mode tp --model hybrid-slice --port 0 --rank-port 0
+# In another terminal
+"$BINARY" --serve-tp2 9010 "$LEADER_PORT" "$FOLLOWER_PORT"
+```
+
+The fixture has a 131,072-entry token layout. Real checkpoints, larger
+groups, disaggregation and HiCache are outside this mode's coverage.
 
 ## What the controller checks
 
@@ -20,8 +30,10 @@ the first row's unique ticket and the agreed number of collectives. The host
 sends the identical descriptor to both workers, including request IDs, ticket
 numbers, offsets, page tables and input tokens. Both workers must agree on
 the descriptor and exact ordered script before READY. The controller checks
-the announced counts. The GPU fixture compares the descriptors and scripts
-over Gloo.
+the announced counts. The [Rust coordinator](../native/executor/src/rank.rs)
+pairs the commands from the two sockets before acting on either. It rejects
+unequal descriptors, reused tickets, out-of-order permits and an early
+commit. Both ranks run in one process.
 
 A permit authorizes the local computation leading up to exactly one scripted
 collective, including the final sampling step on the last ordinal. The next
@@ -86,20 +98,32 @@ duplicates, mixed incarnations and inconsistent results.
 .venv/bin/python -B -m tests.tp_reactor --binary "$BINARY"
 ```
 
-The [GPU test](../tests/tp_nccl.py) starts the same host with two rank
-listeners on one machine. Use the CUDA dependencies of the
-[synthetic rank test](../tests/ranks.py). Each committed batch executes
-five BF16 all-reduces and a vocabulary gather over NCCL. The fixture
-issues three cold Stops before the first permit, after enqueue of the
-second reduction, and after enqueue of the final gather. It checks
-synchronized state, logits and streamed tokens against the reference,
-as well as launches, decode, reuse at a deliberately retained
-128-token checkpoint and drain. Each rank writes a separate report.
+The [paired CPU test](../tests/native_ranks.py) drives the Rust
+checksum worker through aborts before, during and after the two mock
+operations. It also tests shared read-only prefixes, conflicting writes
+and disconnects. The GPU test exercises
+the [synthetic hybrid slice](hybrid-lab.md) with two local ranks, five
+BF16 all-reduces and one vocabulary all-gather per complete plan. Use a
+fresh results directory.
 
 ```sh
-.venv/bin/python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
-    --module tests.tp_nccl --binary "$BINARY" --output results
+.venv/bin/python -B -m tests.native_ranks --executor "$DEVICE" --binary "$BINARY"
+.venv/bin/python -B -m tests.tp_parity --executor "$DEVICE" --binary "$BINARY" --output results
 ```
+
+The GPU test writes `tp-parity.json`. It checks the two ranks' full
+BF16 logit vectors for bitwise agreement and uses a separate PyTorch
+reference on CPU for cold recomputation. It also exercises three Stops
+by holding READY or DONE replies, a warm hit and two concurrent forks.
+
+## Historical runs
+
+The former Python GPU harness used Gloo for descriptor agreement. It
+issued three cold Stops before the first permit, after enqueue of the
+second reduction and after enqueue of the final gather. It checked
+synchronized state, logits, streamed IDs, launches, decode, reuse at a
+retained 128-token checkpoint and drain. These findings predate the
+single-process Rust worker.
 
 In the recorded two-L4 run `modesTP6`, each rank launched 38 NCCL
 collectives. Both ranks released three aborted and five committed plans

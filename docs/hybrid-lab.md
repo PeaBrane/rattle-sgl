@@ -3,32 +3,28 @@
 This is a hardware correctness test for a shortened BF16 Nemotron-H stack.
 The public [NVIDIA Nemotron 3 Nano 30B-A3B configuration](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/config.json)
 and [model implementation](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/bf77c3174f68ad409e1c2aa60daeb46e32d1c606/modeling_nemotron_h.py)
-define the shapes and operators. The test constructs synthetic weights locally
-on each GPU with seed 20261226. It loads no checkpoint and serves no chat.
+define the shapes and operators. The [Rust TP2 worker](tp_native.md)
+uses synthetic weights and two local ranks in one process. It loads
+no checkpoint. The public chat demo runs separately.
 
 ## Run
 
-Use a clean working directory with this checkout, the checked Linux executable,
-two visible NVIDIA L4 GPUs, NCCL and CUDA profiling enabled. The target image is
-`lmsysorg/sglang:v0.5.6.post2`. SGLang internal APIs are release-specific.
-Run from the repository root in that image.
+Use the [checked Linux host](build.md#local-build), the
+[default executor](device.md#python-free-qwen-worker), two visible GPUs
+and `libnccl.so.2`. The test uses PyTorch for the CPU reference. Run
+from the repository root and check the [TP2 report](tp_native.md#tests).
 
 ```sh
-torchrun --standalone --nproc-per-node=2 -m tests.hybrid_lab /tmp/sgl
+.venv/bin/python -B -m tests.tp_parity --binary "$BINARY" --executor "$DEVICE" --output results
 ```
 
-The remote runner requests two L4 GPUs and consumes Modal compute. Use a new
-output path for each run.
+The equivalent remote probe consumes two L4s on Modal. Use a fresh
+output directory. `--mode tp-native` runs the same probe.
 
 ```sh
-modal run tools/validate.py --binary "$BINARY" --mode hybrid --out results/hybrid-trial
+modal run tools/validate.py --binary "$BINARY" --executor "$DEVICE" \
+    --mode hybrid --out results/hybrid-trial
 ```
-
-Require exit code zero and `passed: true` in both `hybrid-0.json` and
-`hybrid-1.json`. The standalone command writes these under `results/`.
-The Modal runner also saves the launch receipt, GPU inventory and source
-hashes. A missing report, missing GPU kernel family or partial run leaves the
-corresponding hardware coverage unverified.
 
 ## What runs
 
@@ -49,7 +45,18 @@ connection.
 | ReLU² routed experts | 128 experts, 1,856 wide, top 6 | All 128 sharded to width 928 |
 | Shared expert | 3,712 wide | 1,856 wide |
 
-The Rattle process runs only on rank zero. It admits one cold request with a
+The Rust executor uses native CUDA kernels, five BF16 all-reduces and
+one logits all-gather per complete plan. The checked host issues launch
+permits and receives both ranks' completions over the [TP2 wire](tp_native.md#private-loopback-wire).
+
+### Earlier Python fixture
+
+The remaining sections describe the earlier Python implementation with
+seed 20261226 and the SGLang 0.5.6.post2 image. The launch traces, GPU
+memory and numerical results belong to that implementation. The Rust
+worker uses a different deterministic weight generator.
+
+In that fixture the Rattle process runs only on rank zero. It admits one cold request with a
 147-token prompt, then two requests sharing the first 128 tokens and diverging
 on their 19-token suffixes. Rattle supplies the physical 16-token pages, limits
 and tickets. A versioned broadcast distributes each plan. Each rank validates
@@ -136,14 +143,13 @@ MoE tuning table did not have a matching entry for this L4 case. It used
 a default configuration and the trace confirmed actual fused GPU kernels.
 There was no full-depth production run to compare dispatch choices.
 
-Run `python tools/check_hybrid.py results/hybrid` on collected reports.
-The post-run checker also rejects missing repeated launches and mismatched
+The original post-run checker rejected missing repeated launches and mismatched
 collective sizes. All seven plans on both ranks recorded two convolutions,
 two scans or updates, four expert launches, one paged attention kernel,
 five reductions and one gather. Removing one reduction, gather, expert
 launch or recurrent launch from the second rank failed validation. The
 original generic launcher receipt carried the CPU seed count. Both rank
-reports identify the actual fixed seed. The updated launcher separates them.
+reports identify the actual fixed seed. A later launcher separated them.
 
 ## Evidence audit (2026-12-26 PT)
 

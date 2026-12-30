@@ -8,7 +8,7 @@ from random import Random
 import select
 import struct
 
-from serving.driver import Mock, Row
+from tests.fixtures.driver import PageChecksums, Row
 from tests import native_device, reactor
 from tests.reactor_worker import child
 
@@ -20,7 +20,7 @@ class Pipeline(reactor.Worker):
         magic, self.pages, self.width, self.limit = self.unpack("4I")
         assert magic == 0x53474C33, hex(magic)
         assert (self.pages, self.width, self.limit) == (256, 16, 8)
-        self.model = Mock(self.pages, self.width)
+        self.checksums = PageChecksums(self.pages, self.width)
         self.tickets = set()
         self.pending = {}
         link.sendall(b"RDY2")

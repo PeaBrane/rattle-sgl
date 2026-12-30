@@ -5,11 +5,9 @@ from collections import defaultdict
 from contextlib import contextmanager
 import json
 from pathlib import Path
-import socket
-import sys
 from tempfile import TemporaryDirectory
 
-from serving import pd_device
+from tests.lane_proxy import Hold, traced
 from tests import pd_qwen, reactor
 from tests.reactor_worker import child, sample
 
@@ -23,36 +21,26 @@ PRESSURE_OWNER = 8
 PRESSURE_RID = 9
 
 
-def device(trace, gate_fd):
-    with socket.socket(fileno=gate_fd) as gate, trace.open("w", encoding="utf-8") as log:
-        gate.settimeout(reactor.TIMEOUT)
-
-        class HeldReply(pd_device._Trace):
-            def record(self, lane, rows, started, marks):
-                super().record(lane, rows, started, marks)
-                if any((lane, row.rid) in (("dp", CANCEL_RID), ("decode", PRESSURE_OWNER)) for row in rows):
-                    # The operation has run but the worker has not acknowledged it.
-                    gate.sendall(b"H")
-                    assert gate.recv(1) == b"R", "missing receipt release"
-
-        pd_device.serve("mock", HeldReply(log))
-
-
 @contextmanager
 def instance(binary, mode, trace):
-    gate, worker_gate = socket.socketpair()
-    with gate, worker_gate:
-        gate.settimeout(reactor.TIMEOUT)
-        fd = worker_gate.fileno()
-        with child(sys.executable, "-B", "-m", "tests.pd_lazy", "_device", str(fd), trace,
-                   pass_fds=(fd,)) as worker:
-            worker_gate.close()
-            ports = pd_qwen.device_ports(worker, 4)
+    gates = {("dp", CANCEL_RID): Hold(), ("decode", PRESSURE_OWNER): Hold()}
+
+    def hold(lane, rows, reply):
+        for row in rows:
+            gate = gates.get((lane.name, row.rid))
+            if gate:
+                gate.pause()
+
+    with traced("pd", trace, hold) as ports:
+        try:
             with child(binary, mode, "0", *ports, "--kv-events") as host:
                 port = reactor.listen_port(host.stdout)
                 reactor.wait_metrics(port, **reactor.IDLE, terminals=0, hits=0, stale=0)
-                yield port, gate
+                yield port, gates
                 assert reactor.request_json(port, "POST", "/drain", status=202) == {"draining": True}
+        finally:
+            for gate in gates.values():
+                gate.release.set()
 
 
 def recover_backfill(port, gate, prompt, limit, prefix):
@@ -60,7 +48,7 @@ def recover_backfill(port, gate, prompt, limit, prefix):
     pins = len(prefix) // WIDTH
     demand = (len(prompt) + limit - 2) // WIDTH + 1
     with reactor.generate(port, CANCEL_RID, prompt, limit) as stream:
-        assert gate.recv(1) == b"H", "missing issued backfill"
+        gate.wait()
         held = reactor.wait_metrics(port, active=1, waiting=0, inflight=1, terminals=4,
                                     pinned=pins, committed=demand)
         with reactor.generate(port, RECOVERY_RID, prompt, limit) as waiting:
@@ -73,7 +61,7 @@ def recover_backfill(port, gate, prompt, limit, prefix):
             reactor.wait_metrics(port, active=2, waiting=0, inflight=1, terminals=5, cancelled=1,
                                  pinned=pins, committed=committed)
             reactor.check_prefix_cache(port, prefix)
-            gate.sendall(b"R")
+            gate.release.set()
             reactor.check_events(waiting, RECOVERY_RID, expected)
     reactor.wait_metrics(port, **reactor.IDLE, terminals=6, cancelled=1, stale=0)
     with reactor.generate(port, CANCEL_RID, prompt, 1, status=409):
@@ -86,14 +74,14 @@ def check_pressure(port, gate, history):
     expected = reactor.expected_tokens(peer, 2)
     with reactor.generate(port, PRESSURE_OWNER, peer, 2) as stream:
         assert reactor.read_event(stream) == {"id": PRESSURE_OWNER, "token": expected[0]}
-        assert gate.recv(1) == b"H", "missing issued peer decode"
+        gate.wait()
         reactor.wait_metrics(port, active=1, inflight=1, terminals=7)
         # The short append would fit on D while idle. With D busy, the
         # backfill and prompt extension must complete independently on P.
         short = history + [9000]
         assert sample(port, PRESSURE_RID, short, 1) == reactor.expected_tokens(short, 1)
         reactor.wait_metrics(port, active=1, inflight=1, terminals=8)
-        gate.sendall(b"R")
+        gate.release.set()
         reactor.check_events(stream, PRESSURE_OWNER, expected[1:])
     reactor.wait_metrics(port, **reactor.IDLE, terminals=9, cancelled=1, stale=0)
 
@@ -103,7 +91,6 @@ def lane_steps(trace):
     tickets, frontier = set(), defaultdict(int)
     for line in trace.read_text(encoding="utf-8").splitlines():
         batch = json.loads(line)
-        assert not batch["cuda"], batch
         row, = batch["rows"]
         rid, ticket = row["rid"], row["ticket"]
         assert ticket > frontier[rid] and ticket not in tickets, row
@@ -134,13 +121,15 @@ def workload():
 
 def exercise(binary, mode, cases, trace):
     observed = {}
-    with instance(binary, mode, trace) as (port, gate):
+    with instance(binary, mode, trace) as (port, gates):
         terminals = 0
         cancelled = 0
         for rid, (prompt, limit) in cases.items():
             if mode == LAZY and rid == RECOVERY_RID:
                 long, _ = cases[4]
-                observed[rid] = recover_backfill(port, gate, prompt, limit, (long + observed[4])[:352])
+                observed[rid] = recover_backfill(
+                    port, gates["dp", CANCEL_RID], prompt, limit, (long + observed[4])[:352],
+                )
                 terminals += 2
                 cancelled += 1
                 continue
@@ -150,7 +139,7 @@ def exercise(binary, mode, cases, trace):
             if rid == 1:
                 reactor.check_prefix_cache(port, (prompt + observed[rid])[:176])
         if mode == LAZY and RECOVERY_RID in observed:
-            check_pressure(port, gate, cases[RECOVERY_RID][0] + observed[RECOVERY_RID])
+            check_pressure(port, gates["decode", PRESSURE_OWNER], cases[RECOVERY_RID][0] + observed[RECOVERY_RID])
     return observed, lane_steps(trace)
 
 
@@ -195,10 +184,6 @@ def run(binary):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["_device"]:
-        _, _, fd, trace = sys.argv
-        device(Path(trace), int(fd))
-    else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--binary", required=True, type=Path)
-        run(parser.parse_args().binary.resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    run(parser.parse_args().binary.resolve())

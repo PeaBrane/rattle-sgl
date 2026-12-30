@@ -13,7 +13,7 @@ communicate over streaming Chat Completions.
 | Run the agent with an existing endpoint | [Build the CLI and turn controller](../native/agent/README.md#run) | [Steer, stop and branch](../native/agent/README.md#limits-and-guarantees) |
 | Test a server without weights | [Build the checked host](build.md#local-build) | [Stream from a mock worker](../README.md#stream-a-request-on-linux) |
 | Serve Qwen3-0.6B | [Start a GPU worker](device.md#qwen3-06b-on-linux) | [Add HTTP and gRPC](native.md#run-one-model) or [connect an agent](agents.md) |
-| Serve without Python | [Build the Rust Qwen3 worker](device.md#python-free-qwen-worker) | [Run the two-batch pipeline](device.md#two-batches-in-flight) and [check parity](device.md#reproduce-the-checks) |
+| Test GPU execution | [Build the Rust Qwen3 worker](device.md#python-free-qwen-worker) | [Run the two-batch pipeline](device.md#two-batches-in-flight) and [check parity](device.md#reproduce-the-checks) |
 | Update an older installation | [Retired Python server and replacement commands](http.md) | [Token protocol and cancellation](reactor.md) |
 
 ## Choose a serving mode
@@ -28,7 +28,7 @@ communicate over streaming Chat Completions.
   A router hint still needs worker validation.
 - **Change execution.** [Speculative decoding](spec-native.md) and
   [two-rank dispatch](tp_native.md) have separate worker contracts. See
-  [rank coordination](ranks.md) for the standalone hardware exercise.
+  [rank coordination](ranks.md) for the CPU wire test and historical hardware exercise.
 
 Each guide states its tested configurations. Enabling every option together
 is outside the available evidence.

@@ -1,74 +1,41 @@
-"""Synthetic TP1 sparse indexer on CUDA. Requires the checked scheduler and CUPTI."""
+"""Native DSA indexer against unpaged projections, FP64 scores and Rattle."""
 
 import argparse
 import hashlib
-import json
 import math
 import subprocess
-import tempfile
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
-from torch.profiler import ProfilerActivity, profile
 
-from serving.driver import Driver
-from serving.dsa import Indexer, PROFILES
+from tests.fixtures.driver import Driver
 from tests.gpu_checks import gpu_report, require
+from tests.mla import native_probe, result
 
 SEED, PAGES, PAGE, PREFIX = 20261226, 41, 64, 2176
 PREFILL = PREFIX + 1
 DEFAULT = ("deepseek-v3.2", "glm-5", "glm-5.2")
-OPS = {"q_a": "linear", "q_b": "linear", "k": "linear", "weight": "linear",
-       "rope": "cos", "encode": "amax", "store": "index_copy_", "gather": "index_select",
-       "dots": "mm", "reduce": "bmm", "mask": "masked_fill_", "topk": "topk"}
 
 
-def launches(prof, quantized):
-    """Link CUDA activities to the CPU operator inside each named forward span."""
-    with tempfile.TemporaryDirectory() as directory:
-        trace = Path(directory) / "dsa.json"
-        prof.export_chrome_trace(str(trace))
-        events = json.loads(trace.read_text())["traceEvents"]
-    kernels = [e for e in events if e.get("cat") == "kernel"]
-    require(kernels, "missing CUDA trace, requires CUPTI")
+@dataclass(frozen=True)
+class Profile:
+    tag: int
+    hidden: int
+    rank: int
+    heads: int
+    eps: float
+    theta: int
 
-    def enclosed(child, parent):
-        return (child.get("tid") == parent["tid"] and parent["ts"] <= child["ts"]
-                <= parent["ts"] + parent["dur"])
 
-    observed = {}
-    for stage, op in OPS.items():
-        if stage == "encode" and not quantized:
-            continue
-        spans = [e for e in events if e.get("cat") == "user_annotation"
-                 and e.get("name") == "dsa/" + stage and "dur" in e]
-        require(len(spans) == 1, f"{stage} annotation missing or repeated")
-        calls = [e for e in events if e.get("cat") == "cpu_op" and e["name"] == "aten::" + op
-                 and enclosed(e, spans[0])]
-        require(calls, f"{stage} missing aten::{op}")
-        contained = [e for e in events if e.get("cat") in ("cpu_op", "cuda_runtime", "cuda_driver")
-                     and any(enclosed(e, call) for call in calls)]
-        correlations = {e["args"]["correlation"] for e in contained
-                        if e.get("args", {}).get("correlation", 0) > 0}
-        external = {e["args"]["External id"] for e in contained
-                    if e.get("args", {}).get("External id", 0) > 0}
-        selected = [e for e in kernels if e["args"].get("correlation") in correlations
-                    or e["args"].get("External id") in external]
-        require(selected, f"{stage} has no correlated GPU kernel")
-        if stage == "topk":
-            require(any(any(part in e["name"].lower() for part in ("topk", "sort", "radix"))
-                        for e in selected), "missing CUDA selection kernel")
-        records = []
-        for e in selected:
-            geo = {k: e["args"].get(k) for k in ("grid", "block")}
-            require(all(v and len(v) == 3 and min(v) > 0 for v in geo.values()),
-                    f"missing launch geometry for {stage}")
-            records.append(dict(name=e["name"], **geo))
-        observed[stage] = dict(op=op, inputs=calls[0].get("args", {}).get("Input Dims"),
-                               kernels=records)
-    return observed
+PROFILES = {
+    "deepseek-v3.2": Profile(1, 7168, 1536, 64, 1e-6, 10_000),
+    "glm-5": Profile(2, 6144, 2048, 32, 1e-5, 1_000_000),
+    "glm-5.1": Profile(3, 6144, 2048, 32, 1e-5, 1_000_000),
+    "glm-5.2": Profile(4, 6144, 2048, 32, 1e-5, 8_000_000),
+    "glm-5.3": Profile(5, 6144, 2048, 32, 1e-5, 8_000_000),
+}
 
 
 def fixtures(cfg):
@@ -141,9 +108,8 @@ def score_reference(q, keys, weights):
     return torch.cat(parts)
 
 
-def validate(result, history, row, cfg, weights):
-    selection, scores, q, keys, heads = result
-    require(all(t.is_cuda for t in (selection.logical, scores, q, keys, heads)), "CPU fallback")
+def validate(observed, history, row, cfg, weights):
+    selection, scores, q, keys, heads = observed
     require(tuple(scores.shape) == (len(row.tokens), len(history)), "wrong score matrix")
     projected = reference(history, row.start, cfg, weights)
     errors = {name: error(name, actual, want, limit) for name, actual, want, limit in zip(
@@ -157,7 +123,7 @@ def validate(result, history, row, cfg, weights):
     errors["integrated"] = error("integrated", scores[valid], score_reference(*projected)[valid], 0.02)
 
     # Exact selection by value, including ties. Full CPU sort shares no CUDA selection code.
-    choices, matrix = selection.logical.cpu(), scores.cpu()
+    choices, matrix = selection.cpu(), scores.cpu()
     sorted_scores = matrix.sort(dim=1, descending=True, stable=True).values[:, :2048]
     require(choices.shape == sorted_scores.shape, "wrong selection width")
     require(torch.equal(choices == -1, torch.isneginf(sorted_scores)), "padding drift")
@@ -173,7 +139,7 @@ def validate(result, history, row, cfg, weights):
     # Compare membership against FP64 as well, permitting only differences at the cutoff.
     long_rows = torch.arange(row.start, len(history), device="cuda") >= 2048
     visible = oracle.masked_fill(~valid, -torch.inf)[long_rows]
-    picks = selection.logical[long_rows]
+    picks = selection[long_rows]
     min_taken = visible.gather(1, picks).amin(1)
     max_missed = visible.scatter(1, picks, -torch.inf).amax(1)
     inversion = (max_missed - min_taken).max().item()
@@ -185,35 +151,13 @@ def validate(result, history, row, cfg, weights):
                 exact_cpu_sort_rows=len(choices))
 
 
-def check_reuse(selection, row, model):
-    identity = (model, row.rid, row.ticket, row.start, row.start + len(row.tokens))
-    allowed = [2, 3, 4, 5] if model in (4, 5) else [2]
-    for layer in allowed:
-        require(selection.consume(*identity, layer) is selection.logical, "selection copied")
-    bad = [(*identity, layer) for layer in [1, 3, 4, 5, 6, 78] if layer not in allowed]
-    for i in range(len(identity)):
-        changed = list(identity)
-        changed[i] += 1
-        bad.append((*changed, 2))
-    bad.append((*identity, 2, True))
-    for args in bad:
-        try:
-            selection.consume(*args)
-        except ValueError:
-            continue
-        raise AssertionError(f"accepted stale or incorrect producer {args}")
-    return dict(accepted_layers=allowed, rejected=len(bad))
-
-
 def replay(selection, row, model, slots, guard, export):
     # Last sparse row of each actual scheduler operation, with all selected ranks.
     end = row.start + len(row.tokens)
     consumer = 5 if model >= 4 else 2
-    # Check the producer against the live plan before exporting the common stamp.
-    logical = selection.consume(model, row.rid, row.ticket, row.start, end, consumer)
-    picks = logical[-1].cpu().tolist()
+    picks = selection[-1].cpu().tolist()
     require(len(picks) == 2048 and min(picks) >= 0 and len(set(picks)) == 2048, "bad sparse row")
-    words = [selection.model, selection.lineage, selection.ticket, selection.start, end,
+    words = [model, row.rid, row.ticket, row.start, end,
              consumer, len(slots), *slots, *picks]
     line = " ".join(map(str, words)) + "\n"
     export.write(line)
@@ -227,9 +171,13 @@ def replay(selection, row, model, slots, guard, export):
                 checked_slots=len(picks) if guard else 0, consumer=consumer, producer=2)
 
 
-def exercise(driver, cfg, report, guard, export):
-    hidden, weights = fixtures(cfg)
-    worker = Indexer(cfg, weights, PAGES)
+def exercise(driver, cfg, report, guard, export, probe, hidden, weights):
+    request, directory = probe
+    quantized = cfg.tag == 1
+    shape = (PAGES, PAGE, 128)
+    cache = torch.full(shape, 127 if quantized else torch.nan,
+                       dtype=torch.uint8 if quantized else torch.bfloat16, device="cuda")
+    scales = torch.full((PAGES, PAGE, 1), torch.nan, device="cuda")
     parent = list(range(PREFILL))
     fork = list(range(PREFIX)) + list(range(PREFILL + 1, PREFILL + 130))
     require(driver.submit(1, parent, 2), "prefill admission failed")
@@ -247,34 +195,38 @@ def exercise(driver, cfg, report, guard, export):
             shared = slots[:PREFIX // PAGE]
         else:
             require(slots[:PREFIX // PAGE] == shared, "prefix was remapped")
-        before = worker.cache.clone()
-        scales = worker.scales.clone() if cfg.tag == 1 else None
+        before, old_scales = cache, scales
         history = hidden[ids]
         entry = dict(operation=name, ticket=row.ticket, rid=rid, start=start, q=len(row.tokens),
                      k=len(ids), pages=row.pages, physical=slots)
         report["plans"].append(entry)
-        torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
-            result = worker.forward(row, history[start:], slots)
-            torch.cuda.synchronize()
-        entry["launches"] = launches(prof, cfg.tag == 1)
+        request([{**asdict(row), "pages": slots}])
+        n, end = len(row.tokens), len(ids)
+        observed = (
+            result(directory, "picks", (n, min(2048, end)), torch.int32).long(),
+            result(directory, "scores", (n, end), torch.float32),
+            result(directory, "query", (n, cfg.heads, 128)),
+            result(directory, "keys", (end, 128)),
+            result(directory, "weights", (n, cfg.heads), torch.float32),
+        )
+        cache = result(directory, "cache", shape, cache.dtype)
         # Check every untouched physical location, including previously written neighbors.
         untouched = torch.ones(PAGES * PAGE, device="cuda", dtype=torch.bool)
         touched = [slots[pos // PAGE] * PAGE + pos % PAGE for pos in range(start, len(ids))]
         untouched[touched] = False
         protected = untouched.view(PAGES, PAGE)
-        torch.testing.assert_close(before[protected], worker.cache[protected],
+        torch.testing.assert_close(before[protected], cache[protected],
                                    equal_nan=True, rtol=0, atol=0)
-        stored = worker.cache[slots].flatten(0, 1)[:len(ids)]
-        if scales is not None:
-            torch.testing.assert_close(scales[protected], worker.scales[protected],
+        stored = cache[slots].flatten(0, 1)[:len(ids)]
+        if quantized:
+            scales = result(directory, "scales", old_scales.shape, torch.float32)
+            torch.testing.assert_close(old_scales[protected], scales[protected],
                                        equal_nan=True, rtol=0, atol=0)
-            steps = worker.scales[slots].flatten(0, 1)[:len(ids)]
+            steps = scales[slots].flatten(0, 1)[:len(ids)]
             stored = stored.view(torch.float8_e4m3fn).float() * steps
-        torch.testing.assert_close(stored, result[3], rtol=0, atol=0)
-        entry["validation"] = validate(result, history, row, cfg, weights)
-        entry["reuse"] = check_reuse(result[0], row, cfg.tag)
-        entry["replay"] = replay(result[0], row, cfg.tag, slots, guard, export)
+        torch.testing.assert_close(stored, observed[3].to(stored.dtype), rtol=0, atol=0)
+        entry["validation"] = validate(observed, history, row, cfg, weights)
+        entry["replay"] = replay(observed[0], row, cfg.tag, slots, guard, export)
         torch.cuda.synchronize()
         event, = driver.complete([row], [PREFILL])
         require(event.token == PREFILL and event.finished == (name != "prefill"), "wrong retirement")
@@ -289,13 +241,14 @@ def main():
     parser.add_argument("--binary", default="./sgl")
     parser.add_argument("--guard", help="optional checked DSA row replay executable")
     parser.add_argument("--case", choices=PROFILES)
+    parser.add_argument("--worker")
     parser.add_argument("--out", type=Path, default=Path("results/dsa.json"))
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     rows = args.out.with_suffix(".rows")
     require(rows != args.out, "distinct output paths required")
     report = dict(passed=False, cases={}, seed=SEED, pages=PAGES, page_size=PAGE, budget=2048,
-                  scope="TP1 synthetic BF16 projections, PyTorch CUDA reference, FP32 scoring only",
+                  scope="TP1 synthetic BF16 projections, native CUDA indexer, FP32 scoring only",
                   guard_requested=bool(args.guard), replay_file=rows.name,
                   torch=torch.__version__, cuda=torch.version.cuda)
     with gpu_report(args.out, report):
@@ -310,7 +263,10 @@ def main():
                 case = report["cases"][name] = dict(passed=False, config=asdict(cfg), plans=[])
                 torch.manual_seed(SEED)
                 with closing(Driver(args.binary, PAGES, PAGE, 1, PREFILL)) as driver:
-                    exercise(driver, cfg, case, args.guard, export)
+                    hidden, weights = fixtures(cfg)
+                    tensors = {"hidden": hidden, **weights}
+                    with native_probe(args.worker, name, tensors) as probe:
+                        exercise(driver, cfg, case, args.guard, export, probe, hidden, weights)
                 case["passed"] = True
 
 

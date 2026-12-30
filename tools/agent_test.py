@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,7 +18,7 @@ SERVED_MODEL = "Qwen3-0.6B"
 REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
 SDK = ("openai-agents==0.30.0", "openai==3.69.1", "httpx2==2.12.0")
 FILES = (
-    "serving/__init__.py", "serving/driver.py", "serving/qwen.py", "serving/compute_worker.py",
+    "tests/fixtures/__init__.py", "tests/fixtures/driver.py", "tests/executor.py",
     "tests/__init__.py", "tests/reactor.py", "tests/reactor_worker.py", "tests/native_frontend.py",
     "tests/native_qwen.py",
 )
@@ -35,7 +36,8 @@ def run_native(root, results, model, mode):
         proc = subprocess.run(
             [sys.executable, "-Bu", "-m", "tests.native_agents", "--binary", "./sgl",
              "--frontend", "./front", "--native", mode, "--model", model, "--sdk", "/opt/sdk"],
-            cwd=root, stdout=output, stderr=log, timeout=620,
+            cwd=root, env=dict(os.environ, SGL_EXECUTOR=str(root / "executor")),
+            stdout=output, stderr=log, timeout=620,
         )
     if proc.returncode:
         return proc.returncode
@@ -60,7 +62,7 @@ def gpu(files, native):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
-        for name in ("sgl", "front"):
+        for name in ("sgl", "front", "executor"):
             (root / name).chmod(0o700)
         try:
             with (results / "devices.csv").open("wb") as output:
@@ -87,13 +89,16 @@ def checked(binary):
 
 
 @app.local_entrypoint()
-def main(binary: str, frontend: str, out: str, native: str = "base", source: str = ""):
+def main(binary: str, frontend: str, out: str, native: str = "base", source: str = "",
+         executor: str = ""):
+    # Only the local entry point can import from the checkout before staging.
+    from tests.executor import executor_path
+
     root = Path(__file__).resolve().parents[1]
     if native not in ("base", "spec", "both"):
         raise ValueError("--native must be base, spec or both")
-    names = FILES + (("serving/spec_device.py",) if native != "base" else ())
     source_root = Path(source) if source else root
-    files = {name: (source_root / name).read_bytes() for name in names}
+    files = {name: (source_root / name).read_bytes() for name in FILES}
     for name in ("tests/native_agents.py", "tests/native_wire.py", "tests/agent_client.py"):
         files[name] = (root / name).read_bytes()
     front = Path(frontend)
@@ -102,6 +107,7 @@ def main(binary: str, frontend: str, out: str, native: str = "base", source: str
     if not receipt["compatible"] or receipt["sha256"] != hashlib.sha256(files["front"]).hexdigest():
         raise ValueError("incompatible or mismatched Rust frontend")
     files["sgl"] = checked(Path(binary))
+    files["executor"] = executor_path(executor).read_bytes()
 
     output = Path(out)
     output.mkdir(parents=True, exist_ok=False)

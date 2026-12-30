@@ -8,16 +8,17 @@ import subprocess
 import sys
 
 from tests import reactor
+from tests.executor import executor_command
 from tests.native_frontend import process
 from tests.native_qwen import MODEL, ready
 from tests.reactor_worker import child
 
 
 def run(args, spec):
-    worker = "serving.spec_device" if spec else "serving.compute_worker"
+    worker = executor_command(args.model, "spec" if spec else "compute")
     mode = "--serve-spec" if spec else "--serve"
     reactor.TIMEOUT = 420
-    with child(sys.executable, "-B", "-m", worker, "--model", str(args.model)) as device:
+    with child(*worker) as device:
         device_port = reactor.listen_port(device.stdout, b"DEVICE")
         with child(args.binary.resolve(), mode, "0", str(device_port)) as host:
             host_port = reactor.listen_port(host.stdout)

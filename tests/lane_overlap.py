@@ -1,63 +1,37 @@
 """Withhold real checksum receipts to test independent host progress.
 
 The barriers establish scheduling opportunities, not concurrent GPU execution
-or a speedup. Run with --worker for the native checksum device.
+or a speedup. Use --worker to override SGL_EXECUTOR.
 """
 
 import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
-import socket
-import sys
 
-from serving import pd_device, tier_device
-from serving.compute_worker import CONFIG, COUNT, REPLY, _read_batch, _read_exact
+from tests.executor import executor_command
+from tests.wire import REPLY
+from tests.lane_proxy import PD_LANES, TIER_LANES, Relay
 from tests.native_device import MODES, device_ports
 from tests.reactor import (
-    HOST, IDLE, TIMEOUT, accept_lane, cancel, expected_tokens, finish, generate, listen_port,
+    IDLE, cancel, expected_tokens, finish, generate, listen_port,
     listener, read_event, request_json, wait_metrics,
 )
 from tests.reactor_worker import child
 from tests.tier_reactor import cache, last
 
 
-class Lane:
-    """Drive one socket pair synchronously, forwarding the original frame bytes."""
-
-    def __init__(self, stack, listener, target, config, name):
-        self.name = name
-        self.host, self.plans = accept_lane(stack, listener)
-        self.device = stack.enter_context(socket.create_connection((HOST, target), TIMEOUT))
-        self.replies = stack.enter_context(self.device.makefile("rb"))
-        self.device.sendall(_read_exact(self.plans, config.size))
-        self.host.sendall(_read_exact(self.replies, 20))
-        self.pending = None
-        self.count = 0
-        self.frame = bytearray()
-
-    def read(self, size):
-        data = _read_exact(self.plans, size)
-        self.frame.extend(data)
-        return data
+class Lane(Relay):
+    pending = None
+    count = 0
 
     def step(self, rid, start=None, tokens=None, *, hold=False):
         assert self.pending is None, self.name
-        self.frame.clear()
-        count, = COUNT.unpack(self.read(COUNT.size))
-        assert count == 1, (self.name, count)
-        if self.name in ("spill", "restore"):
-            row, = tier_device._read_copies(self, count, self.name == "restore")
-        else:
-            row, = _read_batch(self, count, tier_device.PAGES, tier_device.WIDTH)
+        rows, self.pending, _, _ = self.exchange()
+        row, = rows
+        if self.name not in ("spill", "restore"):
             assert (row.start, row.tokens) == (start, tokens), (self.name, row)
-        assert row.rid == rid, (self.name, row)
-        self.device.sendall(self.frame)
-        self.pending = _read_exact(self.replies, REPLY.size)
-        identity, ticket, token, eos = REPLY.unpack(self.pending)
-        assert (identity, ticket, eos) == (rid, row.ticket, 0), self.name
-        if self.name in ("pd", "dp", "spill", "restore"):
-            assert token == 0, self.name
+        assert row.rid == rid and REPLY.unpack(self.pending)[3] == 0, row
         self.count += 1
         if not hold:
             self.release()
@@ -65,7 +39,7 @@ class Lane:
 
     def release(self):
         assert self.pending is not None, self.name
-        self.host.sendall(self.pending)
+        self.link.sendall(self.pending)
         self.pending = None
 
 
@@ -230,20 +204,17 @@ def run(binary, worker, mode):
     if mode == "pd":
         # This regression deliberately holds all four lanes including eager writeback.
         flag = "--serve-pd-eager"
-    module = pd_device if mode == "pd" else tier_device
-    command = [worker, "--mode", mode] if worker else [sys.executable, "-B", "-m", module.__name__]
-    with child(*command, "--model", "mock") as device, ExitStack() as stack:
+    names = PD_LANES if mode == "pd" else TIER_LANES
+    with child(*executor_command("mock", mode, worker=worker)) as device, ExitStack() as stack:
         targets = device_ports(device, count)
         listeners = [listener(stack) for _ in targets]
         ports = [str(sock.getsockname()[1]) for sock in listeners]
         host = stack.enter_context(child(binary, flag, "0", *ports, "--kv-events"))
-        config = CONFIG if mode == "pd" else tier_device.CONFIG
-        lanes = [Lane(stack, sock, target, config, name) for sock, target, name
-                 in zip(listeners, targets, module.LANES, strict=True)]
+        lanes = [Lane(stack, *args) for args in zip(listeners, targets, names, strict=True)]
         port = listen_port(host.stdout)
         report = (split if mode == "pd" else tier)(port, *lanes)
         for lane in lanes:
-            assert lane.pending is None and lane.plans.read(1) == b"", lane.name
+            assert lane.pending is None and lane.reader.read(1) == b"", lane.name
         report["receipts"] = {lane.name: lane.count for lane in lanes}
         return report
 

@@ -6,10 +6,10 @@ from http.client import HTTPConnection
 import json
 from pathlib import Path
 import socket
-import sys
 from time import monotonic, sleep
 
 from tests import reactor
+from tests.executor import executor_command
 from tests.native_frontend import process
 from tests.reactor_worker import child, reference
 
@@ -81,7 +81,7 @@ def run(binary, frontend, model):
     assert len(prompt) == 150
     expected = tokenizer.decode(oracle(prompt, 6), clean_up_tokenization_spaces=False)
     reactor.TIMEOUT = 500
-    with child(sys.executable, "-m", "serving.compute_worker", "--model", str(model)) as worker:
+    with child(*executor_command(model)) as worker:
         device = reactor.listen_port(worker.stdout, b"DEVICE")
         with child(binary, "--serve", "0", str(device)) as engine:
             host = reactor.listen_port(engine.stdout)

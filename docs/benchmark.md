@@ -10,8 +10,10 @@ have separate validation paths.
 ## Native executor concurrency pilot
 
 Use the Linux checked host, frontend and guard scripts described below.
-Build the [GPU executor](device.md) against the image's Python ABI.
-The older sequential comparisons use the Python worker.
+Set `DEVICE` to the [Linux release executor](device.md#qwen3-06b-on-linux).
+All current Rattle benchmark arms use this Rust binary. The published
+measurements predate removal of the Python model worker and the PyTorch
+adapter in the Rust executor. A new run measures a different backend.
 
 ```sh
 .venv/bin/python -B -m unittest tests.native_bench tests.scale
@@ -56,7 +58,8 @@ and chat templates are outside the measurement. There is no distributed
 router. See [results and limits](../notes/measurements.md).
 
 Build the release frontend on Linux and run the synthetic fixtures first.
-Set `BINARY` to the checked Linux host beside its matching `.verdict`.
+Set `BINARY` to the checked Linux host beside its matching `.verdict` and
+`DEVICE` to the Linux release executor.
 The [Modal runner](../tools/validate.py) pins Qwen3-0.6B to revision
 `c1899de289a04d12100db370d81485cdf75e47ca`. The measured SGLang
 0.5.6.post2 image used Torch 2.9.1+cu129, FlashInfer 0.5.3 and
@@ -73,11 +76,11 @@ cargo build --release --locked --manifest-path native/frontend/Cargo.toml
 FRONTEND=native/frontend/target/release/rattle-dynamo
 .venv/bin/python -B -m unittest tests.native_bench
 modal run tools/validate.py --mode native --binary "$BINARY" \
-  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/native
 modal run tools/validate.py --mode native-eight --binary "$BINARY" \
-  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native-eight
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/native-eight
 modal run tools/validate.py --mode native-tickets --binary "$BINARY" \
-  --frontend "$FRONTEND" --guards "$GUARDS" --out results/native-tickets
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/native-tickets
 ```
 
 [The launcher](../bench/native_run.py) loads both servers with the same
@@ -90,7 +93,8 @@ remote runner. From the run directory, use the following command with
 `1`, `8` or `tickets` for the desired workload.
 
 ```sh
-PYTHONPATH="$REPO" "$REPO/.venv/bin/python" -m bench.native_run "$MODEL" 1
+SGL_EXECUTOR="$DEVICE" PYTHONPATH="$REPO" \
+    "$REPO/.venv/bin/python" -B -m bench.native_run "$MODEL" 1
 ```
 
 The workload varies the last digit after a 512-token inventory prefix
@@ -131,8 +135,8 @@ paired p95 latency ratio must be at most 1.05. All pairs count.
 
 ## Isolated server resources
 
-Use the same checked binary, release frontend and ticket workload as the
-timing run. The [resource launcher](../bench/resource_run.py) starts only
+Use the same checked binary, release frontend, executor and ticket
+workload as the timing run. The [resource launcher](../bench/resource_run.py) starts only
 one engine at a time on the L4, in SGLang, Rattle, Rattle, SGLang order.
 Both servers have 20 seconds after readiness for process startup. Each
 launch gets all twelve confirmation workloads with the same warmups and
@@ -143,7 +147,7 @@ the request-rate headline.
 ```sh
 .venv/bin/python -B -m unittest tests.native_bench tests.engine_resources
 modal run tools/validate.py --mode resources --binary "$BINARY" \
-  --frontend "$FRONTEND" --guards "$GUARDS" --out results/resources
+  --frontend "$FRONTEND" --executor "$DEVICE" --guards "$GUARDS" --out results/resources
 .venv/bin/python -B -m bench.resource_summary results/resources results/native-tickets
 ```
 

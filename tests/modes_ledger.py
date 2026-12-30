@@ -4,12 +4,11 @@ import argparse
 from contextlib import ExitStack
 from pathlib import Path
 
-from serving.driver import Mock
-from serving.spec_device import REPLY
+from tests.fixtures.driver import PageChecksums
 from tests import reactor as http
 from tests import tp_reactor as tp
 from tests.reactor_worker import child
-from tests.spec_reactor import Device, check_events
+from tests.spec_reactor import REPLY, check_events, fixture
 
 
 def hints(port, pressure, count):
@@ -20,14 +19,7 @@ def hints(port, pressure, count):
 
 
 def check_retract(binary):
-    with ExitStack() as stack:
-        listener = http.listener(stack)
-        proc = stack.enter_context(child(
-            binary, "--serve-spec", "0", str(listener.getsockname()[1]),
-            "--route-epoch", "99", "--kv-events",
-        ))
-        d = Device(*http.accept_lane(stack, listener, http.TIMEOUT))
-        port = http.listen_port(proc.stdout)
+    with fixture(binary, "--route-epoch", "99") as (port, d):
         base = list(range(800, 816))
         prompt = base + ([88, 89, 90, 91, 92] * 3)[:14]
         with (http.generate(port, 1, base + [100], 1) as warm,
@@ -67,7 +59,6 @@ def check_retract(binary):
         assert hints(port, 0, 1) == expected
         assert http.request_json(port, "GET", "/cache") == [[0, base]]
         http.request_json(port, "POST", "/drain", status=202)
-        assert proc.wait(timeout=http.TIMEOUT) == 0
 
 
 def check_ranks(binary):
@@ -79,7 +70,7 @@ def check_ranks(binary):
         ))
         lanes = [tp.Lane(stack, sock, i, bytes([1]) * 16) for i, sock in enumerate(listeners)]
         for lane in lanes:
-            lane.model = Mock(256, 16)
+            lane.checksums = PageChecksums(256, 16)
         port = http.listen_port(proc.stdout)
         prompt = list(range(32))
         with http.generate(port, 1, prompt, 1) as stream:

@@ -103,6 +103,7 @@ cargo build --locked --release --no-default-features --target-dir "$scratch/nati
 worker=$scratch/native/release/sgl-executor
 [[ -x $worker ]] || die "missing mock executor: $worker"
 install -m 700 "$worker" "$out/mock-executor"
+export SGL_EXECUTOR="$worker"
 
 python=$root/.venv/bin/python
 if [[ ! -x $python ]]; then
@@ -134,6 +135,8 @@ for suite in pd_qwen tier_qwen; do
         --out "$out/$suite.json" --deadline 135
 done
 run_case spec_reactor -m tests.spec_reactor --binary "$binary" --model mock
+run_case native_ranks -m tests.native_ranks --binary "$binary" --executor "$worker"
+run_case gpu-mock -m tests.gpu_correctness mock
 run_case native_device -m tests.native_device "$binary" "$worker"
 run_case native_modes -m tests.native_modes --binary "$binary" --worker "$worker" \
     --model mock --out "$out/native-modes.json"

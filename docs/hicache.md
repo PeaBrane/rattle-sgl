@@ -59,13 +59,17 @@ incarnation. Progress depends on fair dispatch, delivery and terminating
 device work. No timeout authorizes page reuse.
 
 Run the [controlled tier test](../tests/tier_reactor.py) on CPU to hold
-copy receipts across Stop. The Modal command runs the Python reference
-worker on an L4. For Rust executor parity use the
-[device test](device.md#reproduce-the-checks) with `--mode tier`.
+copy receipts across Stop. The [CPU trace](../tests/tier_qwen.py)
+also checks cancellation, prefix provenance and recovery against
+full-history checksums. The optional Modal command runs the
+[native mode probe](device.md#python-free-qwen-worker) on one L4 with
+the default Linux release executor.
 
 ```sh
 .venv/bin/python -B -m tests.tier_reactor --binary "$BINARY"
-modal run tools/validate.py --mode tier-native --binary "$BINARY" --out results/tier
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.tier_qwen --binary "$BINARY" --model mock --out results/mock-tier.json
+modal run tools/validate.py --mode tier-native --binary "$BINARY" \
+    --executor "$DEVICE" --out results/tier
 ```
 
 ## Peer KV pulls
@@ -122,7 +126,8 @@ and retry via a Rust frontend and two CPU workers.
 
 ### One-L4 peer validation
 
-The [reuse driver](../tests/reuse_parity.py) ran two Qwen3-0.6B BF16
+Before removal of the PyTorch model adapter, the
+[reuse driver](../tests/reuse_parity.py) ran two Qwen3-0.6B BF16
 workers on one L4, with checkpoint `c1899de`, checked host `cbffdf2d021d`
 and Rust executor `20513521787d`. The 157-token prompt left nine complete
 16-token pages eligible for reuse. Stop arrived while a successful
@@ -141,7 +146,7 @@ Hardware evidence is in `control/peer12/peerL4a/peer.json`.
 
 These recorded runs used a single replica with local spill and restore.
 
-In `comboTier2`, the [Qwen3-0.6B test](../tests/tier_qwen.py) compared
+In `comboTier2`, the former Qwen3-0.6B test compared
 13 requests against the same model implementation with private KV,
 replaying observed compute shapes and input tokens. All emitted IDs
 matched. The cold and restored prompts gave the same 12 tokens. The

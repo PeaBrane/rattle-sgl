@@ -152,12 +152,13 @@ alongside its verdict, to exercise indexed tools.
 .venv/bin/python -B -m native.frontend.tests.indexed_tools "$BINARY" "$ROUTE" "$FRONTEND"
 ```
 
-On a CUDA machine with the [model dependencies](device.md#qwen3-06b-on-linux),
-launch the Qwen smoke test. It starts both servers and a PyTorch reference
-worker and uses the default frontend configuration.
+On a CUDA machine, use the [Rust release executor](device.md#qwen3-06b-on-linux)
+and a local checkpoint. The smoke test starts both servers and the executor
+with the default frontend configuration. Its independent full-history
+reference requires PyTorch and Transformers in the project environment.
 
 ```sh
-.venv/bin/python -B -m tests.native_qwen --binary "$BINARY" --frontend "$FRONTEND" \
+SGL_EXECUTOR="$DEVICE" .venv/bin/python -B -m tests.native_qwen --binary "$BINARY" --frontend "$FRONTEND" \
   --model "$MODEL" --out results.json
 ```
 
@@ -181,7 +182,8 @@ A second Linux build repeated the CPU suite, then ran the stripped
 development binary (SHA-256
 `f43ceb73bc9915e14169f2974302736c65a6896104616a7175e4bef8833d5347`)
 with Qwen3-0.6B at `c1899de289a04d12100db370d81485cdf75e47ca` on one L4.
-The server took token IDs for cold JSON and text for warm SSE. Both
+That run used the earlier Python model worker. The server took token IDs
+for cold JSON and text for warm SSE. Both
 outputs matched the decoded six-token greedy reference computed without
 a cache. The second request hit 144 of 150 prompt tokens. Chat returned
 the correct sum of 17 and 26 and included an empty `<think>` block in

@@ -1,20 +1,17 @@
-"""Record a live split worker and replay identical batches on fresh reference pools."""
+"""Record a live split worker and replay identical batches on fresh pools."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from io import BytesIO
-import json
 import select
 import socket
 import struct
-import sys
 from threading import Event
-from types import SimpleNamespace
 
-from serving import pd_device
-from serving.compute_worker import CONFIG, COUNT, REPLY, ROW, _read_batch, _read_exact
-from serving.pd_device import LANES, MAGIC
 from tests import reactor
+from tests.executor import executor_command
+from tests.wire import CONFIG, COUNT, REPLY, ROW, _read_batch, _read_exact
+from tests.lane_proxy import PD_LANES as LANES, PD_MAGIC as MAGIC
 from tests.native_device import device_ports
 from tests.reactor_worker import child
 
@@ -177,43 +174,14 @@ def first_difference(control, repeat):
                 continue
             rid = left["rid"]
             return dict(rid=rid, case=left["case"], output_index=i,
-                        control=_location(control, rid, i), python=_location(repeat, rid, i))
+                        control=_location(control, rid, i), repeat=_location(repeat, rid, i))
     return None
 
 
-def _margin_worker(model, ticket, observed, other):
-    """Read one row before another replay can overwrite its CUDA graph output."""
-    def factory(*args):
-        worker, planes = pd_device._qwen(*args)
-
-        def forward(rows):
-            tokens = worker.forward(rows)
-            for i, row in enumerate(rows):
-                if row.ticket != ticket:
-                    continue
-                logits = worker.last_logits[i].float()
-                values, ids = logits.topk(2)
-                best, second = values.tolist()
-                a, b = logits[[observed, other]].tolist()
-                result = dict(rid=row.rid, ticket=ticket, argmax=tokens[i], top2_ids=ids.tolist(),
-                              top2_logits=[best, second], top2_gap=best - second,
-                              observed_logit=a, other_logit=b, observed_minus_other=a - b)
-                print(json.dumps(result, allow_nan=False), flush=True)
-            return tokens
-
-        return SimpleNamespace(stream=worker.stream, forward=forward), planes
-
-    pd_device.serve(model, factory=factory)
-
-
-def replay(model, report, *, margin=None):
+def replay(model, report, *, worker=None):
     """Fail on any differing identity, token, EOS bit or transfer reply."""
     batches = list(decoded(report))
-    command = ["serving.pd_device", "--model", model]
-    if margin is not None:
-        command = ["tests.pd_replay", model, str(margin["ticket"]),
-                   str(margin["observed"]), str(margin["other"])]
-    with child(sys.executable, "-B", "-m", *command) as proc:
+    with child(*executor_command(model, "pd", worker=worker)) as proc:
         ports = device_ports(proc, len(LANES))
         with ExitStack() as stack:
             links = [connect(stack, port, bytes.fromhex(config))
@@ -223,20 +191,9 @@ def replay(model, report, *, margin=None):
                 link, reader, _ = links[lane]
                 link.sendall(frame)
                 actual = _read_exact(reader, len(rows) * REPLY.size)
-                if margin is not None and index == margin["index"]:
-                    assert select.select([proc.stdout], [], [], 5)[0], "missing replay logits"
-                    measurement = json.loads(proc.stdout.readline(2048))
-                    identity = (measurement["rid"], measurement["ticket"], measurement["argmax"])
-                    assert identity == REPLY.unpack_from(actual, margin["row"] * REPLY.size)[:3], identity
-                    assert measurement["ticket"] == margin["ticket"], measurement
-                    margin["measurement"] = measurement
                 if expected == actual:
                     continue
                 pairs = zip(REPLY.iter_unpack(expected), REPLY.iter_unpack(actual), strict=True)
                 for i, (a, b) in enumerate(pairs):
                     if a != b:
                         raise ReplayMismatch(index, LANES[lane], i, a, b)
-
-
-if __name__ == "__main__":
-    _margin_worker(sys.argv[1], *map(int, sys.argv[2:]))

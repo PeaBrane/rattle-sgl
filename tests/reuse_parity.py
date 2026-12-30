@@ -7,10 +7,11 @@ from pathlib import Path
 import socket
 from time import monotonic_ns
 
-from serving.compute_worker import REPLY
-from serving.pd_device import LANES
 from tests import pd_replay, reactor
 from tests.device_parity import MockTokenizer, watch_reply
+from tests.executor import executor_command
+from tests.wire import REPLY
+from tests.lane_proxy import PD_LANES as LANES
 from tests.native_device import device_ports
 from tests.reactor_worker import child
 
@@ -152,9 +153,8 @@ def server(args, report, name, flag, *, epoch=0, donor=None):
                 options += ["--peer", f"{donor.port}={reactor.HOST}:{donor.report['data']}"]
             arm.update(data=data, epoch=epoch)
             flags = ["--route-epoch", str(epoch), "--peer-domain", str(DOMAIN)]
-        worker = stack.enter_context(child(
-            args.worker, "--model", args.model, "--mode", args.mode, *options,
-        ))
+        command = executor_command(args.model, args.mode, worker=args.worker)
+        worker = stack.enter_context(child(*command, *options))
         ports = device_ports(worker, 5 if peer else 4)
         if not peer:
             stack.enter_context(pd_replay.record(ports, arm))
@@ -324,7 +324,7 @@ def pd_trials(args, report, seed, suffix):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--worker", required=True, type=Path)
+    parser.add_argument("--worker", type=Path)
     parser.add_argument("--mode", required=True, choices=["peer", "pd"])
     parser.add_argument("--model", required=True)
     parser.add_argument("--report", required=True, type=Path)
@@ -332,10 +332,9 @@ def main():
     if not __debug__:
         parser.error("parity checks require assertions")
     args.binary = args.binary.resolve(strict=True)
-    args.worker = args.worker.resolve(strict=True)
     reactor.TIMEOUT = 500 if args.model != "mock" else 15
     report = dict(mode=args.mode, model=Path(args.model).name, passed=False, checks={}, arms={},
-                  oracle="Exact generated IDs. BF16 can depend on chunk shape. Logits are not compared.",
+                  oracle="Exact generated IDs. BF16 can depend on chunk shape.",
                   timing="Loopback with receipt relays, single samples, excludes worker startup")
     try:
         run = peer_trials if args.mode == "peer" else pd_trials

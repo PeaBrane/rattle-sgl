@@ -49,8 +49,10 @@ capacity, prefix hits, applied stores and removals, and recovery after a
 disconnect with a pin outstanding. It uses one worker. Worker unit tests
 trigger Stop inside the poll that returns a lease, token, EOS or error.
 
-On a CUDA host, add `--model "$MODEL"` for Qwen3-0.6B with the model
-plugin's dependencies installed. The recorded L4 run served Qwen3-0.6B
+On a CUDA host, set `SGL_EXECUTOR` to the absolute path of the
+[Linux release executor](device.md#qwen3-06b-on-linux) and add
+`--model "$MODEL"` to the test command. The recorded L4 run used the
+earlier Python model worker to serve Qwen3-0.6B
 chat and matched the direct host's eight-token completion through both
 JSON and SSE. Each repeat hit 16 tokens. Dynamo recorded a store and the
 host drained with zero pins and reservations. Forced late completion and

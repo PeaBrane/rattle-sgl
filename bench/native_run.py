@@ -13,6 +13,7 @@ from bench.scale import ROW_CHUNK, batch_budget
 from bench.native import require
 from bench.run import BASE, OUT, inventory, module, server
 from tests import reactor
+from tests.executor import executor_command
 from tests.native_frontend import process
 from tests.native_qwen import ready
 from tests.reactor_worker import child
@@ -44,14 +45,15 @@ def baseline(model, prefill=ROW_CHUNK):
 
 @contextmanager
 def device(model, report):
+    command = executor_command(model)
     if report is None:
-        with child(*module("serving.compute_worker", "--model", model)) as worker:
+        with child(*command) as worker:
             yield worker
         return
 
-    command = ["./executor", "--mode", "compute", "--model", model, "--port", "0"]
-    report.update(command=command, sha256={name: hashlib.sha256(Path(name).read_bytes()).hexdigest()
-                                         for name in ("executor", "front", "sgl")})
+    binaries = {"executor": command[0], "front": "front", "sgl": "sgl"}
+    report.update(command=command, sha256={name: hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+                                         for name, binary in binaries.items()})
     with (OUT / "executor.log").open("wb") as log, subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, bufsize=0
     ) as worker:

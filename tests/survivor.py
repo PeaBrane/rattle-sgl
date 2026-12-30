@@ -4,13 +4,12 @@ import argparse
 from contextlib import ExitStack
 from pathlib import Path
 
-from serving.driver import Mock
-from serving.pd_device import MAGIC
 from tests import reactor as http
-from tests.pd_reactor import Lane, PAGES, WIDTH
+from tests.lane_proxy import PAGES, WIDTH
+from tests.pd_reactor import relay_lanes
 
 
-def exercise(port, p, d, pd, *, backfill):
+def exercise(port, p, d, pd, dp, *, backfill):
     with ExitStack() as streams:
         def prefill(rid, prompt, limit, shared=()):
             stream = streams.enter_context(http.generate(port, rid, prompt, limit))
@@ -30,7 +29,8 @@ def exercise(port, p, d, pd, *, backfill):
         seed = list(range(1000, 1160))
         _, warm, _ = prefill(1, seed, 1)
         prefix, shared = seed[:32], warm[:2]
-        initial = [p.source.kv[page].copy() for page in shared]
+        for lane in (p, d, pd, dp):
+            lane.written.clear()
         stopped, stopping_pages, first = prefill(2, prefix + [20] * 15, 18, shared)
         held = d.forward(2, 47, [first])
         assert held.pages == stopping_pages
@@ -99,10 +99,9 @@ def exercise(port, p, d, pd, *, backfill):
         # another eviction while the survivor alone protects the old branch.
         _, pressure, _ = prefill(10, [100] * 80, 1)
         assert set(last.pages).isdisjoint(pressure)
-        # The checksum worker reads only its immediate predecessor on decode.
-        # Inspect every prefix cell on both sides before the final receipt.
-        for device in (p, d):
-            assert [device.source.kv[page] for page in shared] == initial
+        # No subsequent write grant on either device may touch the shared prefix.
+        for lane in (p, d, pd, dp):
+            assert lane.written.isdisjoint(shared), (lane.name, lane.written, shared)
         d.complete(last)
         http.check_events(survivor, 3, http.expected_tokens(fork, 2)[1:])
         extra = 2 if backfill else 0
@@ -122,13 +121,9 @@ def run(binary, *, backfill):
         ports = [str(sock.getsockname()[1]) for sock in sockets]
         flags = ["--backfill"] if backfill else []
         host = http.start_process(stack, binary, *flags, "--serve-pd-eager", "0", *ports)
-        p, d = Mock(PAGES, WIDTH), Mock(PAGES, WIDTH)
-        lanes = [
-            Lane(stack, sockets[i], MAGIC + i, *stores)
-            for i, stores in enumerate(((p,), (d,), (p, d), (d, p)))
-        ]
+        lanes = relay_lanes(stack, sockets)
         port = http.listen_port(host.stdout)
-        exercise(port, *lanes[:3], backfill=backfill)
+        exercise(port, *lanes, backfill=backfill)
         http.request_json(port, "POST", "/drain", status=202)
         assert host.wait(timeout=http.TIMEOUT) == 0
         assert all(lane.reader.read(1) == b"" for lane in lanes)

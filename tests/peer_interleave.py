@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from itertools import product
 
-from serving.driver import Driver, Event, Mock, Row
+from tests.fixtures.driver import Driver, Event, PageChecksums, Row
 
 
 @dataclass
@@ -43,11 +43,11 @@ def issue(driver: Driver, width: int, *expected: Work) -> None:
                 assert set(row.pages[row.start // width:]).isdisjoint(other.pages), (row, other)
 
 
-def complete(driver: Driver, worker: Mock, work: Work, *, cancelled: bool = False) -> None:
+def complete(driver: Driver, worker: PageChecksums, work: Work, *, cancelled: bool = False) -> None:
     row = work.row
     assert row is not None
     end = row.start + len(row.tokens)
-    result, = worker.forward([row])
+    result, = worker.record([row])
     context = work.prompt + work.output
     state = 17
     for token in context[:end]:
@@ -106,7 +106,7 @@ def history(binary: str, width: int, depth: int, share_new: bool, order: tuple[s
     replacement = Work(a.rid, [171], 1)
     pages = a.demand(width) + b.demand(width) - shared
     driver = Driver(binary, pages, width, 3, width)
-    worker = Mock(pages, width)
+    worker = PageChecksums(pages, width)
     try:
         if prefix:
             seed = Work(1, prefix + [19], 1)

@@ -12,7 +12,7 @@ from time import monotonic
 
 from tests import reactor, tier_pressure
 from tests.reactor_worker import child, sample
-from tests.test_compute_worker import REPLY, _batch, _row
+from tests.wire import REPLY, _batch, _row
 
 
 MODES = {"compute": ("--serve", 1), "tier": ("--serve-hicache", 3),

@@ -130,7 +130,7 @@ def main():
         require(receipt["mode"] == mode and receipt["exit_code"] == 0, "invalid run receipt")
     require(json.loads((b / "confirm/summary.json").read_text())["correct"], "invalid reference")
     x, y = (json.loads((folder / "inputs.json").read_text()) for folder in (a, b))
-    for name in ("sgl", "front", "serving/compute_worker.py", "serving/qwen.py", "bench/native.py"):
+    for name in ("sgl", "front", "executor", "tests/executor.py", "bench/native.py"):
         require(x[name] == y[name], f"changed {name}")
     records = [json.loads(s) for s in (b / "confirm/workload.jsonl").read_text().splitlines()]
     result = summarize(json.loads((a / "resources.json").read_text()),
