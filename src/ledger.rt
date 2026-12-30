@@ -217,6 +217,7 @@ fn retire(
         result ≡ true → (pinned.old ≤ pinned.new + length table.now) ×
         (committed.old ≤ committed.new + demand)
     }
+    ensures reclamation { result ≡ true → specs.reclaimed refs.old refs.new table.now }
     ensures shared {
         result ≡ true → (i p n : ℕ) → i < length table.now → get_elem? table.now i ≡ Some p →
         get_elem? refs.old p ≡ Some n → 1 < n → get_elem? refs.new p ≢ Some 0
@@ -307,6 +308,13 @@ pub fn close(
         result.2 ≡ true → (pinned.old ≤ pinned.new + length table.now) ×
         (committed.old ≤ committed.new + demand) ×
         (committed.new + (specs.occupied refs.old - specs.occupied refs.new) +
+            (demand - length table.now) ≡ committed.old)
+    }
+    ensures reclamation { result.2 ≡ true → specs.reclaimed refs.old refs.new table.now }
+    ensures unpinned {
+        result.2 ≡ true →
+        (pinned.new + specs.last_readers refs.old table.now ≡ pinned.old) ×
+        (committed.new + specs.last_readers refs.old table.now +
             (demand - length table.now) ≡ committed.old)
     }
     ensures peers {

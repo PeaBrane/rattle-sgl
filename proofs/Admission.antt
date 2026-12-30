@@ -1,0 +1,127 @@
+-- A conditional protocol for concurrent uses of admit::reserve. Only the
+-- validation and application of its result need to be atomic together.
+from Prim.Native.Nat use suc, zero
+from Rattle.sgl.specs use fits_quote, quote
+from Rattle.sgl.specs.Refinement use
+    Call, Complete, Event, Frame, Linearizes, Simulation, commit, emit, execution, invoke,
+    linearize, reply, serial, silent
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, refl, true, ℕ, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub Request : Type 0
+Request = ℕ × ℕ
+
+-- A refusal leaves the commitment unchanged.
+abbrev install : ℕ → Option ℕ → ℕ
+install used None = used
+install used (Some n) = n
+
+abbrev pub sequential : ℕ → ℕ → Request → ℕ × Option ℕ
+sequential cap used q = let r = quote cap used q.0 q.1 in (install used r, r)
+
+-- Current commitment and the commitment last read by each stream.
+abbrev pub Pool : Type 0
+Pool = ℕ × (ℕ → ℕ)
+
+abbrev snapshot : Pool → ℕ → Pool
+snapshot c i = (c.0, λ j. cond (eqb i j) c.0 (c.1 j))
+
+abbrev pub Move : Type 0
+Move = Frame Pool Request (Option ℕ)
+
+-- Invocation takes a snapshot. A silent step retries the read. The
+-- second commit premise is exactly reserve.decision on that snapshot.
+abbrev pub edge : ℕ → Pool → ℕ → Event Request (Option ℕ) → Pool → Type 0
+edge cap c i (invoke q) d = d ≡ snapshot c i
+edge cap c i silent d = d ≡ snapshot c i
+edge cap c i (reply r) d = d ≡ c
+edge cap c i (commit q r) d =
+    (c.1 i ≡ c.0) × (r ≡ quote cap (c.1 i) q.0 q.1) × (d ≡ (install c.0 r, c.1))
+
+abbrev pub admission_step : ℕ → Pool → Move → Type 0
+admission_step cap c f = edge cap c f.1 f.2 f.0
+
+abbrev pub related : ℕ → Pool → ℕ → Type 0
+related cap c used = (c.0 ≡ used) × (used ≤ cap)
+
+bounded : (used cap n : ℕ) (ok : Bool)
+    → used ≤ cap
+    → (ok ≡ true → n ≤ cap)
+    → install used (cond ok (Some n) None) ≤ cap
+bounded used cap n true prior accepted = accepted refl
+bounded used cap n false prior accepted = prior
+
+one : (cap used : ℕ) (c d : Pool) (i : ℕ) (e : Event Request (Option ℕ))
+    → related cap c used
+    → edge cap c i e d
+    → (b : ℕ) × related cap d b × serial (sequential cap) used (emit i e) b
+one cap used c d i (invoke q) funded ok = (used, rw ok funded, refl)
+one cap used c d i silent funded ok = (used, rw ok funded, refl)
+one cap used c d i (reply r) funded ok = (used, rw ok funded, refl)
+one cap used c d i (commit q r) funded ok =
+    let answer = ok.1 ∙ ap (λ n. quote cap n q.0 q.1) (ok.0 ∙ funded.0) in
+    let final = ap (λ s. s.0) ok.2 in
+    let safe =
+      bounded used cap (used + q.0 - q.1) (fits_quote cap used q.0 q.1) funded.1 λ fit. grind_qf in
+    ((sequential cap used q).0, (rw (final, answer, funded.0) refl, safe), (sym answer, refl))
+
+simulation : (cap : ℕ) → Simulation (sequential cap) (admission_step cap) (related cap)
+simulation cap c used f = one cap used c f.0 f.1 f.2
+
+pub admission : (cap : ℕ) (c d : Pool) (fs : List Move)
+    → c.0 ≤ cap
+    → execution (admission_step cap) c fs d
+    → Complete fs
+    → (b : ℕ) × (log : List (Call Request (Option ℕ))) × related cap d b
+      × serial (sequential cap) c.0 log b
+      × Linearizes fs log
+admission cap c d fs funded =
+    linearize (sequential cap) (admission_step cap) (related cap) (simulation cap) c d c.0 fs
+      (refl, funded)
+
+-- Both quotes fit against three committed pages. Stream 1 commits six
+-- first. Stream 0 must re-read and receives None before stream 1 replies.
+abbrev start : Pool
+start = (3, λ _. 0)
+
+abbrev quoted : Pool
+quoted = snapshot (snapshot start 0) 1
+
+abbrev won : Pool
+won = (6, quoted.1)
+
+abbrev finish : Pool
+finish = snapshot won 0
+
+abbrev pub race : List Move
+race = [
+  (snapshot start 0, 0, invoke (6, 2)),
+  (quoted, 1, invoke (4, 1)),
+  (won, 1, commit (4, 1) (Some 6)),
+  (finish, 0, silent),
+  (finish, 0, commit (6, 2) None),
+  (finish, 0, reply None),
+  (finish, 1, reply (Some 6)),
+]
+
+executed : execution (admission_step 8) start race finish
+executed = (refl, (refl, ((refl, refl, refl), (refl, ((refl, refl, refl), (refl, (refl, refl)))))))
+
+matched : Complete race
+matched zero = (refl, (tt, (tt, (tt, (refl, (refl, (tt, refl)))))))
+matched (suc zero) = (tt, (refl, (refl, (tt, (tt, (tt, (refl, refl)))))))
+matched (suc (suc k)) =
+    let i = suc (suc k) in
+    let a : eqb i 0 ≡ false = grind_qf in
+    let b : eqb i 1 ≡ false = grind_qf in rw (a, b) (tt, (tt, (tt, (tt, (tt, (tt, (tt, refl)))))))
+
+pub overlap_serial :
+    (b : ℕ) × (log : List (Call Request (Option ℕ))) × related 8 finish b
+    × serial (sequential 8) 3 log b
+    × Linearizes race log
+overlap_serial = admission 8 start finish race omega executed matched
+
+-- The old successful quote would overwrite the winner's charge.
+pub stale_rejected : (d : Pool) → edge 8 won 0 (commit (6, 2) (Some 7)) d → ⊥
+stale_rejected d ok = omega ok.0

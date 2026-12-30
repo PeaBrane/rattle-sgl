@@ -1,5 +1,7 @@
 pub mod Accounting
 pub mod Ownership
+pub mod Reclamation
+pub mod Refinement
 pub mod Progress
 pub mod History
 pub from Rattle.sgl.specs.History use effect, interference, life
@@ -8,13 +10,23 @@ from Rattle.sgl.specs.Accounting use sumBy
 from Rattle.sgl.specs.Ownership use sparse_update, valid
 pub from Rattle.sgl.specs.Ranks use
     ack, close, countsMatch, epEvidence, epFits, flip, installable, ports, same
-from RattleGenerated.Prelude use List, Some, cond, eqb, length, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.sgl.specs.Reclamation use balance, ledger
+pub from Rattle.sgl.specs.Reclamation use last_readers, live
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, length, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bool use leb
 from native.List use get_elem?, get_or
 
--- Count physical slots, independent of the total number of readers.
-abbrev pub live : ℕ → ℕ
-live n = cond (eqb n 0) 0 1
+-- Compare total demand with the pool plus validated overlap in mathematical naturals.
+abbrev pub fits_quote : ℕ → ℕ → ℕ → ℕ → Bool
+fits_quote capacity committed demand shared =
+    leb shared demand && leb shared committed && leb (committed + demand) (capacity + shared)
 
+abbrev pub quote : ℕ → ℕ → ℕ → ℕ → Option ℕ
+quote capacity committed demand shared =
+    cond (fits_quote capacity committed demand shared) (Some (committed + demand - shared)) None
+
+-- Count physical slots, independent of the total number of readers.
 abbrev pub occupied : List ℕ → ℕ
 occupied = sumBy live
 
@@ -63,6 +75,16 @@ granted before after table stop = sparse_update before after table stop λ n. n 
 
 abbrev pub released : List ℕ → List ℕ → List ℕ → ℕ → Type 0
 released before after table stop = sparse_update before after table stop λ n. n - 1
+
+-- Reader and slot deltas hold on every success. With an exact inventory,
+-- every remaining row is still valid, even at arbitrary overlap.
+abbrev pub reclaimed : List ℕ → List ℕ → List ℕ → Type 0
+reclaimed before after row =
+    balance before after row
+    × ((others : List (List ℕ))
+        → ledger before (row ∷ others)
+        → ledger after others
+          × ((j : ℕ) (peer : List ℕ) → get_elem? others j ≡ Some peer → releasable after peer))
 
 abbrev pub exclusive : List ℕ → List ℕ → ℕ → ℕ → Type 0
 exclusive refs table keep stop =

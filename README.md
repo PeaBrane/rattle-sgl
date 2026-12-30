@@ -43,8 +43,9 @@ requires fair service and eventual completion or confirmed safe failure.
 Model behavior, transport and GPU kernels remain outside the proofs.
 
 The scheduler and agent use [AnTT Systems](https://github.com/PeaBrane/antt-systems)
-for weighted accounting, shared page ownership, work bounds and stale-event
-fencing. See [how those proofs connect to the server](docs/systems.md).
+for weighted accounting, shared page ownership and retirement, admission
+traces, work bounds and stale-event fencing.
+See [how those proofs connect to the server](docs/systems.md).
 
 ## Try it
 

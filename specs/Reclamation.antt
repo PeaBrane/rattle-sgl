@@ -1,0 +1,147 @@
+-- Each row is a distinct set of references. Different rows may coincide.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.sgl.specs.Accounting use sumBy, sumBy-set, weight-le-sumBy
+from Rattle.sgl.specs.Ownership use sparse_update, valid
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use
+    ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length,
+    length-set, set
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub occurrences : ℕ → List ℕ → ℕ
+occurrences p = sumBy λ q. cond (eqb p q) 1 0
+
+-- Every index is in bounds and unique within its row. Positivity is derived.
+abbrev pub ledger : List ℕ → List (List ℕ) → Type 0
+ledger refs rows =
+    ((p : ℕ) → p < length refs → get_or refs p 0 ≡ sumBy (occurrences p) rows)
+    × ((j : ℕ) (row : List ℕ)
+        → get_elem? rows j ≡ some row
+        → (i p : ℕ) → i < length row
+        → get_elem? row i ≡ some p
+        → (p < length refs) × ((k : ℕ) → k < length row → get_elem? row k ≡ some p → i ≡ k))
+
+pub reader : (refs : List ℕ) (rows : List (List ℕ)) (j : ℕ) (row : List ℕ)
+    → ledger refs rows
+    → get_elem? rows j ≡ some row
+    → valid refs row 0
+reader refs rows j row book owns i p bound here =
+    let place = book.1 j row owns i p bound here in
+    let exact = book.0 p place.0 in
+    let one = weight-le-sumBy (λ q. cond (eqb p q) 1 0) row i p here in
+    let included = weight-le-sumBy (occurrences p) rows j row owns in
+    let at_p = get_elem?-eq-get_or refs 0 place.0 in
+    (place.0, λ dead. grind (some-injective (get_or refs p 0) 0 (sym at_p ∙ dead)), place.1)
+
+abbrev pub live : ℕ → ℕ
+live n = cond (eqb n 0) 0 1
+
+abbrev pub last_readers : List ℕ → List ℕ → ℕ
+last_readers before = sumBy λ p. cond (eqb (get_or before p 0) 1) 1 0
+
+abbrev pub release : List ℕ → List ℕ → List ℕ → Type 0
+release before after row =
+    (length after ≡ length before) × sparse_update before after row (length row) λ n. n - 1
+
+other : (xs : List ℕ) (p q n : ℕ) → p ≢ q → get_elem? (set xs p n) q ≡ get_elem? xs q
+other [] p q n apart = refl
+other (x ∷ xs) zero zero n apart = absurd (apart refl)
+other (x ∷ xs) zero (suc q) n apart = refl
+other (x ∷ xs) (suc p) zero n apart = refl
+other (x ∷ xs) (suc p) (suc q) n apart = other xs p q n λ same. apart (ap suc same)
+
+-- Undo only the head's write. The tail never encounters that slot again.
+restore : (before after row : List ℕ) (p : ℕ)
+    → valid before (p ∷ row) 0
+    → release before after (p ∷ row)
+    → valid before row 0 × release before (set after p (get_or before p 0)) row
+restore before after row p ok update =
+    let n = get_or before p 0 in
+    let head = ok 0 p omega refl in
+    let diff : (i q : ℕ) → i < length row → get_elem? row i ≡ some q → p ≢ q =
+      λ i q small found same.
+        let collision = head.2 (suc i) omega (found ∙ ap some (sym same)) in omega in
+    let fixed : get_elem? (set after p n) p ≡ get_elem? before p =
+      let bound : p < length after = omega (head.0, update.0) in
+      let inside : p < length (set after p n) = omega (length-set after p n) in
+      get_elem?-eq-get_or (set after p n) 0 inside
+      ∙ ap some (get_or-set_same after p n 0 bound)
+      ∙ sym (get_elem?-eq-get_or before 0 head.0) in
+    (λ i q small found.
+        let prior = ok (suc i) q omega found in
+        (prior.0, prior.1, λ k bound at_k. omega (prior.2 (suc k) omega at_k)),
+      (length-set after p n ∙ update.0,
+      (λ i q x small found old.
+        other after p q n (diff i q small found) ∙ update.1.0 (suc i) q x omega found old,
+      λ q absent. elim (ℕ_discrete p q) [
+        | yes same ↦ rw (← same) fixed
+        | no apart ↦ other after p q n apart ∙ update.1.1 q (skip q apart absent)
+      ])))
+  where
+    skip : (q : ℕ)
+        → p ≢ q
+        → ((i : ℕ) → i < length row → get_elem? row i ≢ some q)
+        → (i : ℕ) → i < length (p ∷ row)
+        → get_elem? (p ∷ row) i ≢ some q
+    skip q apart absent zero small eq = apart (some-injective p q eq)
+    skip q apart absent (suc i) small eq = absent i omega eq
+
+-- Reference units count all claims. Occupancy counts physical slots with
+-- any positive count. Only a slot's last reader can reduce occupancy.
+abbrev pub balance : List ℕ → List ℕ → List ℕ → Type 0
+balance before after row =
+    (sumBy (λ n. n) after + length row ≡ sumBy (λ n. n) before)
+    × (sumBy live after + last_readers before row ≡ sumBy live before)
+    × ((q : ℕ) → q < length before → get_or after q 0 + occurrences q row ≡ get_or before q 0)
+
+pub account : (before after row : List ℕ)
+    → valid before row 0
+    → release before after row
+    → balance before after row
+account before after [] ok update =
+    let same : after ≡ before = ext_get_or 0 after before update.0 λ i bound.
+      let written = update.1.1 i λ j small. absurd omega in
+      some-injective (get_or after i 0) (get_or before i 0) (
+        sym (get_elem?-eq-get_or after 0 bound)
+        ∙ written
+        ∙ get_elem?-eq-get_or before 0 {n = i} (omega update.0)) in
+    rw same (omega, omega, λ q bound. omega)
+account before after (p ∷ row) ok update =
+    let n = get_or before p 0 in
+    let head = ok 0 p omega refl in
+    let present = get_elem?-eq-get_or before 0 head.0 in
+    let positive : 0 < n = grind head.1 in
+    let now = update.1.0 0 p n omega refl present in
+    let at_p : p < length after = omega (head.0, update.0) in
+    let value =
+      some-injective (n - 1) (get_or after p 0) (sym now ∙ get_elem?-eq-get_or after 0 at_p) in
+    let rest = restore before after row p ok update in
+    let ih = account before (set after p n) row rest.0 rest.1 in
+    let delta = sumBy-set live after p (n - 1) n now in
+    (omega (ih.0, sumBy-set (λ x. x) after p (n - 1) n now), grind only (ih.1, delta, positive),
+      λ q bound.
+        let total = ih.2 q bound in
+        elim (ℕ_discrete p q) [
+          | yes same ↦ grind (get_or-set_same after p n 0 at_p)
+          | no apart ↦ grind (get_or-set-ne after p q n 0 apart)
+        ])
+
+-- Remove one owner from the ledger, retaining counts for all other owners.
+pub retire : (before after row : List ℕ) (others : List (List ℕ))
+    → ledger before (row ∷ others)
+    → release before after row
+    → ledger after others × balance before after row
+retire before after row others book update =
+    let prior = reader before (row ∷ others) 0 row book refl in
+    let totals = account before after row prior update in
+    ((λ p bound.
+          let small : p < length before = omega update.0 in
+          omega (book.0 p small, totals.2 p small),
+        λ j peer found i p small here.
+          let old = book.1 (suc j) peer found i p small here in (omega (old.0, update.0), old.1)),
+      totals)

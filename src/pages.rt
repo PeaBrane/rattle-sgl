@@ -155,6 +155,9 @@ pub fn release_table(
         specs.released refs.old refs.new table.now (length table.now)
     }
     ensures budget { (k : ℕ) → result ≡ Some k → pinned ≤ k + length table.now }
+    ensures reclamation {
+        (k : ℕ) → result ≡ Some k → specs.reclaimed refs.old refs.new table.now
+    }
     ensures shared {
         (k i p n : ℕ) → result ≡ Some k → i < length table.now →
         get_elem? table.now i ≡ Some p → get_elem? refs.old p ≡ Some n →

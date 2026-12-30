@@ -6,10 +6,13 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_bound, at_end, at_front, at_set_other, at_set_same
 from Rattle.sgl.crate.needs use
     ledger-close-returns-clause-survivor-goal, ledger-close-returns-clause-survivor_funded-goal,
-    ledger-grow-returns-clause-survivor-goal, ledger-reserve-returns-clause-survivor-goal
+    ledger-grow-returns-clause-survivor-goal, ledger-reserve-returns-clause-survivor-goal,
+    ledger-retire-returns-clause-reclamation-goal,
+    pages-release_table-returns-clause-reclamation-goal
 from Rattle.sgl.specs use copinned, granted, live, occupied, releasable, released
 from Rattle.sgl.specs.Accounting use sumBy-set
 from Rattle.sgl.specs.Ownership use preserve
+from Rattle.sgl.specs.Reclamation use account, reader, release, retire
 from RattleGenerated.Prelude use
     List, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-set, set
@@ -157,6 +160,20 @@ pub ledger-reserve-returns-clause-survivor {𝓁} : ledger-reserve-returns-claus
 ledger-reserve-returns-clause-survivor known accepted peer prior =
     let a = known.args in
     after_grant a.refs.old a.refs.new a.table.now peer (grind auto) (grind auto) (grind auto) prior
+
+pub pages-release_table-returns-clause-reclamation {𝓁} :
+    pages-release_table-returns-clause-reclamation-goal {𝓁}
+pages-release_table-returns-clause-reclamation known k success =
+    let a = known.args in
+    let update : release a.refs.old a.refs.new a.table.now = grind auto in
+    (account a.refs.old a.refs.new a.table.now (grind auto) update,
+      λ others book.
+        let kept = (retire a.refs.old a.refs.new a.table.now others book update).0 in
+        (kept, λ j peer found. reader a.refs.new others j peer kept found))
+
+pub ledger-retire-returns-clause-reclamation {𝓁} : ledger-retire-returns-clause-reclamation-goal {𝓁}
+ledger-retire-returns-clause-reclamation known success =
+    rw known.end-refs (known.release_table.ensures.reclamation known.args.pinned.new (grind auto))
 
 pub ledger-grow-returns-clause-survivor {𝓁} : ledger-grow-returns-clause-survivor-goal {𝓁}
 ledger-grow-returns-clause-survivor known accepted peer both =

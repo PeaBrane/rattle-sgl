@@ -135,6 +135,10 @@ check_rejection overbook admit \
     '    if extra > capacity - committed {' \
     '    if extra > capacity {' \
     admit-reserve returns-clause-sound
+check_rejection ignore_shared_quote admit \
+    '    ensures decision { result ≡ specs.quote capacity committed demand shared }' \
+    '    ensures decision { result ≡ specs.quote capacity committed demand 0 }' \
+    admit-reserve returns-clause-decision
 check_rejection round_down admit \
     '    Some(1 + (tokens - 1) / width)' \
     '    Some(tokens / width)' \
@@ -184,6 +188,10 @@ check_rejection wrong_table_pin pages \
     '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k) ×' \
     '        (specs.occupied refs.new + pinned ≡ specs.occupied refs.old + k + 1) ×' \
     pages-release_table returns-clause-effect ledger-retire returns-clause-charge
+check_rejection unpin_shared_row ledger \
+    '        (pinned.new + specs.last_readers refs.old table.now ≡ pinned.old) ×' \
+    '        (pinned.new + length table.now ≡ pinned.old) ×' \
+    ledger-close returns-clause-unpinned
 check_rejection skip_fifo admit \
     '    Some(0)' \
     '    Some(1)' \

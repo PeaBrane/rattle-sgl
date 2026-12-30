@@ -238,6 +238,7 @@ syntax error, wrong goal or unexpected success fails the run.
 | Leave a fetched page eligible for another pull | `peer_gate-consume` | `returns-clause-progress` |
 | Prefill locally under decode pressure | `residency-choose` | `returns-then-delta-le16-clause-pressure_veto` |
 | Ignore committed pages when testing capacity | `admit-reserve` | `returns-clause-sound` |
+| Record the reservation result as if the shared credit were zero | `admit-reserve` | `returns-clause-decision` |
 | Round the token count down to whole pages | `admit-needed` | `returns-clause-minimal` |
 | Accept older completion tickets | `lifecycle-resolve` | `returns-clause-stale` |
 | Accept a reply from the wrong split device | `handoff-ack` | `returns-clause-fence` |
@@ -251,6 +252,7 @@ syntax error, wrong goal or unexpected success fails the run.
 | Accept a reply from a different HiCache lane | `tier_gate-ack` | `returns-clause-fence` |
 | Settle speculative output without quiescence | `spec_batch-settle` | `returns-clause-consume` |
 | Claim an extra pin on table release | `pages-release_table` and its caller `ledger-retire` | `returns-clause-effect` and `returns-clause-charge` respectively |
+| Count every released entry as a newly unpinned page, including shared pages | `ledger-close` | `returns-clause-unpinned` |
 | Count dormant prefix pages as shared | `ledger-count_shared` | `loop-i-preserved` |
 | Skip a prefix reference increment | `ledger-acquire` | `loop-i-preserved` |
 | Discard outstanding reservations at admission | `ledger-reserve` | `returns-clause-charge` |

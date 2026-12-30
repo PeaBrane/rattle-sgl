@@ -1,0 +1,295 @@
+-- One stream per synchronous caller. Different streams can overlap.
+-- Commit is internal and records a result before it is delivered.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.sgl.specs.Accounting use sumBy, sumBy-append
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Event (Q R : Type 0) : Type 0 where
+  silent : Event Q R
+  invoke : Q → Event Q R
+  commit : Q → R → Event Q R
+  reply : R → Event Q R
+
+-- Concrete post-state, stream, and event. Call records retain stream IDs.
+abbrev pub Frame : Type 0 → Type 0 → Type 0 → Type 0
+Frame C Q R = C × ℕ × Event Q R
+
+abbrev pub Call : Type 0 → Type 0 → Type 0
+Call Q R = ℕ × Q × R
+
+mod _ {Q R : Type 0} where
+  abbrev pub emit : ℕ → Event Q R → List (Call Q R)
+  emit j silent = []
+  emit j (invoke q) = []
+  emit j (commit q r) = [ (j, q, r) ]
+  emit j (reply r) = []
+
+  -- Order is the order of commit events, even for rejected operations.
+  abbrev pub calls : {C : Type 0} → List (Frame C Q R) → List (Call Q R)
+  calls [] = []
+  calls (f ∷ fs) = emit f.1 f.2 ++ calls fs
+
+  mod _ {C : Type 0} (step : C → Frame C Q R → Type 0) where
+    abbrev pub execution : C → List (Frame C Q R) → C → Type 0
+    execution c [] d = c ≡ d
+    execution c (f ∷ fs) d = step c f × execution f.0 fs d
+
+  mod _ {A : Type 0} (spec : A → Q → A × R) where
+    -- Each result must be the one computed by spec at this point.
+    abbrev pub serial : A → List (Call Q R) → A → Type 0
+    serial a [] b = a ≡ b
+    serial a (x ∷ xs) b = ((spec a x.1).1 ≡ x.2) × serial (spec a x.1).0 xs b
+
+    pub serial_append : (a b d : A) (xs ys : List (Call Q R))
+        → serial a xs b
+        → serial b ys d
+        → serial a (xs ++ ys) d
+    serial_append a b d [] ys same rest = subst (λ s. serial s ys d) (sym same) rest
+    serial_append a b d (x ∷ xs) ys ok rest =
+        (ok.0, serial_append (spec a x.1).0 b d xs ys ok.1 rest)
+
+    mod _ {C : Type 0} (step : C → Frame C Q R → Type 0) (rel : C → A → Type 0) where
+      -- The caller proves only one concrete transition at a time. The
+      -- abstract state must stay put on invoke, reply and silent steps.
+      abbrev pub Simulation : Type 0
+      Simulation =
+          (c : C) (a : A) (f : Frame C Q R)
+          → rel c a
+          → step c f
+          → (b : A) × rel f.0 b × serial a (emit f.1 f.2) b
+
+      pub simulate :
+          Simulation
+          → (c d : C) (a : A) (fs : List (Frame C Q R)) → rel c a
+          → execution step c fs d
+          → (b : A) × rel d b × serial a (calls fs) b
+      simulate local c d a [] start same = (a, subst (λ s. rel s a) same start, refl)
+      simulate local c d a (f ∷ fs) start ok =
+          let one = local c a f start ok.0 in
+          let tail = simulate local f.0 d one.0 fs one.1 ok.1 in
+          (tail.0, tail.1, serial_append a one.0 tail.0 (emit f.1 f.2) (calls fs) one.2 tail.2)
+
+-- After commit the result is fixed, but other streams may still run
+-- before its delivery.
+pub data Phase (Q R : Type 0) : Type 0 where
+  idle : Phase Q R
+  pending : Q → Phase Q R
+  decided : R → Phase Q R
+
+mod _ {Q R : Type 0} where
+  abbrev pub enabled : Phase Q R → Event Q R → Type 0
+  enabled s silent = Unit
+  enabled s (invoke q) = s ≡ idle
+  enabled s (commit q r) = s ≡ pending q
+  enabled s (reply r) = s ≡ decided r
+
+  abbrev pub advance : Phase Q R → Event Q R → Phase Q R
+  advance s silent = s
+  advance s (invoke q) = pending q
+  advance s (commit q r) = decided r
+  advance s (reply r) = idle
+
+  abbrev pub visible : Event Q R → List (Event Q R)
+  visible silent = []
+  visible (invoke q) = [ invoke q ]
+  visible (commit q r) = []
+  visible (reply r) = [ reply r ]
+
+  -- A serial call invokes and replies without any intervening event.
+  abbrev pub view : ℕ → List (Call Q R) → List (Event Q R)
+  view i [] = []
+  view i (x ∷ xs) = cond (eqb i x.0) [ invoke x.1, reply x.2 ] [] ++ view i xs
+
+  abbrev pub waiting : Phase Q R → List (Event Q R)
+  waiting idle = []
+  waiting (pending q) = [ invoke q ]
+  waiting (decided r) = []
+
+  abbrev pub owed : Phase Q R → List (Event Q R)
+  owed idle = []
+  owed (pending q) = []
+  owed (decided r) = [ reply r ]
+
+  abbrev expansion : Bool → Event Q R → List (Event Q R)
+  expansion hit silent = []
+  expansion hit (invoke q) = []
+  expansion hit (commit q r) = cond hit [ invoke q, reply r ] []
+  expansion hit (reply r) = []
+
+  expose : (i j : ℕ) (e : Event Q R) (xs : List (Call Q R))
+      → view i (emit j e ++ xs) ≡ expansion (eqb i j) e ++ view i xs
+  expose i j silent xs = refl
+  expose i j (invoke q) xs = refl
+  expose i j (commit q r) xs = refl
+  expose i j (reply r) xs = refl
+
+  stitch : (hit : Bool) (e : Event Q R) (s : Phase Q R) (x y : List (Event Q R))
+      → enabled s (cond hit e silent)
+      → waiting (advance s (cond hit e silent)) ++ x ≡ owed (advance s (cond hit e silent)) ++ y
+      → waiting s ++ (visible (cond hit e silent) ++ x) ≡ owed s ++ (expansion hit e ++ y)
+  stitch false silent s x y ok rest = rest
+  stitch true silent s x y ok rest = rest
+  stitch false (invoke q) s x y ok rest = rest
+  stitch false (commit q r) s x y ok rest = rest
+  stitch false (reply r) s x y ok rest = rest
+  stitch true (invoke q) s x y ok rest = rw ok rest
+  stitch true (commit q r) s x y ok rest = rw ok (ap (λ z. invoke q ∷ z) rest)
+  stitch true (reply r) s x y ok rest = rw ok (ap (λ z. reply r ∷ z) rest)
+
+  mod _ {C : Type 0} (i : ℕ) where
+    abbrev pub project : Frame C Q R → Event Q R
+    project f = cond (eqb i f.1) f.2 silent
+
+    abbrev pub observed : List (Frame C Q R) → List (Event Q R)
+    observed [] = []
+    observed (f ∷ fs) = visible (project f) ++ observed fs
+
+    abbrev pub protocol : Phase Q R → List (Frame C Q R) → Phase Q R → Type 0
+    protocol s [] t = s ≡ t
+    protocol s (f ∷ fs) t = enabled s (project f) × protocol (advance s (project f)) fs t
+
+    -- For every prefix, a delivered reply has already been serialized
+    -- and an uninvoked call cannot have been serialized. The only
+    -- possible difference is the boundary of the in-flight operation.
+    pub boundary : (s t : Phase Q R) (fs : List (Frame C Q R))
+        → protocol s fs t
+        → waiting s ++ (observed fs ++ owed t) ≡ owed s ++ (view i (calls fs) ++ waiting t)
+    boundary s t [] same = rw same (empty t)
+      where
+        empty : (p : Phase Q R) → waiting p ++ owed p ≡ owed p ++ waiting p
+        empty idle = refl
+        empty (pending q) = refl
+        empty (decided r) = refl
+    boundary s t (f ∷ fs) ok =
+        rw (append_assoc (visible (project f)) (observed fs) (owed t), expose i f.1 f.2 (calls fs),
+            append_assoc (expansion (eqb i f.1) f.2) (view i (calls fs)) (waiting t))
+          (stitch (eqb i f.1) f.2 s (observed fs ++ owed t) (view i (calls fs) ++ waiting t) ok.0
+            (boundary (advance s (project f)) t fs ok.1))
+
+    pub same_view :
+        (fs : List (Frame C Q R)) → protocol idle fs idle → observed fs ≡ view i (calls fs)
+    same_view fs ok =
+        sym (append-nil (observed fs)) ∙ boundary idle idle fs ok ∙ append-nil (view i (calls fs))
+
+    split : (s t : Phase Q R) (xs ys : List (Frame C Q R))
+        → protocol s (xs ++ ys) t
+        → (p : Phase Q R) × protocol s xs p × protocol p ys t
+    split s t [] ys ok = (s, refl, ok)
+    split s t (x ∷ xs) ys ok =
+        let tail = split (advance s (project x)) t xs ys ok.1 in (tail.0, (ok.0, tail.1), tail.2)
+
+    -- The shared serial cut is after (calls xs), independent of i.
+    abbrev pub Cut : List (Frame C Q R) → List (Frame C Q R) → Type 0
+    Cut xs ys =
+        (p : Phase Q R) × (observed xs ++ owed p ≡ view i (calls xs) ++ waiting p)
+        × (waiting p ++ observed ys ≡ owed p ++ view i (calls ys))
+
+    pub cut : (xs ys : List (Frame C Q R)) → protocol idle (xs ++ ys) idle → Cut xs ys
+    cut xs ys ok =
+        let both = split idle idle xs ys ok in
+        let suffix = boundary both.0 idle ys both.2 in
+        (both.0, boundary idle both.0 xs both.1,
+          rw (append-nil (observed ys), append-nil (view i (calls ys))) at suffix)
+
+  mod _ {C : Type 0} where
+    pub calls_append : (xs ys : List (Frame C Q R)) → calls (xs ++ ys) ≡ calls xs ++ calls ys
+    calls_append [] ys = refl
+    calls_append (x ∷ xs) ys =
+        rw (append_assoc (emit x.1 x.2) (calls xs) (calls ys), calls_append xs ys) refl
+
+    abbrev pub Complete : List (Frame C Q R) → Type 0
+    Complete fs = (i : ℕ) → protocol i idle fs idle
+
+    -- One serial prefix for every concrete cut, shared by *all* streams.
+    -- Place a cut between any reply and a later invocation to separate
+    -- their calls in the serial history. Overlapping calls may reorder.
+    abbrev pub Linearizes : List (Frame C Q R) → List (Call Q R) → Type 0
+    Linearizes fs log =
+        ((i : ℕ) → observed i fs ≡ view i log)
+        × ((xs ys : List (Frame C Q R))
+            → fs ≡ xs ++ ys
+            → (log ≡ calls xs ++ calls ys) × ((i : ℕ) → Cut i xs ys))
+
+    pub linearize :
+        {A : Type 0} (spec : A → Q → A × R) (step : C → Frame C Q R → Type 0) (rel : C → A → Type 0)
+        → Simulation spec step rel
+        → (c d : C) (a : A) (fs : List (Frame C Q R)) → rel c a
+        → execution step c fs d
+        → Complete fs
+        → (b : A) × (log : List (Call Q R)) × rel d b × serial spec a log b × Linearizes fs log
+    linearize spec step rel local c d a fs start ok complete =
+        let run = simulate spec step rel local c d a fs start ok in
+        (run.0, calls fs, run.1, run.2, (λ i. same_view i fs (complete i),
+          λ xs ys eq.
+            (ap calls eq ∙ calls_append xs ys, λ i. cut i xs ys (subst Complete eq complete i))))
+
+pub data Endpoint : Type 0 where
+  sent received : Endpoint
+
+mod _ {Q R : Type 0} where
+  abbrev pub count : Endpoint → Event Q R → ℕ
+  count k silent = 0
+  count sent (invoke q) = 1
+  count received (invoke q) = 0
+  count k (commit q r) = 0
+  count sent (reply r) = 0
+  count received (reply r) = 1
+
+  abbrev pub belongs : ℕ → Call Q R → ℕ
+  belongs i x = cond (eqb i x.0) 1 0
+
+  pair_count : (k : Endpoint) (hit : Bool) (q : Q) (r : R) (xs : List (Event Q R))
+      → sumBy (count k) (cond hit [ invoke q, reply r ] [] ++ xs)
+        ≡ cond hit 1 0 + sumBy (count k) xs
+  pair_count k false q r xs = omega
+  pair_count sent true q r xs = omega
+  pair_count received true q r xs = omega
+
+  view_count : (k : Endpoint) (i : ℕ) (log : List (Call Q R))
+      → sumBy (count k) (view i log) ≡ sumBy (belongs i) log
+  view_count k i [] = refl
+  view_count k i (x ∷ xs) =
+      rw (pair_count k (eqb i x.0) x.1 x.2 (view i xs), view_count k i xs) refl
+
+  delta : (k : Endpoint) (p : Phase Q R) (i : ℕ) (log : List (Call Q R)) (wire : List (Event Q R))
+      → wire ++ owed p ≡ view i log ++ waiting p
+      → sumBy (count k) wire + sumBy (count k) (owed p)
+        ≡ sumBy (belongs i) log + sumBy (count k) (waiting p)
+  delta k p i log wire eq =
+      sym (sumBy-append (count k) wire (owed p))
+      ∙ ap (sumBy (count k)) eq
+      ∙ sumBy-append (count k) (view i log) (waiting p)
+      ∙ ap (λ n. n + sumBy (count k) (waiting p)) (view_count k i log)
+
+  bounds : (p : Phase Q R) (i : ℕ) (log : List (Call Q R)) (wire : List (Event Q R))
+      → wire ++ owed p ≡ view i log ++ waiting p
+      → (sumBy (count received) wire ≤ sumBy (belongs i) log)
+        × (sumBy (belongs i) log ≤ sumBy (count sent) wire)
+  bounds idle i log wire eq =
+      (omega (delta received idle i log wire eq), omega (delta sent idle i log wire eq))
+  bounds (pending q) i log wire eq = (omega (delta received (pending q) i log wire eq),
+      omega (delta sent (pending q) i log wire eq))
+  bounds (decided r) i log wire eq = (omega (delta received (decided r) i log wire eq),
+      omega (delta sent (decided r) i log wire eq))
+
+  -- Number calls within each stream from one. If i has received its
+  -- m-th reply before j sent its n-th invocation, one serial prefix
+  -- must include i's m-th call and exclude j's n-th call.
+  pub real_time : {C : Type 0} (fs xs ys : List (Frame C Q R)) (log : List (Call Q R)) (i m j n : ℕ)
+      → Linearizes fs log
+      → fs ≡ xs ++ ys
+      → m ≤ sumBy (count received) (observed i xs)
+      → sumBy (count sent) (observed j xs) < n
+      → (left : List (Call Q R)) × (right : List (Call Q R)) × (log ≡ left ++ right)
+        × (m ≤ sumBy (belongs i) left)
+        × (sumBy (belongs j) left < n)
+  real_time fs xs ys log i m j n ok eq first second =
+      let shared = ok.1 xs ys eq in
+      let a = shared.1 i in
+      let b = shared.1 j in
+      let lower = bounds a.0 i (calls xs) (observed i xs) a.1 in
+      let upper = bounds b.0 j (calls xs) (observed j xs) b.1 in
+      (calls xs, calls ys, shared.0, omega lower.0, omega upper.1)

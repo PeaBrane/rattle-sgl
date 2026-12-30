@@ -21,6 +21,7 @@ pub fn head(waiting: usize, active: usize, limit: usize) -> Option<usize>
 /// Reserve only demand that isn't already counted in committed.
 #[total]
 pub fn reserve(capacity: usize, committed: usize, demand: usize, shared: usize) -> Option<usize>
+    ensures decision { result ≡ specs.quote capacity committed demand shared }
     ensures sound {
         (n : ℕ) → result ≡ Some n →
         (shared ≤ demand) × (shared ≤ committed) ×
