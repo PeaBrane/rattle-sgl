@@ -199,10 +199,24 @@ def hybrid(files, mode):
         return code, _read_evidence(results)
 
 
-def checked(binary):
+def checked(binary, protocol=None):
     data = binary.read_bytes()
     if not data or data != binary.with_name(binary.name + ".verdict").read_bytes():
         raise ValueError(f"verdict mismatch for {binary.name}")
+    # A matching verdict can still belong to an older wire protocol.
+    root = Path(__file__).resolve().parents[1]
+    receipt = binary.parent / "inputs.sha256"
+    if protocol:
+        root = root / "protocols" / protocol
+        receipt = binary.with_name(binary.name + ".inputs.sha256")
+    if receipt.is_file():
+        sources = [root / "BUILD.bazel"]
+        for directory, pattern in (("src", "*.rt"), ("proofs", "*.antt"), ("specs", "*.antt")):
+            sources.extend((root / directory).rglob(pattern))
+        current = sorted(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(root)}"
+                         for f in sources)
+        if current != sorted(receipt.read_text().splitlines()):
+            raise ValueError(f"stale {protocol or 'scheduler'} inputs in {receipt}")
     return data
 
 
@@ -249,7 +263,7 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
             names.append("tests/mla.py")
         files = {name: files[name] for name in names}
         if mode in {"dsa", "delta"}:
-            files[mode] = checked(Path(controller))
+            files[mode] = checked(Path(controller), mode)
         if mode in {"gqa", "delta"}:
             files["tests/gqa_configs.json"] = (root / "tests/gqa_configs.json").read_bytes()
     if mode in BENCHMARKS:
@@ -258,10 +272,10 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         files["front"] = Path(frontend).read_bytes()
     if mode == "cpu":
         if delta:
-            files["delta"] = checked(Path(delta))
+            files["delta"] = checked(Path(delta), "delta")
         if controller:
             files["protocols/spec/adapter.py"] = (root / "protocols/spec/adapter.py").read_bytes()
-            files["spec"] = checked(Path(controller))
+            files["spec"] = checked(Path(controller), "spec")
     if mode == "mla-tier":
         files = {name: files[name] for name in (
             "sgl", "tests/fixtures/__init__.py", "tests/fixtures/driver.py", "tests/__init__.py",
@@ -290,7 +304,7 @@ def main(binary: str, mode: str = "cpu", seeds: int = 4, out: str = "", guards: 
         files = {name: files[name] for name in names}
         files.update({str(f.relative_to(root)): f.read_bytes()
                       for f in (root / "protocols" / lane).glob("*.py")})
-        files[lane] = checked(Path(controller))
+        files[lane] = checked(Path(controller), lane)
     if mode in EXECUTOR_MODES:
         if not executor:
             raise ValueError(f"{mode} requires a Linux release --executor")

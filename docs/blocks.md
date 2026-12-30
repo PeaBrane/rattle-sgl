@@ -15,7 +15,9 @@ and [Qwen3-0.6B](device.md#qwen3-06b-on-linux) for real checkpoint support.
 ## Run the probes
 
 Use the [checked Linux binaries](build.md#local-build) alongside their
-matching verdicts. Set `BINARY` to the scheduler, `RANKS`, `DELTA` and
+matching verdicts. Keep the build's `inputs.sha256` and
+`<controller>.inputs.sha256` files beside the executables so the validator
+can reject stale builds before requesting GPUs. Set `BINARY` to the scheduler, `RANKS`, `DELTA` and
 `DSA` to the matching controllers and `DEVICE` to the
 [Linux release executor](device.md#qwen3-06b-on-linux).
 The following Modal commands consume one L4 each, except MoE and EP,

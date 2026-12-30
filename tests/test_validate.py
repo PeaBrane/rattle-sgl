@@ -92,6 +92,17 @@ class Validation(unittest.TestCase):
         args = self.stage("route", "tests.local_index", executor=str(self.worker), **options)
         self.assertEqual(args, ["./sgl", "./route", "--frontend", "./front"])
 
+    def test_old_guard_with_matching_verdict_is_rejected_before_gpu_allocation(self):
+        guard = self.root / "dsa"
+        guard.write_bytes(b"previous-release")
+        guard.with_suffix(".verdict").write_bytes(guard.read_bytes())
+        guard.with_suffix(".inputs.sha256").write_text("0" * 64 + "  src/main.rt\n")
+        with patch.object(self.runner.gpu, "remote") as remote:
+            with self.assertRaisesRegex(ValueError, "stale dsa inputs"):
+                self.runner.main(str(self.host), mode="dsa", controller=str(guard),
+                                 executor=str(self.worker), out=str(self.root / "result"))
+            remote.assert_not_called()
+
     def test_architecture_probes_keep_their_checked_guards_without_weights(self):
         for mode in self.runner.BLOCKS | {"mla-tier"}:
             with self.subTest(mode=mode):
